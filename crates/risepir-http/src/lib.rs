@@ -29,6 +29,13 @@
 //! ([`node::NodeState::apply_block`], called by the block-following driver,
 //! not exposed over HTTP) takes it only once per block.
 //!
+//! The three requests that can cost the server far more than they cost the
+//! caller are admission-controlled (#74, ADR-0068): `/answer` scans run on
+//! blocking threads, two at a time, behind a bounded queue (`503` past it);
+//! `/sync` coalesces off the lock under its own small cap, with the last few
+//! encoded responses memoized; and a `/setup` regeneration is refused `503`
+//! while the maximum number of encoded bundles is still alive.
+//!
 //! # Security model — this is a security surface
 //!
 //! `POST /answer`'s body is attacker-controlled, multi-hundred-KB-scale
@@ -95,8 +102,9 @@ pub use measure::{CallStats, NetCall, NetSink, NetStats};
 #[cfg(feature = "server")]
 pub use node::{
     BlockApplyOutcome, BlockCheckResult, HaltInfo, HaltKind, HealthVerdict, NodeState,
-    ReconcileHealth, StopKind, ZeroedTally, DARK_ESCALATION_THRESHOLD, FOLLOW_STALL_SECS,
-    MAX_ANSWER_BODY_BYTES, REFERENCE_BEHIND_THRESHOLD,
+    ReconcileHealth, StopKind, ZeroedTally, ANSWER_MAX_QUEUED, ANSWER_MAX_RUNNING,
+    DARK_ESCALATION_THRESHOLD, FOLLOW_STALL_SECS, MAX_ANSWER_BODY_BYTES,
+    MAX_LIVE_SETUP_GENERATIONS, REFERENCE_BEHIND_THRESHOLD, SYNC_CACHE_CAPACITY, SYNC_MAX_RUNNING,
 };
 #[cfg(feature = "server")]
 pub use web::WebAssets;

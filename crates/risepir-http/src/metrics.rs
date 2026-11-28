@@ -192,6 +192,10 @@ pub(crate) struct Counters {
     /// `(route, class)` → count, same closed-key-set reasoning as
     /// [`Self::requests`].
     pub request_errors: BTreeMap<(&'static str, &'static str), u64>,
+    /// `route` → requests refused `503` by admission control (#74,
+    /// ADR-0068): `/answer` queue full, `/setup` generation bound. Same
+    /// closed-key-set reasoning as [`Self::requests`].
+    pub overload_refusals: BTreeMap<&'static str, u64>,
     /// Wall-clock time inside `RisePirServer::answer(&queries)` only — see
     /// `crate::node`'s `answer` handler for exactly what is (and is not)
     /// under this clock, and why.
@@ -237,6 +241,7 @@ impl Counters {
         Self {
             requests: BTreeMap::new(),
             request_errors: BTreeMap::new(),
+            overload_refusals: BTreeMap::new(),
             answer_duration: Histogram::new(),
             store_operations: BTreeMap::new(),
             block_apply_seconds_total: 0.0,
@@ -295,6 +300,18 @@ pub(crate) struct Snapshot {
     /// How many times `GET /setup` has actually (re)encoded a bundle this
     /// process (`NodeState::setup_generation`, ADR-0028).
     pub setup_regenerations: u64,
+    /// Encoded `/setup` buffers alive right now: the cached one plus any a
+    /// slow reader still pins (`NodeState`'s `SetupBuf`, bounded by
+    /// `MAX_LIVE_SETUP_GENERATIONS`, #74).
+    pub setup_live_generations: u64,
+    /// `/answer` scans running right now.
+    pub answer_running: u64,
+    /// `/answer` requests waiting for a running slot.
+    pub answer_queued: u64,
+    /// `/sync` coalesce-and-encode jobs running right now.
+    pub sync_running: u64,
+    /// `route` → requests refused `503` by admission control.
+    pub overload_refusals: BTreeMap<&'static str, u64>,
     /// Cross-provider reconciliation health — the same fields `GET
     /// /healthz` already reports (ADR-0027), rendered here as proper
     /// Prometheus counters/gauges instead of `key=value` text lines.
@@ -529,6 +546,57 @@ pub(crate) fn render(s: &Snapshot) -> String {
         &[],
         s.setup_regenerations,
     );
+    write_metric(
+        &mut out,
+        "risepir_setup_live_generations",
+        "Encoded GET /setup buffers alive right now: the cached one plus any a slow reader still pins. Bounded (#74, ADR-0068); at the bound a regeneration is refused 503.",
+        "gauge",
+        &[],
+        s.setup_live_generations,
+    );
+
+    // ── admission control (#74, ADR-0068) ────────────────────────────────
+    write_metric(
+        &mut out,
+        "risepir_answer_running",
+        "POST /answer scans running right now (at most 2).",
+        "gauge",
+        &[],
+        s.answer_running,
+    );
+    write_metric(
+        &mut out,
+        "risepir_answer_queued",
+        "POST /answer requests waiting for a running slot (at most 16; beyond that, 503).",
+        "gauge",
+        &[],
+        s.answer_queued,
+    );
+    write_metric(
+        &mut out,
+        "risepir_sync_running",
+        "GET /sync coalesce-and-encode jobs running right now (at most 2).",
+        "gauge",
+        &[],
+        s.sync_running,
+    );
+    let _ = writeln!(
+        out,
+        "# HELP risepir_overload_refusals_total Requests refused 503 by admission control, by route (#74): /answer queue full, /setup live-generation bound."
+    );
+    let _ = writeln!(out, "# TYPE risepir_overload_refusals_total counter");
+    // The two routes that can refuse are always present, at 0 until they do,
+    // so an alert or a dashboard sees a stable series set.
+    let mut overload = s.overload_refusals.clone();
+    overload.entry("answer").or_insert(0);
+    overload.entry("setup").or_insert(0);
+    for (route, count) in &overload {
+        let _ = writeln!(
+            out,
+            "risepir_overload_refusals_total{} {count}",
+            format_labels(&[("route", route)])
+        );
+    }
 
     // ── answer-latency histogram ─────────────────────────────────────────
     // Timed around RisePirServer::answer(&queries) only — never the lock
@@ -874,6 +942,11 @@ mod tests {
             process_rss_bytes: 0,
             setup_bytes: 4096,
             setup_regenerations: 2,
+            setup_live_generations: 1,
+            answer_running: 0,
+            answer_queued: 0,
+            sync_running: 0,
+            overload_refusals: BTreeMap::new(),
             reconcile: empty_reconcile(),
             integrity_halted: false,
             quarantined_keys: 0,
@@ -889,6 +962,29 @@ mod tests {
             zeroed: ZeroedTally::default(),
             zeroed_priority_len: 0,
         }
+    }
+
+    // ── admission control (#74) ──────────────────────────────────────────
+
+    #[test]
+    fn admission_series_render_with_both_refusing_routes_at_zero() {
+        let mut snap = base_snapshot();
+        snap.answer_running = 2;
+        snap.answer_queued = 5;
+        snap.sync_running = 1;
+        snap.setup_live_generations = 3;
+        let text = render(&snap);
+        assert!(text.contains("risepir_answer_running 2\n"));
+        assert!(text.contains("risepir_answer_queued 5\n"));
+        assert!(text.contains("risepir_sync_running 1\n"));
+        assert!(text.contains("risepir_setup_live_generations 3\n"));
+        assert!(text.contains("risepir_overload_refusals_total{route=\"answer\"} 0\n"));
+        assert!(text.contains("risepir_overload_refusals_total{route=\"setup\"} 0\n"));
+
+        snap.overload_refusals.insert("answer", 7);
+        let text = render(&snap);
+        assert!(text.contains("risepir_overload_refusals_total{route=\"answer\"} 7\n"));
+        assert!(text.contains("risepir_overload_refusals_total{route=\"setup\"} 0\n"));
     }
 
     // ── escaping ─────────────────────────────────────────────────────────

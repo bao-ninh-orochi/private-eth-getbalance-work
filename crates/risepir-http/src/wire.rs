@@ -1138,6 +1138,21 @@ pub fn response_bundle_len(len_per_seg: &[u32]) -> usize {
     })
 }
 
+/// The exact byte length of a `POST /answer` request body whose per-segment
+/// query vectors have lengths `len_per_seg` (each segment's `reshape_rows`):
+/// `4 + 1` header bytes (magic, arity) plus, per segment, the LEB128 length
+/// prefix and `4 * len` payload bytes. [`decode_query_bundle`] accepts only
+/// this length, so the server derives `/answer`'s body limit from it (#74)
+/// instead of hardcoding a size. Saturates rather than overflowing.
+pub fn query_bundle_len(len_per_seg: &[u32]) -> usize {
+    len_per_seg.iter().fold(4 + 1, |acc, &len| {
+        let prefix_bits = (u32::BITS - len.leading_zeros()).max(1);
+        let prefix = prefix_bits.div_ceil(7) as usize;
+        acc.saturating_add(prefix)
+            .saturating_add((len as usize).saturating_mul(4))
+    })
+}
+
 /// Inverse of [`encode_response_bundle`] — what a client decodes from
 /// `POST /answer`'s response.
 ///
@@ -1353,6 +1368,24 @@ mod tests {
             response_bundle_len(&[u32::MAX]),
             13 + 5 + 4 * u32::MAX as usize
         );
+    }
+
+    /// `query_bundle_len` is the exact encoded length, across every LEB128
+    /// prefix width (`/answer`'s body limit is derived from it, #74).
+    #[test]
+    fn query_bundle_len_matches_the_encoding() {
+        for len in [0usize, 1, 127, 128, 16_383, 16_384, 54_296] {
+            let queries = vec![
+                SimpleQuery { b: vec![7; len] },
+                SimpleQuery { b: vec![9; 3] },
+            ];
+            let lens = [len as u32, 3];
+            assert_eq!(
+                query_bundle_len(&lens),
+                encode_query_bundle(&queries).len(),
+                "len {len}"
+            );
+        }
     }
 
     #[test]

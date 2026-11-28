@@ -1047,7 +1047,7 @@ upstream pool, dial and response-header timeouts and `max_conns_per_host`
 (8 / 16 / uncapped), and global `servers { timeouts }` bound slow header and
 body readers (`read_header 10s`, `read_body 60s`, `write 30m`, `idle 2m`), plus
 a 2 MB request-body cap against the ~435 KB `/answer` body (#74, edge half;
-the server-side admission control is a separate change). `/setup` is
+the server-side admission control is the next section). `/setup` is
 deliberately *not* given a low connection cap: Go's transport queues surplus
 requests without bound, so a few slow readers on a cap of 2-4 would starve
 every new bootstrap until the `write` timeout.
@@ -1091,6 +1091,39 @@ curl -sv https://private-eth-getbalance.duckdns.org 2>&1 | grep -i -E 'alert|han
 3. At duckdns.org, delete the record and retire or rotate the token.
 4. On the box, delete `~/.duckdns-token` and `~/duckdns-update.sh`, and scrub
    any unencrypted AMI/snapshot that captured them (#72).
+
+### Admission control on the PIR port (ADR-0068, #74)
+
+The server bounds the work a cheap request can cause, independent of Caddy
+(it holds for a port exposed directly with `--bind 0.0.0.0`). Nothing to
+configure; the numbers are constants in `risepir-http/src/node.rs`.
+
+| route | bound | when exceeded |
+|---|---|---|
+| `POST /answer` | 2 scans running (`ANSWER_MAX_RUNNING`), 16 waiting (`ANSWER_MAX_QUEUED`), scans on blocking threads off the runtime workers; body limit = exact query length + 4 KiB (~0.44 MiB at the deployed geometry, derived from the geometry, not configured) | **`503`, `Retry-After: 2`**, `Cache-Control: no-store`. Malformed bodies are `400` before they can take a queue place; a request whose client left while queued is not scanned |
+| `GET /sync` | 2 coalesce-and-encode jobs running (`SYNC_MAX_RUNNING`), off the store's lock; last 4 encoded responses memoized by `(from, to)` | waits for a slot (bounded by the 30 s request timeout, `408`); the `409` (outside the retained window, epoch) is unchanged and is decided before the memo |
+| `GET /setup` | 3 encoded bundles alive at once (`MAX_LIVE_SETUP_GENERATIONS`): the cached one plus any a slow reader, or a `Range` slice, still pins | a request that needs a regeneration gets **`503`, `Retry-After: 300`** instead of another ~553 MB buffer; existing downloads, other routes and `304`/`206` of the cached bundle are unaffected |
+
+What a `503` means for a client: the server is shedding load, nothing is
+wrong with the data; retry after the `Retry-After` seconds. The browser and the
+Rust client treat any non-2xx as an error and show it; they do not retry
+automatically. Behind Caddy the `/answer` pool is capped at 8 connections, so
+the server-side `503` mostly fires only if the port is reached some other way;
+what the cap buys behind Caddy is that scans no longer stall the runtime.
+
+New `/metrics` series (operator-only, ADR-0066): `risepir_answer_running`,
+`risepir_answer_queued`, `risepir_sync_running`, `risepir_setup_live_generations`
+(gauges) and `risepir_overload_refusals_total{route="answer"|"setup"}` (counter;
+refusals are also in `risepir_request_errors_total{class="Overloaded"}`).
+Worth alerting on: a rising refusal counter, and `risepir_setup_live_generations`
+sitting at 3 (a reader is pinning old bundles; the edge `write 30m` timeout cuts
+it).
+
+**Not covered, operator-owned:** per-client rate limits and quotas, and egress
+cost. Looping `/setup` is about $0.05 per download. Set an **AWS Budgets alarm**
+on data transfer for the account that runs the VM (a few minutes in the
+console, catches abuse within hours) and, optionally, the per-source connection
+limits above.
 
 ### Verified on the public origin (2026-07-26, block 25616255–25616318)
 

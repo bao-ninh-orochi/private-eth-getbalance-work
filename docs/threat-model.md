@@ -111,7 +111,10 @@ slots — "validate every length before allocating" holds on every input path,
 not just the listener. What this does **not** add is authenticity: the file
 is still authenticated only by an unkeyed `RPST3` whole-file xxh3, which
 anyone who can write the file can recompute, so a forged but well-formed file
-still loads (#78; the optional keyed MAC is a separate change).
+still loads (#78; the optional keyed MAC is a separate change). Because a
+fuzzer cannot satisfy those checksums either, the state-file and journal
+fuzz targets seal or frame their own inputs with the real encoders so the
+parsers behind the checksums are exercised (`fuzz/`, `docs/verification.md`).
 
 **Drive-by web pages and DNS rebinding (the local JSON-RPC port, #73).**
 `127.0.0.1:8545` is reachable by any page the user visits, so loopback is not

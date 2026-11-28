@@ -3392,6 +3392,21 @@ written. The loader now also, with no format change:
 
 None of this authenticates the file: the whole-file checksum is unkeyed.
 
+**Outcome note (#78, fuzz reachability) — the fuzzers now get behind the
+checksums.** The unkeyed checksums are also unguessable by a fuzzer, so
+`state_load` and `journal_scan` never got past them and nothing behind them
+(`assemble`, `from_parts`, the record decoder, replay) had ever been fuzzed.
+The harnesses now build checksum-correct inputs themselves (a "sealed" mode
+for the state file; the real journal encoders for the journal), a new
+`journal_replay` target drives replay on a tiny real state, and
+`fuzz/seeds/` carries a committed seed corpus (`docs/verification.md`,
+"Fuzzing"). The one production change is visibility: `journal::encode_header`
+/ `encode_record` are the writer's own encoders made `pub`, and
+`state::{RawState, Replayed, load_raw_bytes, replay_journal_onto}` are
+`#[doc(hidden)] pub` (the crate is `publish = false`; `load_bytes` was
+already `pub` for the state fuzz target). No verification is skipped or
+bypassed in any production path.
+
 ### ADR-0043 — An always-on static apex page at `risepir.org`, served by a party other than the PIR origin **[NEW — closes `docs/roadmap.md`'s C2 remaining item; is not ADR-0019's stronger "different party" code-delivery mitigation, and must not be read as such]**
 
 **The problem.** The VM costs **$8.60/day** running (deploy.md §2.3) and is

@@ -363,18 +363,22 @@ pub fn acquire_state_path(path: &Path) -> Result<File, StateError> {
     }
 }
 
-/// Crate-visible raw materials behind a loaded state file, from *before*
-/// store reconstruction — what [`load_with_journal_restore`] needs to
-/// mutate (cells, hints, `num_items`, `block`) prior to the store/server
-/// being built from them. Not `pub`: nothing outside this crate needs a
-/// state file's insides this raw; [`load`] / [`load_bytes`] still return
-/// the fully assembled [`LoadedState`] they always have.
-pub(crate) struct RawState {
-    pub(crate) cells: Vec<u32>,
-    pub(crate) setup: SetupBundle<SimplePirBackend>,
-    pub(crate) num_items: u64,
-    pub(crate) complete: bool,
-    pub(crate) digest: u64,
+/// The raw materials behind a loaded state file, from *before* store
+/// reconstruction — what [`replay_journal_onto`] needs to mutate (cells,
+/// hints, `num_items`, `block`) prior to the store/server being built from
+/// them. `#[doc(hidden)] pub` only so the fuzz harness (`fuzz/harness/`) can
+/// build one and drive [`replay_journal_onto`] directly (the crate is
+/// `publish = false`, and [`load_bytes`] is already `pub` for the same
+/// reason); nothing else outside this crate should depend on a state file's
+/// insides this raw — [`load`] / [`load_bytes`] still return the fully
+/// assembled [`LoadedState`] they always have.
+#[doc(hidden)]
+pub struct RawState {
+    pub cells: Vec<u32>,
+    pub setup: SetupBundle<SimplePirBackend>,
+    pub num_items: u64,
+    pub complete: bool,
+    pub digest: u64,
 }
 
 /// Read a state file back into a running server. `config` must be the
@@ -401,6 +405,15 @@ pub fn load_bytes(
     codec: &ValueCodec,
 ) -> Result<LoadedState, StateError> {
     load_from(bytes, bytes.len() as u64, config, codec)
+}
+
+/// [`load_bytes`]' twin that stops short of store reconstruction, over an
+/// in-memory slice: how the journal-replay fuzz harness builds its
+/// [`RawState`] without touching the file system. Identical validation to
+/// [`load`]; `#[doc(hidden)]` for the same reason as [`RawState`].
+#[doc(hidden)]
+pub fn load_raw_bytes(bytes: &[u8], codec: &ValueCodec) -> Result<RawState, StateError> {
+    parse_raw(bytes, bytes.len() as u64, codec)
 }
 
 /// Crate-visible twin of [`load`] that stops short of store
@@ -1049,6 +1062,99 @@ fn apply_delta_in_place(
     Ok(())
 }
 
+/// What [`replay_journal_onto`] produced.
+#[doc(hidden)]
+pub struct Replayed {
+    /// How many records were applied.
+    pub replayed: u64,
+    /// The most recent applied deltas, oldest first, capped at the caller's
+    /// `ring_capacity`.
+    pub tail: Vec<BlockDelta>,
+    /// Wall-clock time spent applying records (ADR-0037) — excludes the
+    /// one-off expansion of the per-segment hint material that precedes it,
+    /// exactly as the timer it replaced did.
+    pub elapsed: Duration,
+}
+
+/// Applies every valid record `reader` yields onto `raw`'s cells, hints,
+/// item count and block, in order — the replay loop of
+/// [`load_with_journal_restore`], carved out so the journal-replay fuzz
+/// target can drive it on a tiny real [`RawState`] (`#[doc(hidden)] pub` for
+/// that reason alone; production code reaches it only through
+/// [`load_with_journal_restore`]).
+///
+/// The caller has already matched the journal header against `raw`
+/// (`base_digest` and `base_block`); this function trusts nothing else a
+/// record carries: `num_items_after` is bounded by the slot count, and every
+/// cell edit is bounds- and range-checked by [`apply_delta_in_place`].
+///
+/// # Errors
+///
+/// [`RestoreError::ApplyFailure`] on a record that passed the reader's
+/// pre-apply checks but cannot be applied — `raw` is then torn mid-block
+/// and must not be used.
+#[doc(hidden)]
+pub fn replay_journal_onto<R: Read>(
+    raw: &mut RawState,
+    reader: &mut JournalReader<R>,
+    ring_capacity: usize,
+) -> Result<Replayed, RestoreError> {
+    let material: Vec<_> = raw
+        .setup
+        .backend_params
+        .iter()
+        .map(SimplePirBackend::expand_hint_material)
+        .collect();
+
+    let mut tail: std::collections::VecDeque<BlockDelta> = std::collections::VecDeque::new();
+    let mut replayed = 0u64;
+    // Timed separately from the base file's read and from store assembly
+    // (ADR-0037): this is specifically what the startup log's "journal
+    // replayed ... in Ns" line reports, so that number is never inflated by
+    // the (usually much larger, at the complete mainnet set) cost of reading
+    // the base file — a cost this feature does nothing to reduce.
+    let replay_started = Instant::now();
+
+    // The record checksum is unkeyed, so `num_items_after` is as
+    // attacker-chosen as the rest of the record; no store holds more items
+    // than slots.
+    let slots = u64::from(raw.setup.params.num_buckets) * u64::from(raw.setup.params.bucket_size);
+
+    for rec in reader.by_ref() {
+        if rec.num_items_after > slots {
+            return Err(RestoreError::ApplyFailure(format!(
+                "block {} claims {} items but the base's geometry has only {slots} slots",
+                rec.delta.block, rec.num_items_after
+            )));
+        }
+        apply_delta_in_place(&mut raw.cells, &raw.setup.params, &rec.delta)
+            .map_err(RestoreError::ApplyFailure)?;
+        for (j, seg_deltas) in rec.delta.per_segment.iter().enumerate() {
+            if !seg_deltas.is_empty() {
+                SimplePirBackend::server_patch_hint(
+                    &raw.setup.backend_params[j],
+                    &material[j],
+                    &mut raw.setup.hints[j],
+                    seg_deltas,
+                    HintPatchMode::EntryLevel,
+                );
+            }
+        }
+        raw.num_items = rec.num_items_after;
+        raw.setup.block = rec.delta.block;
+        replayed += 1;
+        tail.push_back(rec.delta);
+        while tail.len() > ring_capacity {
+            tail.pop_front();
+        }
+    }
+    Ok(Replayed {
+        replayed,
+        tail: tail.into_iter().collect(),
+        elapsed: replay_started.elapsed(),
+    })
+}
+
 /// Loads `path` and, if its journal (`crate::journal::journal_path_for(path)`)
 /// exists and its header matches this base's digest, replays every valid
 /// record onto the raw cells/hints *before* the store is constructed —
@@ -1126,57 +1232,11 @@ pub fn load_with_journal_restore(
         });
     };
 
-    let material: Vec<_> = raw
-        .setup
-        .backend_params
-        .iter()
-        .map(SimplePirBackend::expand_hint_material)
-        .collect();
-
-    let mut tail: std::collections::VecDeque<BlockDelta> = std::collections::VecDeque::new();
-    let mut replayed = 0u64;
-    // Timed separately from the base file's read above and `assemble`
-    // below (ADR-0037): this is specifically what the startup log's
-    // "journal replayed ... in Ns" line now reports, so that number is
-    // never inflated by the (usually much larger, at the complete
-    // mainnet set) cost of reading the base file — a cost this feature
-    // does nothing to reduce.
-    let replay_started = Instant::now();
-
-    // The record checksum is unkeyed, so `num_items_after` is as
-    // attacker-chosen as the rest of the record; no store holds more items
-    // than slots.
-    let slots = u64::from(raw.setup.params.num_buckets) * u64::from(raw.setup.params.bucket_size);
-
-    for rec in reader.by_ref() {
-        if rec.num_items_after > slots {
-            return Err(RestoreError::ApplyFailure(format!(
-                "block {} claims {} items but the base's geometry has only {slots} slots",
-                rec.delta.block, rec.num_items_after
-            )));
-        }
-        apply_delta_in_place(&mut raw.cells, &raw.setup.params, &rec.delta)
-            .map_err(RestoreError::ApplyFailure)?;
-        for (j, seg_deltas) in rec.delta.per_segment.iter().enumerate() {
-            if !seg_deltas.is_empty() {
-                SimplePirBackend::server_patch_hint(
-                    &raw.setup.backend_params[j],
-                    &material[j],
-                    &mut raw.setup.hints[j],
-                    seg_deltas,
-                    HintPatchMode::EntryLevel,
-                );
-            }
-        }
-        raw.num_items = rec.num_items_after;
-        raw.setup.block = rec.delta.block;
-        replayed += 1;
-        tail.push_back(rec.delta);
-        while tail.len() > ring_capacity {
-            tail.pop_front();
-        }
-    }
-    let replay_elapsed = replay_started.elapsed();
+    let Replayed {
+        replayed,
+        tail,
+        elapsed: replay_elapsed,
+    } = replay_journal_onto(&mut raw, &mut reader, ring_capacity)?;
 
     let scan_stop = reader.stop().cloned();
     let adopt_at = Some((reader.valid_end_offset(), reader.last_valid_height()));
@@ -1185,7 +1245,7 @@ pub fn load_with_journal_restore(
         loaded,
         replayed,
         base_block,
-        tail_deltas: tail.into_iter().collect(),
+        tail_deltas: tail,
         adopt_at,
         scan_stop,
         replay_elapsed,

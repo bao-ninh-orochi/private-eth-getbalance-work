@@ -520,6 +520,58 @@ pub fn scan_report_only(
     }))
 }
 
+/// The 29-byte `RPJL1` header for a journal extending the base file whose
+/// trailing digest is `base_digest` at height `base_block`: magic, the two
+/// fields, then the xxh3 of those 21 bytes (see the module docs' format).
+///
+/// A pure encoder, the single place the header layout is written:
+/// [`JournalWriter::create`] calls it, and so do the tests and the fuzz
+/// harnesses (`fuzz/harness/`), so a framed input always reaches the reader
+/// in exactly the shape the writer produces. It does not refuse
+/// `base_block == u64::MAX` (the writer does; the reader must cope with such
+/// a header from a hostile file, so the fuzzers need to be able to build one).
+pub fn encode_header(base_digest: u64, base_block: u64) -> [u8; HEADER_LEN as usize] {
+    let mut out = [0u8; HEADER_LEN as usize];
+    out[..5].copy_from_slice(MAGIC);
+    out[5..13].copy_from_slice(&base_digest.to_le_bytes());
+    out[13..21].copy_from_slice(&base_block.to_le_bytes());
+    let digest = xxhash_rust::xxh3::xxh3_64(&out[..21]);
+    out[21..].copy_from_slice(&digest.to_le_bytes());
+    out
+}
+
+/// One framed `RPJL1` record around `payload` (an
+/// [`risepir_proto::codec::encode_block_delta`] encoding): `len`,
+/// `num_items_after`, the payload, then the xxh3 over
+/// `num_items_after_le ‖ payload`. The pure encoder behind
+/// [`JournalWriter::append`], shared with the tests and the fuzz harnesses
+/// like [`encode_header`]. It does not apply the reader's `0 < len <=
+/// MAX_RECORD_BYTES` bound, so a harness can frame a record the reader must
+/// refuse.
+///
+/// # Errors
+///
+/// [`JournalError::Io`] if the payload does not fit the `u32` length field.
+pub fn encode_record(num_items_after: u64, payload: &[u8]) -> Result<Vec<u8>, JournalError> {
+    let len = u32::try_from(payload.len()).map_err(|_| {
+        JournalError::Io(format!(
+            "record payload {} bytes exceeds u32::MAX",
+            payload.len()
+        ))
+    })?;
+    let n_bytes = num_items_after.to_le_bytes();
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    hasher.update(&n_bytes);
+    hasher.update(payload);
+
+    let mut out = Vec::with_capacity(4 + 8 + payload.len() + 8);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&n_bytes);
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&hasher.digest().to_le_bytes());
+    Ok(out)
+}
+
 /// Append-only writer for one journal file's lifetime — one instance per
 /// rotation (a fresh [`Self::create`]) or per adopted restart
 /// ([`Self::adopt`]); [`crate::autosave::StateSaver`] owns the current one
@@ -559,14 +611,7 @@ impl JournalWriter {
         {
             let file = File::create(&tmp).map_err(io_err)?;
             let mut w = BufWriter::new(file);
-            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-            w.write_all(MAGIC).map_err(io_err)?;
-            hasher.update(MAGIC);
-            w.write_all(&base_digest.to_le_bytes()).map_err(io_err)?;
-            hasher.update(&base_digest.to_le_bytes());
-            w.write_all(&base_block.to_le_bytes()).map_err(io_err)?;
-            hasher.update(&base_block.to_le_bytes());
-            w.write_all(&hasher.digest().to_le_bytes())
+            w.write_all(&encode_header(base_digest, base_block))
                 .map_err(io_err)?;
             w.flush().map_err(io_err)?;
             w.get_ref().sync_all().map_err(io_err)?;
@@ -644,23 +689,9 @@ impl JournalWriter {
         }
 
         let payload = risepir_proto::codec::encode_block_delta(delta, self.plaintext_bits);
-        let len = u32::try_from(payload.len()).map_err(|_| {
-            JournalError::Io(format!(
-                "record payload {} bytes exceeds u32::MAX",
-                payload.len()
-            ))
-        })?;
+        let record = encode_record(num_items_after, &payload)?;
 
-        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-        let n_bytes = num_items_after.to_le_bytes();
-        hasher.update(&n_bytes);
-        hasher.update(&payload);
-        let xxh3 = hasher.digest();
-
-        self.file.write_all(&len.to_le_bytes()).map_err(io_err)?;
-        self.file.write_all(&n_bytes).map_err(io_err)?;
-        self.file.write_all(&payload).map_err(io_err)?;
-        self.file.write_all(&xxh3.to_le_bytes()).map_err(io_err)?;
+        self.file.write_all(&record).map_err(io_err)?;
         self.file.flush().map_err(io_err)?;
         self.file.sync_data().map_err(io_err)?;
 
@@ -740,6 +771,35 @@ mod tests {
         }
         assert_eq!(reader.last_valid_height(), 15);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The pure encoders are the writer's encoders: a file built from
+    /// `encode_header` + `encode_record` is byte-identical to what
+    /// `JournalWriter` puts on disk, which is what lets the fuzz harnesses
+    /// frame inputs with them and still exercise the production reader.
+    #[test]
+    fn pure_encoders_match_the_writers_bytes() {
+        let path = tmp("encoders.journal");
+        let mut w = JournalWriter::create(&path, 0xABCD, 7, PB).unwrap();
+        w.append(&delta(8, 3), 42).unwrap();
+        w.append(&delta(9, -2), 43).unwrap();
+        drop(w);
+
+        let mut expected = encode_header(0xABCD, 7).to_vec();
+        for (d, n) in [(delta(8, 3), 42), (delta(9, -2), 43)] {
+            let payload = risepir_proto::codec::encode_block_delta(&d, PB);
+            expected.extend_from_slice(&encode_record(n, &payload).unwrap());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        std::fs::remove_file(&path).unwrap();
+
+        // And the reader refuses, cleanly, the header at the extreme the writer
+        // refuses to write.
+        let bytes = encode_header(1, u64::MAX);
+        assert!(matches!(
+            JournalReader::open(Cursor::new(bytes), bytes.len() as u64, PB, ARITY),
+            Err(JournalError::Corrupt(_))
+        ));
     }
 
     /// Header corruption (bad magic) must be a clean `Corrupt` error, not

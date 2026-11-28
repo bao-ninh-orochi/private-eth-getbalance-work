@@ -743,6 +743,119 @@ if (complete) {
   );
 }
 
+// ── 3.3 post-lookup traffic does not depend on the outcome (#63) ───────
+//
+// A server that corrupts chosen response regions can read the client's
+// reaction. The browser's reaction on the wire must therefore be the same
+// whether the answer was accepted or not: after `POST /answer`, nothing
+// until the 12 s timer fires. Before the fix a successful lookup ended with
+// an immediate `GET /head` and a failed one with nothing.
+//
+// A fetch wrapper inside the page logs every request in order (the real
+// network sees only what the page actually sends), and can make `/answer`
+// fail. The periodic `/head` poll is the one legitimate request in the
+// window, so each trial waits for a tick, starts right after it, and is
+// retried if its window could contain the next one.
+const POLL_MS = 12_000;
+const WINDOW_MS = 1_500;
+
+await evaluate(`
+  if (!window.__reqLog) {
+    window.__reqLog = [];
+    window.__answerMode = "pass";
+    const realFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const url = new URL(String(input?.url ?? input), location.href);
+      const entry = { path: url.pathname, method: init?.method ?? "GET", t: performance.now() };
+      window.__reqLog.push(entry);
+      if (entry.path === "/answer" && window.__answerMode === "500") {
+        return new Response("injected failure", { status: 500 });
+      }
+      const resp = await realFetch(input, init);
+      if (entry.path === "/answer" && window.__answerMode === "truncate") {
+        const body = new Uint8Array(await resp.arrayBuffer());
+        return new Response(body.subarray(0, Math.max(1, body.length - 9)), { status: resp.status });
+      }
+      return resp;
+    };
+  }
+`);
+
+/// One trial: returns the paths requested after `/answer` within WINDOW_MS of
+/// the lookup finishing, or null when the window could have held a poll tick.
+async function postAnswerTraffic(mode) {
+  const r = await evaluate(`
+    window.__answerMode = ${JSON.stringify(mode)};
+    // Wait for a periodic /head (nothing else is running), then query at once.
+    const seen = window.__reqLog.length;
+    const tickDeadline = Date.now() + ${POLL_MS} + 3000;
+    let tickAt = null;
+    while (Date.now() < tickDeadline && tickAt === null) {
+      const e = window.__reqLog.slice(seen).find((x) => x.path === "/head");
+      if (e) tickAt = e.t;
+      else await new Promise((r) => setTimeout(r, 50));
+    }
+    if (tickAt === null) return { error: "no periodic /head observed" };
+
+    const mark = window.__reqLog.length;
+    document.getElementById("address").value = "${probe}";
+    document.getElementById("form").requestSubmit();
+    const deadline = Date.now() + 60000;
+    let outcome = null;
+    while (Date.now() < deadline && outcome === null) {
+      const box = document.getElementById("result");
+      if (box.querySelector(".balance")) outcome = "result";
+      else if (box.querySelector(".error")) outcome = "error";
+      else await new Promise((r) => setTimeout(r, 50));
+    }
+    if (outcome === null) return { error: "lookup never finished" };
+    await new Promise((r) => setTimeout(r, ${WINDOW_MS}));
+    const windowEnd = performance.now();
+    const log = window.__reqLog.slice(mark);
+    const ai = log.findIndex((x) => x.path === "/answer");
+    if (ai < 0) return { error: "no /answer request was made" };
+    return {
+      outcome,
+      after: log.slice(ai + 1).map((x) => x.method + " " + x.path),
+      tickClear: windowEnd - tickAt < ${POLL_MS} - 500,
+    };
+  `);
+  return r;
+}
+
+async function trialsFor(mode) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const r = await postAnswerTraffic(mode);
+    if (r?.error) return r;
+    if (r.tickClear) return r;
+  }
+  return { error: "every trial's window overlapped a periodic poll tick" };
+}
+
+const okRun = await trialsFor("pass");
+const failRun = await trialsFor("500");
+const badRun = await trialsFor("truncate");
+await evaluate(`window.__answerMode = "pass";`);
+
+check("outcome test: a normal lookup produced an answer", okRun?.outcome === "result", JSON.stringify(okRun));
+check("outcome test: a 500 from /answer shows an error", failRun?.outcome === "error", JSON.stringify(failRun));
+check("outcome test: a corrupted /answer body shows an error", badRun?.outcome === "error", JSON.stringify(badRun));
+check(
+  "after /answer the page sends no request on a successful lookup",
+  Array.isArray(okRun?.after) && okRun.after.length === 0,
+  JSON.stringify(okRun?.after ?? okRun),
+);
+check(
+  "after /answer the page sends no request when /answer fails (500)",
+  Array.isArray(failRun?.after) && failRun.after.length === 0,
+  JSON.stringify(failRun?.after ?? failRun),
+);
+check(
+  "after /answer the page sends no request when the body is corrupted",
+  Array.isArray(badRun?.after) && badRun.after.length === 0,
+  JSON.stringify(badRun?.after ?? badRun),
+);
+
 // ── 3.4 the cached hint round-trip (ADR-0038) ─────────────────────────
 //
 // Section 1's own boot just cached this origin's hint bytes in

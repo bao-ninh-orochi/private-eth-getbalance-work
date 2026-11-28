@@ -75,7 +75,8 @@ holds on every input path, not just the listener.
 
 ### 4.1 Honest-but-curious (assumed)
 
-**Guaranteed:** the operator does not learn which account a query targets.
+**Guaranteed, against an operator that runs the protocol as written:** the
+operator does not learn which account a query targets.
 The query is an LWE encryption of a unit selector; distinguishing targets
 reduces to decision-LWE at the deployed parameters. This holds
 per-query with no bound on query count, and the single-server setting means
@@ -87,6 +88,10 @@ names the blocks the client lacks, dating its bootstrap). None of this names
 the account, but see §5 for what correlation can do with it.
 
 ### 4.2 Malicious (NOT defended — the honest gap)
+
+Two things a dishonest operator can do are documented: serve a wrong balance
+(below), and probe which account is queried by corrupting parts of a response
+and watching for a reaction (§4.3). Neither is defended.
 
 **A dishonest operator can serve a wrong balance that passes every client
 check.** The client's `key_tag` and checksum (ADR-0009) are recomputed over
@@ -237,6 +242,55 @@ project that documents its trust this carefully should not have to be told
 about its own beacon by an auditor.
 
 None of this reaches `demo.`, which is unproxied end to end.
+
+### 4.3 Active malicious operator and privacy (NOT defended)
+
+**Privacy holds against an honest-but-curious operator only (§4.1).** LWE hides
+the query from a server that answers it as written. It does not hide the query
+from a server that answers it *wrongly on purpose and watches what happens
+next*. This is the selective-failure (reaction) attack that authenticated PIR
+exists to prevent.
+
+**The attack.** The operator corrupts a chosen region of the response (a set of
+rows or cells) and observes anything that reveals whether the client accepted
+the answer: a retry of the same address, a follow-up request that exists only
+on one outcome, a different timing, or a consumer that re-queries after an
+error. If the queried row lies in the corrupted region the answer fails the
+client's checks (the checksum and `key_tag` of ADR-0009, the noise margin); if
+it lies outside, the answer is accepted. One lookup therefore leaks one bit
+about the queried bucket, and repeating the lookup with different regions
+narrows it. The server needs no break of LWE and learns nothing from the
+query ciphertext itself.
+
+**What the code now does about it (ADR-0063).**
+- The browser client sends the same requests after `POST /answer` whatever the
+  outcome (found, zero, untracked, quarantined, decode failure, or any thrown
+  error): none, until the 12 s liveness timer fires. Before this, a lookup that
+  completed ended with an immediate `GET /head` and a failed one did not, so a
+  server watching one client could read acceptance from request timing. A
+  lookup never retries itself, and integrity-error copy does not tell the user
+  to retry. "Retry the lookup" is shown only for a timeout, which the server
+  could cause at will whatever row was queried, so it carries no information
+  about the row.
+- The native client (`risepir-rpc`) already issues no request that depends on
+  the decode outcome. Its only branch on the wire, re-bootstrapping after a
+  `Stalled` or `409`, is triggered by the server's own response.
+
+**What it cannot do.** The client cannot remove reactions that happen outside
+it. A person who presses the button again after an error, or a wallet or script
+that retries `eth_getBalance` when the JSON-RPC call returns an error (several
+common libraries do) but not when it returns a result, re-queries the same
+address in one outcome and not the other, and the operator sees that as a
+second query. A short negative cache in `PrivateEth` that absorbs such retries
+was considered and not built (ADR-0063); a deployment whose users or
+consumers retry on error should treat this attack as open.
+
+**The fix is cryptographic.** An answer the client can verify before it reacts
+(authenticated or verifiable PIR, the last rung in §4.2) turns a corrupted
+region into a rejection the server could have produced for any queried row, so
+accept versus reject carries no information about the row. The weaker rungs
+(a signed digest, public anchoring) do not help here: they make tampering
+attributable or consistent across clients, not blind to the queried row.
 
 ## 5. Adversary: a network / traffic observer
 
@@ -485,6 +539,7 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | risk | status |
 |---|---|
 | Operator forges a balance | **undefended** (§4.2) — trust assumption, stated |
+| Active operator narrows the queried account by corrupting chosen response regions and watching for a reaction | **undefended** (§4.3, ADR-0063) — the browser sends no outcome-dependent request after `/answer`; user and JSON-RPC consumer retries are outside the client's control; real fix is verifiable PIR |
 | On-path attacker replaces the session | closed for the public deployment by TLS (§4.2); still open for any plaintext-HTTP or SSH-tunnel-less use |
 | DNS/CA holder serves a modified client under the deployment's name | **undefended, narrowed** (§4.2) — inherent: DNS control implies certificate control. Since 2026-08-17 the chain is a registered domain on a 2FA'd, transfer-locked registrar account rather than a free subdomain and its bearer token, with DNSSEC on the zone and CAA narrowing the issuer set from ~50 CAs to five (not one — the DNS provider injects records for its own CAs; §4.2). The `demo.` record stays **unproxied** so no TLS-terminating CDN rejoins the chain |
 | Apex-page host (`risepir.org`, Cloudflare Pages) sends a reader to the wrong demo, or shows false screenshots | **undefended** (§4.2, ADR-0043) — but it delivers no client and holds no key, and a wrong destination is visible in the address bar where a tampered wasm client is visible to nobody. Adds no party: Cloudflare is already this zone's registrar and DNS, so the same account could already repoint `demo.` |

@@ -16,7 +16,7 @@ use ikpir_common::backend::simple::SimpleParams;
 use ikpir_common::pir_params::simple_max_plaintext_bits;
 use ikpir_common::SimpleConfig;
 use risepir_http::{wire, NodeState};
-use risepir_proto::{keccak256, BlockDelta, BlockUpdate, ValueCodec};
+use risepir_proto::{keccak256, BlockDelta, BlockUpdate, SegmentRowDeltas, ValueCodec};
 use risepir_rpc::journal::{journal_path_for, JournalError, JournalWriter, ScanStop};
 use risepir_rpc::state::{self, LoadedState, RestoreError, Server};
 use risepir_server::DeltaRing;
@@ -848,6 +848,111 @@ async fn row_straddling_offset_is_an_apply_failure() {
             restored.loaded.server.block()
         ),
     }
+
+    std::fs::remove_file(&base_path).unwrap();
+    std::fs::remove_file(&journal_path).unwrap();
+}
+
+/// Writes a one-record journal (block 1, `delta`) onto a fresh base and
+/// returns `(base_path, journal_path)`.
+fn base_with_one_record(name: &str, per_segment: Vec<SegmentRowDeltas>) -> (PathBuf, PathBuf) {
+    let base_path = tmp(name);
+    let server = small_server();
+    let params = server.params();
+    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let journal_path = journal_path_for(&base_path);
+    let mut writer =
+        JournalWriter::create(&journal_path, report.digest, 0, params.plaintext_bits).unwrap();
+    writer
+        .append(
+            &BlockDelta {
+                block: 1,
+                per_segment,
+            },
+            1,
+        )
+        .unwrap();
+    drop(writer);
+    (base_path, journal_path)
+}
+
+/// Fuzz finding (`journal_replay`, #78): a checksum-valid record carrying a
+/// row index `>= segment_size` with **zero** cell edits was never
+/// bounds-checked (the old bound came implicitly from `slice.get_mut(idx)`,
+/// which an edit-free row never reaches), so it passed `apply_delta_in_place`
+/// and then reached the pinned IKPIR `apply_patch_entry_level`, whose
+/// `debug_assert!(row < n_rows)` panicked (and which in release builds would
+/// have seeded `GET /delta` with an out-of-range row). It must be a clean
+/// `ApplyFailure` instead, exactly like the row-with-edits case.
+#[tokio::test]
+async fn out_of_range_row_without_edits_is_an_apply_failure() {
+    let seg = small_server().params().segment_size() as u32;
+    let (base_path, journal_path) =
+        base_with_one_record("emptyrow-oob-base.bin", vec![vec![(seg, vec![])], vec![]]);
+
+    match state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+    ) {
+        Err(RestoreError::ApplyFailure(msg)) => {
+            assert!(msg.contains("row"), "{msg}");
+        }
+        Err(other) => panic!("expected ApplyFailure, got: {other}"),
+        Ok(restored) => panic!(
+            "an out-of-range empty row must never load; got a server at block {}",
+            restored.loaded.server.block()
+        ),
+    }
+
+    std::fs::remove_file(&base_path).unwrap();
+    std::fs::remove_file(&journal_path).unwrap();
+}
+
+/// The same row index *with* edits was already rejected (implicitly); pin
+/// that it still is, now through the explicit bound.
+#[tokio::test]
+async fn out_of_range_row_with_edits_is_an_apply_failure() {
+    let seg = small_server().params().segment_size() as u32;
+    let (base_path, journal_path) = base_with_one_record(
+        "editrow-oob-base.bin",
+        vec![vec![(seg, vec![(0, 1)])], vec![]],
+    );
+
+    match state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+    ) {
+        Err(RestoreError::ApplyFailure(msg)) => {
+            assert!(msg.contains("row"), "{msg}");
+        }
+        Err(other) => panic!("expected ApplyFailure, got: {other}"),
+        Ok(_) => panic!("an out-of-range row with edits must never load"),
+    }
+
+    std::fs::remove_file(&base_path).unwrap();
+    std::fs::remove_file(&journal_path).unwrap();
+}
+
+/// No false rejection: an *in-range* row with no edits (the last valid row
+/// and the first) still replays cleanly and leaves the cells untouched.
+#[tokio::test]
+async fn in_range_row_without_edits_still_replays() {
+    let seg = small_server().params().segment_size() as u32;
+    let (base_path, journal_path) = base_with_one_record(
+        "emptyrow-ok-base.bin",
+        vec![vec![(0, vec![]), (seg - 1, vec![])], vec![]],
+    );
+
+    let restored =
+        state::load_with_journal_restore(&base_path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
+            .unwrap();
+    assert_eq!(restored.replayed, 1);
+    assert_eq!(restored.loaded.server.block(), 1);
+    assert!(restored.loaded.server.cells().iter().all(|&c| c == 0));
 
     std::fs::remove_file(&base_path).unwrap();
     std::fs::remove_file(&journal_path).unwrap();

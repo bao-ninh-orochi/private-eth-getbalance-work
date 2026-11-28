@@ -3382,7 +3382,13 @@ written. The loader now also, with no format change:
   `A` (`R x lwe_dim`) from the file's own numbers;
 - on the journal side, refuses `base_block == u64::MAX` and a record whose
   `num_items_after` exceeds the slot count, and the `.audit` sidecar read is
-  capped.
+  capped;
+- on replay (`apply_delta_in_place`), bounds every delta row against the
+  segment size explicitly *before* its edits are read, so a row with no cell
+  edits is checked too (the old bound was implicit in the per-cell slice
+  access and never reached an edit-free row; found by the `journal_replay`
+  fuzz target, where such a row panicked the pinned IKPIR hint patch and, in
+  release, would have seeded `GET /delta` with an out-of-range row).
 
 None of this authenticates the file: the whole-file checksum is unkeyed.
 

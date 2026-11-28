@@ -998,6 +998,20 @@ fn apply_delta_in_place(
             ));
         };
         for (row, edits) in seg_deltas {
+            // Bound the row itself, before looking at its edits. The
+            // per-cell `get_mut` below only bounds a row that has at least
+            // one edit, so an edit-free out-of-range row would otherwise
+            // pass here and reach the hint patch (`server_patch_hint`),
+            // which asserts `row < n_rows` (a panic in debug builds, an
+            // out-of-range row in the replayed `tail_deltas` that seed
+            // `GET /delta` in release builds). The record checksum is
+            // unkeyed, so the row index is as attacker-chosen as any
+            // other field.
+            if *row >= segment_size {
+                return Err(format!(
+                    "row {row} >= segment size {segment_size} in segment {j}"
+                ));
+            }
             let row_base = *row as usize * row_width as usize;
             for (offset, cell_delta) in edits {
                 // The segment-slice bound below cannot catch an offset

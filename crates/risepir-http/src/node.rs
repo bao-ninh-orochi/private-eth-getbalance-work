@@ -78,6 +78,14 @@ pub const HEADER_EPOCH: &str = "x-risepir-epoch";
 /// `strict_not_found`/hint pair ADR-0029's notes accept).
 pub const HEADER_MODE: &str = "x-risepir-mode";
 
+/// Response header carrying [`NodeState::quarantine_count`] — how many keys
+/// the server has quarantined (ADR-0056) — on `/answer`, `/head`, `/setup`
+/// and `/sync`. A client compares it with the size of the list it holds and
+/// refetches `GET /quarantine` when they differ; the count only grows within
+/// a process, so there is no race to reason about. Same-origin by design
+/// (no CORS anywhere in this server), so no `Access-Control-Expose-Headers`.
+pub const HEADER_QUARANTINE: &str = crate::wire::HEADER_QUARANTINE;
+
 /// Point-in-time snapshot of the cross-provider reconciliation check's own
 /// health — what `GET /healthz` reports (see that handler's doc comment for
 /// the wire format) and what the follow loop in `risepir-rpc` updates after
@@ -569,6 +577,13 @@ pub struct NodeState {
     /// callable from anywhere) can record a block without taking the async
     /// lock. Informational only — never read to make a serving decision.
     head_block: AtomicU64,
+    /// How many keys the server has quarantined (ADR-0056), mirrored out of
+    /// `inner` at construction and under the write lock after every apply,
+    /// so every response can carry `x-risepir-quarantine` and
+    /// [`Self::health_verdict`] can report `degraded=quarantine` without
+    /// taking the async lock. Monotone within a process (rollback truncates
+    /// only inside a failed apply, before this is updated).
+    quarantine_count: AtomicUsize,
 }
 
 /// Everything [`NodeState::apply_block_reporting`] learns about one
@@ -592,6 +607,10 @@ pub struct BlockApplyOutcome {
     /// B9: `delta.encoded_len()` — see
     /// [`NodeState::apply_block_reporting`]'s docs.
     pub delta_bytes: u64,
+    /// The keys this block newly quarantined (ADR-0056), in insertion
+    /// order — the follow loop logs each `CRITICAL` and persists the set
+    /// before journaling the block. Public chain data.
+    pub quarantine_added: Vec<risepir_proto::AddressHash>,
 }
 
 impl NodeState {
@@ -610,6 +629,7 @@ impl NodeState {
         let backend_params = server.setup().backend_params;
         let epoch = wire::lineage_epoch(&backend_params);
         let head_block = AtomicU64::new(server.block());
+        let quarantine_count = AtomicUsize::new(server.quarantine().len());
         Self {
             inner: RwLock::new(Inner {
                 server,
@@ -641,7 +661,26 @@ impl NodeState {
             halted: std::sync::atomic::AtomicBool::new(false),
             halt_info: Mutex::new(None),
             head_block,
+            quarantine_count,
         }
+    }
+
+    /// Number of quarantined keys (ADR-0056) — what `x-risepir-quarantine`
+    /// carries on `/answer`, `/head`, `/setup` and `/sync`.
+    pub fn quarantine_count(&self) -> usize {
+        self.quarantine_count.load(Ordering::Acquire)
+    }
+
+    /// The current quarantine list, insertion-ordered, copied under the read
+    /// lock.
+    pub async fn quarantined_keys(&self) -> Vec<risepir_proto::AddressHash> {
+        self.inner.read().await.server.quarantine().keys().to_vec()
+    }
+
+    /// Whether `key` is quarantined (ADR-0056) — the reconcile and
+    /// hard-refresh paths never compare such a key.
+    pub async fn is_quarantined(&self, key: &risepir_proto::AddressHash) -> bool {
+        self.inner.read().await.server.is_quarantined(key)
     }
 
     /// This deployment's hint-lineage epoch — see the field's docs and
@@ -951,7 +990,8 @@ impl NodeState {
     /// measure from process start until the first apply/poll lands.
     ///
     /// Degraded (still `200`): a reconcile dark/deferred streak at
-    /// [`DARK_ESCALATION_THRESHOLD`], a broken journal, a follow
+    /// [`DARK_ESCALATION_THRESHOLD`], a broken journal, a non-empty
+    /// quarantine set (ADR-0056), a follow
     /// deployment with reconcile switched off. Follow checks are skipped
     /// wholesale when no loop is configured (mock/demo).
     pub fn health_verdict(&self, now: u64, head: u64) -> HealthVerdict {
@@ -1002,6 +1042,12 @@ impl NodeState {
         }
         if self.save_lock().journal_broken {
             v.degraded.push("journal_broken");
+        }
+        // Keys the server cannot place or identify (ADR-0056): still `200`
+        // — following continues — but an operator-visible capacity/attack
+        // signal, and clients refuse to answer for those keys.
+        if self.quarantine_count() > 0 {
+            v.degraded.push("quarantine");
         }
         v
     }
@@ -1210,6 +1256,7 @@ impl NodeState {
             setup_regenerations: self.setup_generation() as u64,
             reconcile: self.reconcile_health(),
             integrity_halted: self.is_halted(),
+            quarantined_keys: self.quarantine_count() as u64,
             follow: crate::metrics::FollowSnapshot {
                 configured: self.follow.configured.load(Ordering::Relaxed),
                 alive: self.follow.alive.load(Ordering::Relaxed),
@@ -1372,11 +1419,15 @@ impl NodeState {
         let mut inner = self.inner.write().await;
         let lock_wait = wait_t0.elapsed();
 
+        let q_before = inner.server.quarantine().len();
         let t0 = Instant::now();
         let (delta, report) = inner.server.apply_block_reporting(update)?;
         let apply_duration = t0.elapsed();
         self.head_block
             .store(inner.server.block(), Ordering::Relaxed);
+        let quarantine_added = inner.server.quarantine().keys()[q_before..].to_vec();
+        self.quarantine_count
+            .store(inner.server.quarantine().len(), Ordering::Release);
 
         inner.ring.push(delta.clone());
         inner.per_block.insert(delta.block, delta.clone());
@@ -1402,6 +1453,7 @@ impl NodeState {
             apply_duration,
             lock_wait,
             delta_bytes,
+            quarantine_added,
         })
     }
 
@@ -1606,6 +1658,7 @@ impl NodeState {
             .route("/head", get(head))
             .route("/mode", get(mode))
             .route("/recent", get(recent))
+            .route("/quarantine", get(quarantine))
             .route("/healthz", get(healthz))
             .route("/metrics", get(metrics))
             // These two bound the *API* routes only: a body limit and a
@@ -1720,11 +1773,17 @@ async fn answer(
         Ok(r) => r,
         Err(e) => return bad_request(&e, e.metric_class()),
     };
+    // Read under the read lock, so the count is the one this very answer was
+    // computed at (ADR-0056).
+    let quarantined = state.quarantine_count();
     drop(inner);
 
-    let mut resp = octet_response(
-        StatusCode::OK,
-        wire::encode_response_bundle(&responses, head),
+    let mut resp = with_quarantine_header(
+        octet_response(
+            StatusCode::OK,
+            wire::encode_response_bundle(&responses, head),
+        ),
+        quarantined,
     );
 
     // `--answer-timing-header` (off by default): two headers naming
@@ -1813,10 +1872,19 @@ async fn delta_by_block(
 /// resync from `/setup`. Unparseable query params are rejected with
 /// `400`, never treated as `0`/silently ignored. Read lock only.
 async fn sync(State(state): State<Arc<NodeState>>, RawQuery(raw): RawQuery) -> Response {
-    if let Some(refusal) = halted_refusal(&state) {
+    let resp = sync_inner(&state, raw).await;
+    if resp.status() == StatusCode::OK {
+        with_quarantine_header(resp, state.quarantine_count())
+    } else {
+        resp
+    }
+}
+
+async fn sync_inner(state: &Arc<NodeState>, raw: Option<String>) -> Response {
+    if let Some(refusal) = halted_refusal(state) {
         return refusal;
     }
-    if let Some(refusal) = epoch_gate(&state, raw.as_deref()) {
+    if let Some(refusal) = epoch_gate(state, raw.as_deref()) {
         return refusal;
     }
     let Some((from, to)) = raw.as_deref().and_then(parse_sync_query) else {
@@ -1919,7 +1987,20 @@ async fn sync(State(state): State<Arc<NodeState>>, RawQuery(raw): RawQuery) -> R
 /// is method-specific, and a test pins that a `HEAD` gets the right status
 /// and headers with (as always for `HEAD`) no body.
 async fn setup(State(state): State<Arc<NodeState>>, headers: HeaderMap) -> Response {
-    if let Some(refusal) = halted_refusal(&state) {
+    let resp = setup_inner(&state, headers).await;
+    // 200, 206 and 304 all describe the bundle; a refusal or a 416 does not.
+    if matches!(
+        resp.status(),
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
+    ) {
+        with_quarantine_header(resp, state.quarantine_count())
+    } else {
+        resp
+    }
+}
+
+async fn setup_inner(state: &Arc<NodeState>, headers: HeaderMap) -> Response {
+    if let Some(refusal) = halted_refusal(state) {
         return refusal;
     }
     let (bytes, block) = state.setup_bytes().await;
@@ -2031,8 +2112,12 @@ async fn head(State(state): State<Arc<NodeState>>) -> Response {
     }
     let inner = state.inner.read().await;
     let h = inner.server.block();
+    let quarantined = state.quarantine_count();
     drop(inner);
-    let mut resp = octet_response(StatusCode::OK, h.to_le_bytes().to_vec());
+    let mut resp = with_quarantine_header(
+        octet_response(StatusCode::OK, h.to_le_bytes().to_vec()),
+        quarantined,
+    );
     let hdrs = resp.headers_mut();
     hdrs.insert(
         HEADER_EPOCH,
@@ -2052,6 +2137,34 @@ async fn head(State(state): State<Arc<NodeState>>) -> Response {
 /// No lock needed: the flag is fixed at construction.
 async fn mode(State(state): State<Arc<NodeState>>) -> Response {
     octet_response(StatusCode::OK, vec![u8::from(state.complete)])
+}
+
+/// `GET /quarantine`: the keys this server has quarantined (ADR-0056, #54
+/// tier 2) as `count:u32-le ‖ count × 32-byte address hash`
+/// (`risepir_proto::encode_quarantine`), at most
+/// [`risepir_proto::QUARANTINE_CAP`] of them.
+///
+/// A quarantined key is one the server could not place in the filter or
+/// tell apart from another: its read decodes to `NotFound` (`0x0` in
+/// complete mode), to *another account's* balance (an alias), or to a failed
+/// checksum — so a client must check this list **after** decoding and fail
+/// loudly for any listed key, whatever the decode said. The set is public
+/// chain data (address hashes), identical for every caller and fetched
+/// wholesale, so serving it carries no per-query information. Refused with
+/// `503` while the deployment is integrity-halted, like every data route;
+/// `Cache-Control: no-cache` because the list grows. Read lock only.
+async fn quarantine(State(state): State<Arc<NodeState>>) -> Response {
+    if let Some(refusal) = halted_refusal(&state) {
+        return refusal;
+    }
+    let inner = state.inner.read().await;
+    let body = inner.server.quarantine().encode();
+    let count = inner.server.quarantine().len();
+    drop(inner);
+    let mut resp = with_quarantine_header(octet_response(StatusCode::OK, body), count);
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp
 }
 
 /// `GET /recent`: up to [`RECENT_CAPACITY`] recently-touched addresses,
@@ -2086,7 +2199,8 @@ async fn recent(State(state): State<Arc<NodeState>>) -> Response {
 ///
 /// - **`200`, first line `ok <head-block>`** — healthy. A `degraded=` line
 ///   may still name something worth a look (a long reconcile dark streak, a
-///   broken journal, reconcile switched off on a follow deployment).
+///   broken journal, reconcile switched off on a follow deployment, a
+///   non-empty quarantine set).
 /// - **`503`, first line `unhealthy <reason>[,<reason>…] <head-block>`** —
 ///   an integrity halt is raised (`reconcile_halted` / `integrity_halted`;
 ///   the data routes are answering `503` too, ADR-0054), the follow loop has stopped (either
@@ -2123,6 +2237,7 @@ async fn recent(State(state): State<Arc<NodeState>>) -> Response {
 /// integrity_halt_block=<u64>
 /// integrity_halt_unix=<u64>
 /// integrity_halt_reason=<none|text>
+/// quarantined_keys=<u64>
 /// ```
 ///
 /// The `reconcile_*` and `snapshot_audit` lines are ADR-0027/0036/0040
@@ -2130,7 +2245,8 @@ async fn recent(State(state): State<Arc<NodeState>>) -> Response {
 /// ADR-0053's, appended after them; the five `integrity_halt*` lines are
 /// ADR-0054's, appended after those (the halt's reason is operator-facing
 /// text and lives only here and in the `<state>.halted` marker, never in a
-/// data route's `503` body).
+/// data route's `503` body); `quarantined_keys` is ADR-0056's, appended last —
+/// when non-zero `degraded` also names `quarantine`, still `200`.
 ///
 /// `snapshot_audit`'s *value* packs several numbers into itself rather than
 /// getting one line per number: this crate does not know (and should not
@@ -2211,7 +2327,8 @@ async fn healthz(State(state): State<Arc<NodeState>>) -> Response {
          integrity_halt_kind={halt_kind}\n\
          integrity_halt_block={halt_block}\n\
          integrity_halt_unix={halt_unix}\n\
-         integrity_halt_reason={halt_reason}\n",
+         integrity_halt_reason={halt_reason}\n\
+         quarantined_keys={}\n",
         u8::from(rh.configured),
         rh.last_checkpoint_block,
         rh.last_checkpoint_unix,
@@ -2231,6 +2348,7 @@ async fn healthz(State(state): State<Arc<NodeState>>) -> Response {
         state.follow.last_poll_unix.load(Ordering::Relaxed),
         state.follow.last_apply_unix.load(Ordering::Relaxed),
         u8::from(state.is_halted()),
+        state.quarantine_count(),
     );
     let status = if verdict.healthy() {
         StatusCode::OK
@@ -2300,6 +2418,7 @@ fn route_label(path: &str) -> &'static str {
         "/head" => "head",
         "/mode" => "mode",
         "/recent" => "recent",
+        "/quarantine" => "quarantine",
         "/healthz" => "healthz",
         "/metrics" => "metrics",
         "/status" => "status",
@@ -2369,6 +2488,16 @@ async fn track_metrics(State(state): State<Arc<NodeState>>, req: Request, next: 
 }
 
 // ─── small helpers ────────────────────────────────────────────────────
+
+/// Stamps `x-risepir-quarantine: <count>` (ADR-0056) onto `resp`.
+fn with_quarantine_header(mut resp: Response, count: usize) -> Response {
+    resp.headers_mut().insert(
+        HeaderName::from_static(HEADER_QUARANTINE),
+        HeaderValue::from_str(&count.to_string())
+            .expect("a decimal count is always a valid header value"),
+    );
+    resp
+}
 
 /// Builds a `200`-or-caller-chosen-`status` response with an explicit
 /// `application/octet-stream` content type — every successful response

@@ -751,8 +751,9 @@ state file is atomic-by-rename and, as of `RPST2`, carries a whole-file
 xxh3 checksum, so a copy is a valid backup exactly when `load` accepts it.
 
 ```bash
-# back up (server running is fine — copy the *state* file and its *.journal*
-# sidecar together, never the .tmp; the autosave, ADR-0025, replaces the
+# back up (server running is fine — copy the *state* file, its *.journal*
+# sidecar and its *.quarantine* sidecar (ADR-0056; absent when nothing is
+# quarantined) together, never the .tmp; the autosave, ADR-0025, replaces the
 # state file atomically by rename, so a copy taken at any moment is a
 # complete file — either the previous save or the new one):
 gcloud --quiet compute ssh risepir --command='cp ~/risepir-state.bin ~/risepir-state.bak && cp ~/risepir-state.journal ~/risepir-state.journal.bak'
@@ -1065,9 +1066,11 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   so alerting on a `CRITICAL` line is (nearly) free of false positives. What
   it means depends on the kind:
   - `follow_exit_kind=dead` — the store is consistent at its head (an
-    `apply_block` failure such as a full table is all-or-nothing and changed
-    nothing). It keeps answering at that block, increasingly stale. Fix =
-    re-bootstrap from a fresh snapshot (delete/replace the state file).
+    `apply_block` failure such as `QuarantineFull` is all-or-nothing and
+    changed nothing; a full table by itself no longer stops following, see
+    the quarantine bullet below). It keeps answering at that block,
+    increasingly stale. Fix = re-bootstrap from a fresh snapshot
+    (delete/replace the state file).
   - `follow_exit_kind=integrity` — state already applied may be wrong (a
     reconcile mismatch that survived its re-check, a corrupt stored value, a
     panicked follow task, a prefetch block-number inconsistency). The server
@@ -1091,6 +1094,37 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
     to disagree with an independent provider. A mismatch is re-checked once
     (the reference is fetched again and our store re-read) before it halts,
     so a single transient provider disagreement logs `DEGRADED` and does not.
+- **Quarantined keys (ADR-0056).** A key the server cannot place (a full
+  candidate bucket pair, forceable by a grind of at least 2^49) or cannot tell
+  apart from another (an identity alias, about 2^44.5) no longer stops
+  following. It goes into a public, capped (1024) quarantine set and every
+  client refuses to answer for it. What you see:
+  - a `CRITICAL ... quarantined key 0x<hash> ...` log line **for every
+    insertion** — an attack or capacity signal, so page on it; the bootstrap
+    ingest logs the same for rows it quarantines;
+  - `GET /healthz` is still `200` with `degraded=quarantine` and
+    `quarantined_keys=<n>`; `GET /metrics` has `risepir_quarantined_keys`;
+  - `GET /quarantine` lists the hashes (`count:u32-le ‖ count × 32B`), and
+    `/answer`, `/head`, `/setup`, `/sync` carry `x-risepir-quarantine: <n>`;
+  - past 1024 keys the block is rejected (`QuarantineFull`) and following
+    stops as `follow_exit_kind=dead`; re-bootstrap after looking at the list.
+
+  The set lives in a `<state>.quarantine` sidecar beside the state file
+  (`"RPQ" ‖ version ‖ count:u32-le ‖ count × 32B`). It is written atomically
+  and fsynced **before** the journal record of any block that added entries
+  and before every base save, so it is never older than base plus journal.
+  **Copy it with the state file and journal** when taking a backup, and
+  restore the three together: a base without its sidecar would serve a
+  quarantined key as an ordinary account. A malformed sidecar makes the next
+  start refuse with a message naming the file; do not delete it to get past
+  that unless you mean to re-bootstrap. When the state file is gone the
+  sidecar is stale and is removed at the next start, and the snapshot ingest
+  recomputes the set. The saver writes nothing while the deployment is
+  integrity-halted. A quarantined key stays so until a re-bootstrap. Ship the
+  current wasm: an old page ignores the header and is unsafe only for a
+  quarantined key. The ingest now runs every row through the verified
+  fp ∧ `key_tag` scan (one extra bucket scan per row, small next to the
+  16-minute ingest).
 - **`DEGRADED` in the log** (ADR-0053) is the reconcile backstop being dark
   for a long streak — a safety net is down, following and answering
   continue. It was `CRITICAL` before ADR-0053, which is why the live log held
@@ -1128,6 +1162,7 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   integrity_halt_block=0
   integrity_halt_unix=0
   integrity_halt_reason=none
+  quarantined_keys=0
   ```
   The first line is `ok <head>` whenever the deployment is healthy, unchanged;
   everything below it is additive `key=value` lines, every one always
@@ -1143,8 +1178,9 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
     still name something to look at without failing the probe:
     `reconcile_dark` (a dark streak of failed fetches at the escalation
     threshold), `reconcile_catchup` (the streak is only catch-up deferrals),
-    `journal_broken`, `reconcile_not_configured` (a follow deployment run
-    with `--reconcile-every 0`). `degraded=none` otherwise.
+    `journal_broken`, `quarantine` (a non-empty quarantine set, ADR-0056),
+    `reconcile_not_configured` (a follow deployment run with
+    `--reconcile-every 0`). `degraded=none` otherwise.
   - **`503`, first line `unhealthy <reason>[,<reason>…] <head>`** — any of:
     `reconcile_halted` (a reconcile mismatch or verified-read error) or
     `integrity_halted` (any other integrity halt, ADR-0054 — the data routes
@@ -1170,7 +1206,8 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
     `risepir_follow_last_poll_unix`, and `risepir_healthy` (1 exactly when
     `/healthz` would answer `200`); `risepir_integrity_halted` (ADR-0054) is 1
     once the data routes answer `503`, whatever raised the halt, while
-    `risepir_reconcile_halted` stays 1 only for a reconcile-raised one.
+    `risepir_reconcile_halted` stays 1 only for a reconcile-raised one;
+    `risepir_quarantined_keys` (ADR-0056) is the quarantine set's size.
 - **`GET /metrics` and `GET /status` (ADR-0039)** answer "is the follow loop
   behind, and by how much" without SSH-ing in and tailing a log — the gap
   that took 35 minutes to close by hand on 2026-07-28. `/metrics` is

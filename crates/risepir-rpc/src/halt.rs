@@ -85,7 +85,7 @@ pub fn marker_path_for(state_path: &Path) -> PathBuf {
 /// `<path>` with a literal `.tmp` appended: a distinct staging name from the
 /// state file's own `<state>.tmp` (which `with_extension("tmp")` on the
 /// marker path would collide with).
-fn tmp_sibling(path: &Path) -> PathBuf {
+pub(crate) fn tmp_sibling(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(".tmp");
     PathBuf::from(s)

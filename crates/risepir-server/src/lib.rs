@@ -55,9 +55,13 @@
 mod delta_ring;
 mod error;
 mod fold;
+mod ingest;
+mod quarantine;
 mod server;
 mod verified;
 
 pub use delta_ring::{DeltaRing, DEFAULT_CAPACITY};
 pub use error::ServerError;
+pub use ingest::{ingest_insert, IngestOutcome};
+pub use quarantine::{Quarantine, QUARANTINE_CAP};
 pub use server::{BlockApplyReport, RisePirServer, SetupBundle};

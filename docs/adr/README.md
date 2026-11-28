@@ -286,7 +286,7 @@ fingerprint drops that to ~2⁻⁶⁰; the conformance run includes nonexistent 
 bound it. Nonzero-only storage removes the *systematic* gap; ADR-0009 handles the
 *probabilistic* one.
 
-### ADR-0017 — Revisit of ADR-0015 (user request): keep nonzero-only; close the delete hazard with *verified* store ops **[NEW]** **[AMENDED IN PART by ADR-0055 — a `Shadowed` key is no longer a loud write error; it is written slot-addressed. `DuplicateTag` and `Corrupt` still reject the block]**
+### ADR-0017 — Revisit of ADR-0015 (user request): keep nonzero-only; close the delete hazard with *verified* store ops **[NEW]** **[AMENDED IN PART by ADR-0055 — a `Shadowed` key is no longer a loud write error; it is written slot-addressed — and by ADR-0056 — `DuplicateTag` quarantines the key instead of rejecting the block. `Corrupt` still rejects it]**
 
 **Context:** the user flagged ADR-0015 ("store only nonzero balances") as possibly
 wrong, proposing to store **all** account-balance pairs instead. The unease is
@@ -4283,7 +4283,7 @@ from either side.
 
 **Status:** implemented for #56.
 
-### ADR-0055 — Slot-addressed writes for shadowed keys **[NEW — amends ADR-0017: a `Shadowed` key is written in place instead of rejecting the block]**
+### ADR-0055 — Slot-addressed writes for shadowed keys **[NEW — amends ADR-0017: a `Shadowed` key is written in place instead of rejecting the block]** **[AMENDED IN PART by ADR-0056 — `TableFull`, `DuplicateTag` and identity aliases no longer stop following; the key is quarantined and clients refuse it]**
 
 **Context:** issue #54. `verified::locate` classified a key whose own entry (fingerprint and `key_tag` both match) sat behind a foreign slot with the same 32-bit fingerprint as `Shadowed`, and `apply_change` turned that into `FingerprintAmbiguity { shadowed: true }`: the block was rejected and the follow loop stopped. The reason was that writes were delegated to `CuckooKVStore::update`/`delete`, which match on the fingerprint alone, first match in probe order, so they would have written the foreign slot. `locate` knew the own entry's `(bucket, slot)` and threw it away.
 
@@ -4302,4 +4302,42 @@ That made the halt cheap. Account keys are attacker-chosen (a 1-wei transfer to 
 - **Widening the identity** (a longer `key_tag`, or a key-bound checksum). See above; it changes record semantics and forces a re-bootstrap of the 24 GB store and a lockstep client. It would raise the alias cost (2^44.5 toward 2^52.5) and give the server an alias detector, so it stays a candidate for a future ADR.
 - **Patching upstream's `update`/`delete` to match on fingerprint and tag.** Closable in this layer with public API only, per the ADR-0001 posture.
 
-**Status:** implemented for #54 (Tier 1). Tier 2 (quarantine) is not part of this change.
+**Status:** implemented for #54 (Tier 1). Tier 2 (quarantine) is ADR-0056.
+
+### ADR-0056 — Quarantine unplaceable keys; clients fail loudly for them **[NEW — amends ADR-0055 and ADR-0017: `TableFull` and `DuplicateTag` no longer reject the block]**
+
+**Context:** issue #54, tier 2. After ADR-0055 a grinding adversary still stops following by two routes. **`TableFull`:** nine keys in one `(idx0, fp)` class saturate the bucket pair and exhaust the kick budget, at least 2^49 work; the insert returned `TableFull`, the block was rejected and the loop stopped. **Identity aliases:** two keys with the same candidate set, fingerprint and `key_tag` (an 89-bit class, about 2^44.5 by birthday) are the same key to the store and to every client. At apply time the second key is classified `Own` of the first's slot and silently overwrites it; `DuplicateTag` is reachable only from a bootstrap that inserted raw. Both are attacker-chosen keys at a cost an adversary can pay, and both are fail-closed but still an availability loss.
+
+The hard constraint: PIR hides which key a client asks about, so the server cannot tell *this* client that *its* key is special. And a quarantined key's read is not just absent. Never placed, it decodes to `NotFound`, which complete mode turns into `0x0` (`private_eth.rs`, `risepir-wasm`'s `session.rs`). An alias decodes to `Found(the other key's balance)`, since the checksum covers only the balance. So the guard has to run after decoding and cover every outcome.
+
+**Chosen:** keep following, publish what cannot be placed, and make every client refuse it.
+- **The set.** `RisePirServer` holds a quarantine set of address hashes: an insertion-ordered `Vec` plus a `HashSet`, capped at `QUARANTINE_CAP = 1024`. A block that would exceed the cap is rejected (`ServerError::QuarantineFull`, rolled back); `classify_apply_error` makes it a `Dead` stop, since the store is consistent. The cap bounds what an adversary can park and what a client will hold.
+- **What quarantines a key** (in `apply_change`, and the credit path): an insert that returns `TableFull`; `Located::DuplicateTag`; and a **within-block alias**. Every key a block touches is recorded under its identity `(fp, key_tag, candidate buckets)`; a second *different* key with the same identity in the same block quarantines both and skips the second write. The identity, not the `(bucket, slot)`, is the detector on purpose: it is the definition of an alias, and a slot map would be invalidated by cuckoo kicks. Every later change, credit or write for a quarantined key is skipped and counted (`BlockApplyReport::quarantined`); a credit's prior would be unknown anyway.
+- **Undoable.** The set's additions are part of the block's effect (ADR-0052): rollback truncates back to the length the block started at.
+- **Bootstrap.** The snapshot ingest used to call raw `store.insert` and `die` on any error, so a grind could block a re-bootstrap. `ingest_insert` runs each row through the verified `locate` scan: `TableFull`, a `DuplicateTag` or a row whose fp and `key_tag` already match a slot is quarantined, bounded by the cap. For an alias row only the later key is quarantined; the earlier key's slot still holds its own balance, so its reads stay correct.
+- **Persistence.** `<state>.quarantine` (`"RPQ" ‖ version:u8 ‖ count:u32-le ‖ count × 32B`), written atomically (tmp, fsync, rename, directory fsync) **before** the journal record of any block that added entries, and before every base save, so it is never older than base plus journal; the journal carries cell deltas and cannot rebuild it. Loaded at startup (absent = empty). A malformed file **refuses to start** and is never silently dropped, because dropping entries re-opens the wrong-answer window. It is reserved as a `--state` suffix, cleared with the stale `.halted` marker when the state file is gone (the re-bootstrap recomputes it), and gated by the ADR-0054 halt like every other write. If the sidecar write fails the journal is disabled for the run, so no block that added entries is journaled without them.
+- **Wire (additive).** `GET /quarantine` returns `application/octet-stream`, `count:u32-le ‖ count × 32B`, `Cache-Control: no-cache`, `503` while halted. `/answer`, `/head`, `/setup` and `/sync` carry `x-risepir-quarantine: <count>`; for `/answer` it is read under the same lock as the answer, so it is the count that answer was computed at. The count only grows within a process, so a client refetches when it differs and there is no race. The set is public chain data, identical for every client and fetched wholesale, so it carries no per-query information. The server sets no CORS headers (the web client is same-origin under `connect-src 'self'`), so nothing needs exposing.
+- **Clients** check after decoding, for `Found`, `NotFound` and `DecodeFailed` alike. `PirHttpClient` caches the list and refreshes it before any call returns when the count differs; `PrivateEth` returns `RpcError::Quarantined` (JSON-RPC `-32000`, "balance unavailable: the server has quarantined this account"); the wasm session returns `STATUS_QUARANTINED = 4` and the page says so. The wasm module also takes the advertised count and `finish` refuses (recoverably) while the held list is behind it, so the check does not rest on the host remembering to refetch. A hostile server is bounded: count over the cap, a body whose length is not `4 + 32·count`, a header above the cap or malformed, and a server advertising more keys than it serves are all errors, checked before allocating.
+- **Reconcile and hard-refresh** never sample a quarantined key (the store reads `0` for an unplaced key and another account's balance for an alias, which would halt a healthy deployment). `/healthz` reports `degraded=quarantine` (still `200`) and `quarantined_keys=<n>`; `/metrics` exports `risepir_quarantined_keys`; every insertion logs `CRITICAL`, an operator-visible attack or capacity signal.
+
+**Why not a record-format change now:** a key-bound checksum (make the existing 16-bit checksum cover `balance ‖ key`, or trade 8 balance bits for `key_tag` bits; 88 balance bits still hold 3.0e26 wei against a 1.2e26 supply) would raise the alias cost toward 2^52.5 and give the server an alias detector at write time. It changes record semantics, so it forces a re-bootstrap of the 24 GB store and a lockstep client. It stays a candidate for a future ADR; this change needs neither.
+
+**Residuals, stated plainly:**
+- **A cross-block alias is not detected.** Detecting it needs a map of every key (about 6 GB at 207M accounts). If key A was placed in an earlier block and its alias B is written alone in a later one, B overwrites A's slot and neither is quarantined. The only keys involved are the two attacker-chosen colliding ones: a targeted collision against an honest victim is 2^89 for an alias and 2^57 per victim for the shadowing class, neither practical. The exposure is that A reads B's balance and B reads its own, which an adversary who controls both gains nothing from. A block that touches both is caught.
+- **Old clients** ignore the header and the endpoint. They are safe for every ordinary key and unsafe only for a quarantined one, which is attacker-created, so there is no flag day. Ship the new wasm promptly.
+- **A transient quarantine is permanent.** A `TableFull` key stays quarantined after load drops; only a re-bootstrap re-evaluates it. The cap bounds the cost.
+- **A trusted-server assumption remains** for the list itself, as for every other answer (`docs/threat-model.md` §4.2): a malicious operator could withhold it, but could equally forge any balance.
+
+**Consequences:**
+- Additive wire: one endpoint and one header. No state-file, journal or cell-layout change, and no re-bootstrap.
+- `TableFull` and `DuplicateTag` no longer stop following. `QuarantineFull` is the one new apply error, a `Dead` stop.
+- `BlockApplyReport` gains `quarantined` and `quarantine_added`; `changes + credits` now equals `inserts + updates + deletes + noop_deletes + quarantined`. `NodeState::apply_block_reporting`'s outcome carries the keys added.
+- `docs/threat-model.md` §7/§8, `docs/deploy.md` and `docs/plan.md` describe the behaviour.
+
+**Rejected:**
+- **A tombstone entry** that fails its checksum so the client sees `DecodeFailed`. It needs a free slot in the key's candidate buckets, which is exactly what `TableFull` lacks, and for an alias one slot would serve two keys.
+- **A stale-but-labelled cell.** Impossible for `TableFull` (no slot) and wrong for an alias.
+- **A slot map for cross-block alias detection.** About 6 GB for a problem that only concerns two attacker keys.
+- **Refusing the block** (the previous behaviour): it is exactly the availability loss this ADR removes.
+
+**Status:** implemented for #54 (Tier 2).

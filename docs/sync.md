@@ -82,6 +82,17 @@ against `rpc`, drop in `exex` if a node exists.
   order — each block is one epoch. Clients past the delta-ring window (300 blocks ≈
   1 hr) are told to resync from a fresh setup bundle, never served a wrong answer.
 
+- **Keys the server cannot place or identify (ADR-0056).** A `TableFull` insert,
+  a `DuplicateTag`, or two different keys with one identity in a block no longer
+  stops following: the key is quarantined, the block applies without it, and
+  every later change or credit for it is skipped. The set is published —
+  `GET /quarantine` (`count:u32-le ‖ count × 32B`, at most 1024; `503` while
+  halted) — and `/answer`, `/head`, `/setup` and `/sync` carry
+  `x-risepir-quarantine: <count>`. A client refetches the list when the count
+  differs from the one it holds and, **after decoding**, errors for a listed
+  key whatever the read said (`NotFound`/`0x0`, another account's balance, a
+  failed checksum). Aliases split across blocks are the documented residual.
+
 ## Bootstrap seam
 
 The snapshot is at some `B_snap` (possibly a day behind). Bootstrap = snapshot at

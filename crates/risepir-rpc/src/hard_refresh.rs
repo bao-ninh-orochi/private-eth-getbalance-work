@@ -652,6 +652,12 @@ pub async fn run(
         }
 
         let key = keccak256(&addr);
+        // A quarantined key has no trustworthy slot (ADR-0056): there is
+        // nothing to correct, and any write to it is skipped anyway.
+        if node.is_quarantined(&key).await {
+            skipped += 1;
+            continue;
+        }
         let current = match node.balance_of(&key).await {
             Ok(v) => v.unwrap_or(0),
             Err(e) => {

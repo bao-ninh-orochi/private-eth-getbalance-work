@@ -44,17 +44,25 @@
 //! risepir_query(len)          20-byte address in        -> OUT = /answer body
 //! risepir_answer(len)         POST /answer's body in    -> block answered at
 //! risepir_finish()            -> status; OUT = 16-byte LE u128 balance
+//!
+//! risepir_quarantine_set(len)       ingest GET /quarantine's body   -> keys held
+//! risepir_quarantine_count()        keys held
+//! risepir_quarantine_advertise(n)   the x-risepir-quarantine count of the answer
 //! ```
 //!
 //! Every entry point returns a negative value on failure and leaves a
 //! legible reason in the error buffer; none of them panics on host input.
-//! The status codes [`abi::risepir_finish`] returns are deliberately four, not
+//! The status codes [`abi::risepir_finish`] returns are deliberately five, not
 //! two — see [`session::Outcome`]: "absent" means `0x0` only for a
 //! complete set, and the browser is not allowed to decide which it is
-//! talking to.
+//! talking to; and a *quarantined* key (ADR-0056) is an error whatever its
+//! read decoded to, so [`abi::STATUS_QUARANTINED`] is its own code.
 
 pub mod abi;
 pub mod entropy;
 pub mod session;
 
-pub use abi::{STATUS_DECODE_FAILED, STATUS_ERROR, STATUS_FOUND, STATUS_UNTRACKED, STATUS_ZERO};
+pub use abi::{
+    STATUS_DECODE_FAILED, STATUS_ERROR, STATUS_FOUND, STATUS_QUARANTINED, STATUS_UNTRACKED,
+    STATUS_ZERO,
+};

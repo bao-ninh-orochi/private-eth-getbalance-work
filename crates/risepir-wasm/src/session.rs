@@ -22,11 +22,15 @@
 //! ([`SessionError::SyncRequired`], which names the block the host must
 //! sync to) instead of proceeding on a guess.
 
+use std::collections::HashSet;
+
 use ikpir_common::backend::simple::SimpleResponse;
 use ikpir_common::SimplePirBackend;
 use risepir_client::{ClientError, Lookup, QueryCtx, RisePirClient};
 use risepir_http::wire::{self, WireError};
-use risepir_proto::{codec::CodecError, keccak256, AddressHash, ValueCodec};
+use risepir_proto::{
+    codec::CodecError, keccak256, AddressHash, QuarantineError, ValueCodec, QUARANTINE_CAP,
+};
 use risepir_server::SetupBundle;
 
 /// Parses a `GET /mode` body (or the equivalent single header byte the
@@ -79,6 +83,13 @@ pub enum Outcome {
     /// The value's checksum did not verify: the balance cells did not
     /// decode cleanly. An error, never a number (`docs/plan.md` §3.5).
     DecodeFailed,
+    /// The server has **quarantined** this account (ADR-0056, #54 tier 2):
+    /// it could not place the key in the filter or tell it apart from
+    /// another, so its PIR read is meaningless whatever it decoded to —
+    /// `NotFound` (which a complete set would call `0x0`), *another
+    /// account's balance* (an identity alias), or a failed checksum. An
+    /// error, never a number; returned for every decode outcome.
+    Quarantined,
 }
 
 /// Everything that can go wrong, as a legible message for the host.
@@ -115,6 +126,20 @@ pub enum SessionError {
     Codec(CodecError),
     /// The rewind client rejected the operation.
     Client(ClientError),
+    /// A `GET /quarantine` body the host supplied was malformed or over the
+    /// cap (ADR-0056).
+    Quarantine(QuarantineError),
+    /// The server's `x-risepir-quarantine` count on the answer is larger than
+    /// the list this session holds: it has quarantined more keys than the
+    /// host has fetched, so a quarantined key could slip through. Recoverable
+    /// — fetch `GET /quarantine`, call [`Session::set_quarantine`], and call
+    /// `finish` again.
+    QuarantineStale {
+        /// Keys the server says it holds.
+        advertised: usize,
+        /// Keys this session holds.
+        held: usize,
+    },
 }
 
 impl core::fmt::Display for SessionError {
@@ -140,6 +165,12 @@ impl core::fmt::Display for SessionError {
             Self::Wire(e) => write!(f, "wire: {e}"),
             Self::Codec(e) => write!(f, "delta codec: {e}"),
             Self::Client(e) => write!(f, "client: {e}"),
+            Self::Quarantine(e) => write!(f, "quarantine list: {e}"),
+            Self::QuarantineStale { advertised, held } => write!(
+                f,
+                "the server reports {advertised} quarantined keys but this session holds {held}; \
+                 fetch GET /quarantine (quarantine stale), set it, and call finish again"
+            ),
         }
     }
 }
@@ -152,6 +183,11 @@ impl From<WireError> for SessionError {
 impl From<CodecError> for SessionError {
     fn from(e: CodecError) -> Self {
         Self::Codec(e)
+    }
+}
+impl From<QuarantineError> for SessionError {
+    fn from(e: QuarantineError) -> Self {
+        Self::Quarantine(e)
     }
 }
 impl From<ClientError> for SessionError {
@@ -196,6 +232,12 @@ pub struct Session {
     pending_head: u64,
     pinned_block: u64,
     in_flight: Option<InFlight>,
+    /// The server's quarantine list (ADR-0056): empty until the host sets
+    /// it from `GET /quarantine`, and replaced wholesale each time.
+    quarantine: HashSet<AddressHash>,
+    /// The `x-risepir-quarantine` count the last answer carried, if the host
+    /// reported one. [`Self::finish`] refuses while it exceeds the held list.
+    advertised_quarantine: Option<usize>,
 }
 
 impl Session {
@@ -262,7 +304,48 @@ impl Session {
             pending_head: pinned_block,
             pinned_block,
             in_flight: None,
+            quarantine: HashSet::new(),
+            advertised_quarantine: None,
         }
+    }
+
+    /// Replaces the quarantine list with a `GET /quarantine` body
+    /// (`count:u32-le ‖ count × 32B`, ADR-0056). Validated before anything
+    /// is allocated: the count may not exceed
+    /// [`QUARANTINE_CAP`] and the length must be exactly `4 + 32·count`, so a
+    /// hostile server cannot make the page hold an unbounded list. Returns
+    /// the number of keys held.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Quarantine`] for a malformed or oversized body; the
+    /// previous list is kept.
+    pub fn set_quarantine(&mut self, body: &[u8]) -> Result<usize, SessionError> {
+        let keys = risepir_proto::decode_quarantine(body)?;
+        self.quarantine = keys.into_iter().collect();
+        Ok(self.quarantine.len())
+    }
+
+    /// How many keys the held quarantine list has.
+    pub fn quarantine_len(&self) -> usize {
+        self.quarantine.len()
+    }
+
+    /// Records the `x-risepir-quarantine` count the last `/answer` carried.
+    /// [`Self::finish`] then refuses ([`SessionError::QuarantineStale`])
+    /// while the server holds more keys than this session — so the check
+    /// does not rest on the host remembering to refetch.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Quarantine`] (`CountExceedsCap`) if `count` is above
+    /// [`QUARANTINE_CAP`] — a server cannot hold more than that.
+    pub fn advertise_quarantine(&mut self, count: u64) -> Result<(), SessionError> {
+        if count > QUARANTINE_CAP as u64 {
+            return Err(QuarantineError::CountExceedsCap { count }.into());
+        }
+        self.advertised_quarantine = Some(count as usize);
+        Ok(())
     }
 
     /// Whether the deployment declared a complete nonzero-balance set.
@@ -394,10 +477,27 @@ impl Session {
                 pending_head: self.pending_head,
             });
         }
+        // Also recoverable, for the same reason: the server has quarantined
+        // keys this session has not been told about yet.
+        if let Some(advertised) = self.advertised_quarantine {
+            if advertised > self.quarantine.len() {
+                return Err(SessionError::QuarantineStale {
+                    advertised,
+                    held: self.quarantine.len(),
+                });
+            }
+        }
 
         let InFlight { key, ctx, answer } = self.in_flight.take().expect("checked above");
         let (responses, at_block) = answer.expect("checked above");
         let lookup = self.client.finish(&key, &ctx, responses, at_block)?;
+
+        // ADR-0056, after decoding and for EVERY outcome: a quarantined
+        // key's read is `NotFound` (`0x0` for a complete set), another
+        // account's balance, or a failed checksum — never a balance.
+        if self.quarantine.contains(&key) {
+            return Ok(Outcome::Quarantined);
+        }
 
         Ok(match lookup {
             Lookup::Found(balance) => Outcome::Found(balance),

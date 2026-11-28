@@ -39,8 +39,18 @@ export const STATUS = Object.freeze({
   ZERO: 1,
   UNTRACKED: 2,
   DECODE_FAILED: 3,
+  /// The server has quarantined this account (ADR-0056): it could not place
+  /// the key or tell it apart from another, so whatever the read decoded to
+  /// (`0x0`, another account's balance, a failed checksum) is not a balance.
+  QUARANTINED: 4,
   ERROR: -1,
 });
+
+/// Largest `GET /quarantine` body this client will read: `count:u32-le` plus
+/// at most 1024 keys of 32 bytes (`QUARANTINE_CAP` in crates/risepir-proto).
+/// Enforced here *while streaming*, so a hostile server cannot make the page
+/// buffer more; the wasm module re-validates count and exact length.
+export const QUARANTINE_MAX_BYTES = 4 + 32 * 1024;
 
 /// The server no longer retains the deltas this client's hint needs — its
 /// delta ring has moved past our pinned block, or it re-bootstrapped onto
@@ -407,6 +417,10 @@ export class PirSession {
   /// secret, which is the failure that keeps returning correct balances
   /// while handing the server the bucket you asked for.
   lastQueryTail = "";
+  /// Whether the server predates ADR-0056 (answered `404` to
+  /// `/quarantine`) — such a server has no quarantine list and sends no
+  /// `x-risepir-quarantine` header.
+  quarantineSupported = true;
   /// Per-request silence budget; [`STALL_TIMEOUT_MS`] unless `connect`
   /// was given an override (which only the tests do — they need a stall
   /// to be observable in seconds rather than in 45 of them).
@@ -941,7 +955,95 @@ export class PirSession {
           `evicted the corrupt entry; reload to fetch a fresh hint`,
       );
     }
+
+    // The quarantine list (ADR-0056): fetched at init so a lookup can never
+    // run against a session that has not been told which keys to refuse.
+    await this.#loadQuarantine();
     return this;
+  }
+
+  /// `GET /quarantine` (ADR-0056): the keys the server could not place or
+  /// tell apart. Same-origin like every other request here. A `404` is a
+  /// server that predates the endpoint: empty list. Any other failure is
+  /// thrown — a client that cannot learn the list must not answer. The body
+  /// is read with a hard cap while streaming (a hostile server must not make
+  /// the page buffer more than [`QUARANTINE_MAX_BYTES`]).
+  async #fetchQuarantine() {
+    const watch = stallWatchdog(this.stallTimeoutMs);
+    try {
+      const resp = await this.#fetch(`${this.#base}/quarantine`, { signal: watch.signal });
+      watch.progress();
+      if (resp.status === 404) {
+        this.quarantineSupported = false;
+        return new Uint8Array(4); // count 0
+      }
+      if (!resp.ok) throw new PirError(`GET /quarantine: ${resp.status} ${await resp.text()}`);
+      const declared = Number(resp.headers.get("content-length") ?? 0);
+      if (declared > QUARANTINE_MAX_BYTES) {
+        throw new PirError(`GET /quarantine: declared ${declared} bytes, above the ${QUARANTINE_MAX_BYTES}-byte cap`);
+      }
+      if (!resp.body || typeof resp.body.getReader !== "function") {
+        const all = new Uint8Array(await resp.arrayBuffer());
+        if (all.length > QUARANTINE_MAX_BYTES) {
+          throw new PirError(`GET /quarantine: ${all.length} bytes, above the ${QUARANTINE_MAX_BYTES}-byte cap`);
+        }
+        return all;
+      }
+      const reader = resp.body.getReader();
+      const chunks = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        watch.progress();
+        total += value.length;
+        if (total > QUARANTINE_MAX_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new PirError(`GET /quarantine: more than ${QUARANTINE_MAX_BYTES} bytes, above the cap`);
+        }
+        chunks.push(value);
+      }
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.length;
+      }
+      return out;
+    } catch (e) {
+      throw watch.fired ? new TimeoutError(`GET /quarantine: no response for ${this.stallTimeoutMs / 1000}s`) : e;
+    } finally {
+      watch.stop();
+    }
+  }
+
+  /// Fetches the list and hands it to the wasm module, which validates the
+  /// count against the cap and the exact length before allocating.
+  async #loadQuarantine() {
+    const bytes = await this.#fetchQuarantine();
+    const n = this.exports.risepir_quarantine_set(this.#writeIn(bytes));
+    if (n < 0n) throw new PirError(`GET /quarantine: ${this.#lastError()}`);
+    return Number(n);
+  }
+
+  /// How many quarantined keys this session holds.
+  get quarantineCount() {
+    return this.exports.risepir_quarantine_count();
+  }
+
+  /// Reconciles the held list with an `/answer` response's
+  /// `x-risepir-quarantine` count (ADR-0056): refetch when it differs, then
+  /// tell the module the count so `risepir_finish` refuses if the list is
+  /// still behind it. The header is untrusted: 1–4 decimal digits or an error.
+  async #reconcileQuarantine(raw) {
+    if (!/^\d{1,4}$/.test(raw)) {
+      throw new PirError(`x-risepir-quarantine header was ${JSON.stringify(raw)} (expected a decimal count)`);
+    }
+    const advertised = Number(raw);
+    if (advertised !== this.quarantineCount) await this.#loadQuarantine();
+    if (this.exports.risepir_quarantine_advertise(advertised) !== 0) {
+      throw new PirError(`x-risepir-quarantine: ${this.#lastError()}`);
+    }
   }
 
   get complete() {
@@ -995,9 +1097,9 @@ export class PirSession {
   /// One private balance lookup.
   ///
   /// Returns `{ status, balanceWei, atBlock, serverComputeNs }`. The caller
-  /// must branch on `status`: UNTRACKED and DECODE_FAILED are *errors*, not
-  /// zero — the module returns them as distinct codes precisely so a UI
-  /// cannot collapse them into "0 ETH" by accident.
+  /// must branch on `status`: UNTRACKED, DECODE_FAILED and QUARANTINED are
+  /// *errors*, not zero — the module returns them as distinct codes
+  /// precisely so a UI cannot collapse them into "0 ETH" by accident.
   ///
   /// `serverComputeNs` is the server's own PIR answer time in nanoseconds,
   /// from `/answer`'s `x-risepir-answer-compute-ns` header (ADR-0039 §2).
@@ -1019,28 +1121,41 @@ export class PirSession {
       .join("");
 
     let serverComputeNs = null;
+    let quarantineHeader = null;
     const response = await this.#post(`/answer?epoch=${this.epoch}`, query, {
       onResponse: (resp) => {
         const h = resp.headers.get("x-risepir-answer-compute-ns");
         if (h !== null && /^\d{1,15}$/.test(h)) serverComputeNs = Number(h);
+        quarantineHeader = resp.headers.get("x-risepir-quarantine");
       },
     });
     this.traffic.responseBytes = response.length;
     const atBlock = e.risepir_answer(this.#writeIn(response));
     if (atBlock < 0n) throw new PirError(this.#lastError());
 
+    // ADR-0056: bring the quarantine list up to the count this very answer
+    // advertised *before* finishing. A server with no such header has no
+    // quarantine (it predates the feature), so there is nothing to reconcile.
+    if (quarantineHeader !== null) await this.#reconcileQuarantine(quarantineHeader);
+
     // The server may have advanced between /head and /answer. Catch up to
-    // exactly the block it answered at, then finish. One retry, not a
-    // loop: the module names the block it needs, and after syncing to
-    // that exact block the requirement is met by construction.
+    // exactly the block it answered at, then finish. Bounded retries, not a
+    // loop: the module names what it needs (the block to sync to, or a
+    // stale quarantine list to refetch), and after doing exactly that the
+    // requirement is met by construction.
     let status = e.risepir_finish();
-    if (status === STATUS.ERROR) {
+    for (let attempt = 0; status === STATUS.ERROR && attempt < 2; attempt++) {
       const why = this.#lastError();
-      if (!why.includes("sync")) throw new PirError(why);
-      await this.#syncTo(atBlock);
+      if (why.includes("quarantine stale")) {
+        await this.#loadQuarantine();
+      } else if (why.includes("sync")) {
+        await this.#syncTo(atBlock);
+      } else {
+        throw new PirError(why);
+      }
       status = e.risepir_finish();
-      if (status === STATUS.ERROR) throw new PirError(this.#lastError());
     }
+    if (status === STATUS.ERROR) throw new PirError(this.#lastError());
 
     let balanceWei = null;
     if (status === STATUS.FOUND) {

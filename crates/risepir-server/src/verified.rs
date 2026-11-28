@@ -40,10 +40,11 @@
 //!   become a **no-op** (upstream `delete` would have destroyed whatever
 //!   foreign slot fp-matched!), and an update falls through to `insert`
 //!   (which only ever writes *empty* slots and so cannot corrupt anyone).
-//! - [`Located::DuplicateTag`]: two slots match fp *and* tag (an
-//!   ingest bug, or a ground identity-collision pair — ~2^44.5 work for an
-//!   adversary who controls both keys). Structurally ambiguous — fail
-//!   loudly.
+//! - [`Located::DuplicateTag`]: two slots match fp *and* tag (an old
+//!   bootstrap's raw insert of a ground identity-collision pair — ~2^44.5
+//!   work for an adversary who controls both keys). Structurally
+//!   ambiguous: the apply path **quarantines** the key (ADR-0056) instead of
+//!   writing; a bare read returns the error.
 //! - [`Located::Corrupt`]: the key's entry was found but its balance
 //!   failed the value checksum — the cells themselves are damaged; fail
 //!   loudly, never serve from a store known to be corrupt.

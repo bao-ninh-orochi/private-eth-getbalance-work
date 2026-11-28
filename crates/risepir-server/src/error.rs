@@ -13,8 +13,7 @@ use risepir_proto::ValueError;
 ///
 /// An `Err` from [`crate::RisePirServer::apply_block`] — including the ones
 /// that fire partway through a block (`BalanceOverflow`/`InvalidWidth` via
-/// [`Self::Encode`], [`Self::TableFull`], [`Self::FingerprintAmbiguity`],
-/// [`Self::CorruptStoredValue`]) — means the whole call was a no-op: the
+/// [`Self::Encode`], [`Self::QuarantineFull`], [`Self::CorruptStoredValue`]) — means the whole call was a no-op: the
 /// block is all-or-nothing (ADR-0052), and a rejected block leaves the
 /// store, hints and block counter exactly as they were.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +31,10 @@ pub enum ServerError {
     Encode(ValueError),
     /// The cuckoo store's kick budget was exhausted while placing a new
     /// key (`key` not present under any of the `arity` candidate
-    /// buckets). See [`crate::RisePirServer::apply_block`] and
+    /// buckets). **No longer returned by [`crate::RisePirServer::apply_block`]**
+    /// (ADR-0056, #54): the key is quarantined and the block applies; the
+    /// variant remains for the error type's stability and for
+    /// [`crate::RisePirServer::full_rebuild`]-era callers. See [`crate::RisePirServer::apply_block`] and
     /// [`crate::RisePirServer::full_rebuild`] for recovery — the same
     /// recovery `IkpirServer::insert`'s `TableFull` documents: rebuild at
     /// a larger `num_buckets` from authoritative `(address, balance)`
@@ -67,11 +69,12 @@ pub enum ServerError {
     /// `crate::verified`) found an ambiguity it cannot resolve to one slot.
     ///
     /// `shadowed: false` — more than one slot matches both the fingerprint
-    /// and the `key_tag` (an ingest bug, or an *identity-collision pair*: two
-    /// keys with the same candidate set, fingerprint and `key_tag`). The
-    /// server cannot tell which slot belongs to the key, so the block is
-    /// rejected (and rolled back, ADR-0052) rather than guessed. Recovery:
-    /// re-bootstrap from the authoritative snapshot source (ADR-0011).
+    /// and the `key_tag` (an old bootstrap's raw insert of an
+    /// *identity-collision pair*: two keys with the same candidate set,
+    /// fingerprint and `key_tag`). **No longer produced by
+    /// [`crate::RisePirServer::apply_block`]** (ADR-0056, #54 tier 2): the
+    /// key is quarantined and the block applies. [`crate::RisePirServer::balance_of`]
+    /// still returns it, because it cannot name one slot.
     ///
     /// `shadowed: true` is **no longer produced** (ADR-0055, #54). A key
     /// whose own entry sits behind a foreign fingerprint-colliding slot is
@@ -110,6 +113,13 @@ pub enum ServerError {
     /// rather than assumed) cases of `update` returning `TableFull` or
     /// `insert` returning `NotFound`.
     Store(String),
+    /// A block would add a key to the quarantine set
+    /// ([`crate::Quarantine`], ADR-0056) beyond [`crate::QUARANTINE_CAP`].
+    /// An attacker (or a systemic fault) is producing unplaceable keys faster
+    /// than any honest chain would; the block is rolled back, so the store is
+    /// consistent at its previous head, and following stops. Raise the cap
+    /// only with the operator's eyes on the quarantine list.
+    QuarantineFull,
 }
 
 impl fmt::Display for ServerError {
@@ -147,6 +157,11 @@ impl fmt::Display for ServerError {
                  (re-bootstrap from the snapshot source)"
             ),
             Self::Store(msg) => write!(f, "store rejected write: {msg}"),
+            Self::QuarantineFull => write!(
+                f,
+                "quarantine full: this block would quarantine more than {} unplaceable keys",
+                crate::QUARANTINE_CAP
+            ),
         }
     }
 }
@@ -173,6 +188,7 @@ impl ServerError {
             Self::FingerprintAmbiguity { .. } => "FingerprintAmbiguity",
             Self::CorruptStoredValue => "CorruptStoredValue",
             Self::Store(_) => "Store",
+            Self::QuarantineFull => "QuarantineFull",
         }
     }
 }

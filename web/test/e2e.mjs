@@ -266,6 +266,37 @@ check(
   `setupResumed=${session.traffic.setupResumed}`,
 );
 
+// ── 3b. the quarantine list (ADR-0056) ────────────────────────────────
+//
+// A quarantined key is one the server could not place or tell apart; the
+// list is public and fetched at init. The mock never quarantines, so it must
+// be empty — but the wire format, the header, the same-origin fetch and the
+// wasm-side bounds are all exercised here.
+{
+  check("the session fetched the quarantine list at init (empty on the mock)", session.quarantineCount === 0, `count=${session.quarantineCount}`);
+  const q = await fetch(`${base}/quarantine`);
+  const body = new Uint8Array(await q.arrayBuffer());
+  check("GET /quarantine is 200 application/octet-stream", q.status === 200 && (q.headers.get("content-type") ?? "").startsWith("application/octet-stream"), `${q.status} ${q.headers.get("content-type")}`);
+  check("GET /quarantine on the mock is count 0 (4 zero bytes)", body.length === 4 && body.every((b) => b === 0), `[${Array.from(body).join(",")}]`);
+  check("x-risepir-quarantine is 0 on /quarantine", q.headers.get("x-risepir-quarantine") === "0", String(q.headers.get("x-risepir-quarantine")));
+  const h = await fetch(`${base}/head`);
+  check("x-risepir-quarantine is 0 on /head", h.headers.get("x-risepir-quarantine") === "0", String(h.headers.get("x-risepir-quarantine")));
+
+  // The wasm module bounds what it is handed: a count above the cap, and a
+  // length that does not match the count, are refused (previous list kept).
+  const e = session.exports;
+  const put = (bytes) => {
+    e.risepir_in_reserve(bytes.length);
+    new Uint8Array(e.memory.buffer, e.risepir_in_ptr(), bytes.length).set(bytes);
+    return bytes.length;
+  };
+  const le32 = (n) => new Uint8Array(new Uint32Array([n]).buffer);
+  check("wasm refuses a quarantine count above the cap", e.risepir_quarantine_set(put(le32(1025))) < 0n);
+  check("wasm refuses a quarantine body whose length lies", e.risepir_quarantine_set(put(le32(3))) < 0n);
+  check("a refused body keeps the held list", session.quarantineCount === 0);
+  check("a well-formed empty list is accepted", e.risepir_quarantine_set(put(le32(0))) === 0n);
+}
+
 // ── 4. a real lookup ──────────────────────────────────────────────────
 
 const recent = await session.recent();

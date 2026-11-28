@@ -57,6 +57,11 @@ const SETUP_MAGIC: [u8; 4] = *b"RPS1";
 const QUERY_MAGIC: [u8; 4] = *b"RPQ1";
 const RESPONSE_MAGIC: [u8; 4] = *b"RPR1";
 
+/// Response header carrying the number of quarantined keys (ADR-0056) on
+/// `/answer`, `/head`, `/setup` and `/sync`. Lives here, not in `node`, so the
+/// native client and the browser client's host share the exact name.
+pub const HEADER_QUARANTINE: &str = "x-risepir-quarantine";
+
 /// Errors from every `decode_*` function in this module.
 ///
 /// Every variant exists so a malformed, truncated, or adversarial byte

@@ -338,17 +338,42 @@ the address and undoes the system. It is an operator audit tool, full stop.
   the located `(bucket, slot)`, never through the store's fp-only first-match
   `update`/`delete`, so the foreign entry is untouched and the delta, ring,
   journal and rollback see an ordinary mutation (no format change).
-  What a grinding adversary still reaches, all fail-closed (the block is
-  rolled back, following stops as `Dead`, `/healthz` returns 503):
-  an identity-collision pair (same candidate set, fp and `key_tag`, an 89-bit
-  class, about 2^44.5) — the second key is indistinguishable from the first,
-  overwrites its slot, and reconcile disagrees on a block that touches both;
-  and `TableFull` (nine members of one class saturate the bucket pair; at
-  least 2^49). A targeted collision against a chosen victim is 2^57 per
-  victim. Quarantining a key that cannot be placed is a later change.
+  What a grinding adversary can still reach is **quarantined**, not a halt
+  (ADR-0056): an identity-collision pair (same candidate set, fp and
+  `key_tag`, an 89-bit class, about 2^44.5) and `TableFull` (nine members of
+  one class saturate the bucket pair; at least 2^49). A targeted collision
+  against a chosen victim is 2^57 per victim, not practical.
+- **Unplaceable keys are quarantined, and clients fail loudly for them
+  (ADR-0056).** A key the server cannot place (`TableFull`) or cannot tell
+  apart from another (`DuplicateTag`, or a second key with the same identity
+  in one block) goes into a public, capped (1024) list instead of stopping
+  the follow loop; every later change or credit for it is skipped. Its PIR
+  read is meaningless — `NotFound` (`0x0` in complete mode) when it was never
+  placed, *another account's balance* for an alias, or a failed checksum — so
+  every client checks the list **after decoding, for every outcome** and
+  returns an error: the native client and JSON-RPC front end
+  (`RpcError::Quarantined`) and the browser (`STATUS_QUARANTINED`). The list
+  is public chain data, identical for every client and fetched wholesale
+  (`GET /quarantine`, the size advertised in `x-risepir-quarantine`), so it
+  adds no per-query information. A hostile server is bounded: the cap, the
+  exact length, and a header over the cap are all rejected before allocating.
+  Persisted in `<state>.quarantine`, never older than base plus journal; a
+  malformed sidecar refuses to start. **Residuals:** (1) an alias pair split
+  across blocks is not detected — that needs a map of every key — so its
+  second key overwrites the first's slot unflagged; only the two
+  attacker-chosen colliding keys are involved, and each reads a wrong balance
+  only for the other (a victim collision is 2^89 for an alias), but state it
+  honestly: the two attacker accounts can read each other's balance. A block
+  touching both is caught. (2) Clients that ignore the new header and
+  endpoint (old pages, old front ends) are unsafe only for a quarantined key,
+  which is attacker-created; ship the new wasm promptly. (3) A quarantined
+  key stays so until a re-bootstrap. (4) Past 1024 keys following stops
+  (`QuarantineFull`, a `Dead` stop). The alternative that closes (1) — a
+  key-bound checksum — changes the record format and forces a re-bootstrap;
+  it is a future ADR.
 - **A rejected block changes nothing (ADR-0052).** `apply_block` is
-  all-or-nothing: if any change or credit fails (`TableFull`,
-  `FingerprintAmbiguity`, `CorruptStoredValue`, an unencodable balance),
+  all-or-nothing: if any change or credit fails (`QuarantineFull`,
+  `CorruptStoredValue`, an unencodable balance, a credit overflow),
   every store write the block already made is undone before the write lock
   is released, so `/answer`, `/setup` and the next autosave or shutdown save
   never see cells that the served hints do not describe. A failed block
@@ -371,6 +396,8 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | Hostile server OOMs/hangs a client | bounded: per-endpoint body caps + stall timeouts (§3) |
 | Disk corruption of the state file silently loads | detected at load: `RPST2` whole-file checksum |
 | Cuckoo false positive answers garbage for an absent account | ~2⁻⁶⁰ (ADR-0009), bounded by conformance sampling |
-| Adversary grinds colliding account keys to stop following (#54) | the cheap `Shadowed` pair (~2^28.5) is harmless (ADR-0055); an identity-collision pair (~2^44.5) or `TableFull` (≥2^49) still stops following, fail-closed and loud (§7) — **undefended against availability**, quarantine pending |
+| Adversary grinds colliding account keys to stop following (#54) | the cheap `Shadowed` pair (~2^28.5) is harmless (ADR-0055); an identity-collision pair (~2^44.5) or `TableFull` (≥2^49) is quarantined and following continues (ADR-0056, §7); past 1024 keys following stops (`QuarantineFull`, fail-closed, loud) |
+| Two attacker-chosen alias keys split across blocks read each other's balance | **undefended, narrowed** (§7, ADR-0056) — detecting it needs a map of every key; only the two colliding attacker keys are affected; a victim collision is 2^89 |
+| An old client ignores `x-risepir-quarantine` | unsafe only for a quarantined (attacker-created) key — ship the new wasm promptly (§7) |
 | LWE noise corrupts an SCF fingerprint cell → silent `0x0` | inherent to the filter layer, documented (ADR-0009 residual) |
 | Side channels in client decode | best-effort branchless scan upstream; a constant-time audit is out of scope (upstream SECURITY.md) |

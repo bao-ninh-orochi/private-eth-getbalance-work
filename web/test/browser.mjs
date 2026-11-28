@@ -924,6 +924,149 @@ check(
   );
 }
 
+// ── 3.4b the cached hint is verified, and heals itself (ADR-0065, #81) ────
+//
+// The cache used to hand back whatever bytes it held: a flipped bit on disk, an
+// entry written by another build, or a planted hint all booted, and a wrong hint
+// persisted across reloads even after the server was honest again. Each case
+// below tampers with the entry the previous boot left in IndexedDB, reloads, and
+// asserts the cache was *not* trusted: the ready line says "downloaded", one real
+// GET /setup went out, and a lookup is correct. The last case models the entry
+// Tier 1 cannot catch (a poisoned hint whose digest was fixed up to match): it
+// boots from the cache, its lookup fails the noise-margin self-check (ADR-0064)
+// instead of showing a number, and that failure evicts it, so the next boot is
+// a clean download. Mock only: each case re-downloads the hint.
+if (expectMock) {
+  // Runs in the page: opens the hint cache and leaves `db`, `meta`, `getChunk`,
+  // `putChunk`, `putMeta` in scope for the snippet appended to it.
+  const IDB_PRELUDE = `
+    const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const db = await req(indexedDB.open("risepir-hint-cache"));
+    const metas = await req(db.transaction("meta").objectStore("meta").getAll());
+    const meta = metas[0];
+    const done = (tx) => new Promise((res, rej) => { tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); });
+    const getChunk = (i) => req(db.transaction("chunks").objectStore("chunks").get([meta.epoch, i]));
+    const putChunk = async (rec) => { const tx = db.transaction("chunks", "readwrite"); tx.objectStore("chunks").put(rec); await done(tx); };
+    const putMeta = async (m) => { const tx = db.transaction("meta", "readwrite"); tx.objectStore("meta").put(m); await done(tx); };
+    const sha = async (u8) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", u8))).map((b) => b.toString(16).padStart(2, "0")).join("");
+  `;
+  const tamper = (body) => evaluate(`${IDB_PRELUDE} const out = await (async () => { ${body} })(); db.close(); return out;`);
+
+  const lookupViaDom = () =>
+    evaluate(`
+      const input = document.getElementById("address");
+      input.value = "${probe}";
+      document.getElementById("form").requestSubmit();
+      const deadline = Date.now() + 60000;
+      while (Date.now() < deadline) {
+        const box = document.getElementById("result");
+        const wei = box.querySelector(".wei");
+        const err = box.querySelector(".error");
+        if (wei) return { ok: true, wei: wei.textContent };
+        if (err) return { ok: false, error: err.textContent };
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return { ok: false, error: "timed out waiting for a result" };
+    `);
+
+  /// Reload, wait for boot, and report what the page says and how many body-
+  /// bearing GET /setup went out.
+  async function reload() {
+    const before = setupGetLog.length;
+    await send("Page.navigate", { url: `${base}/` });
+    const r = await pollForBoot(BOOT_BUDGET_MS);
+    const note = r?.ok ? await evaluate(`return document.getElementById("ready-note").textContent;`) : "";
+    return { ok: r?.ok === true, error: r?.error ?? "", note: note ?? "", gets: setupGetLog.length - before };
+  }
+
+  /// One tamper-then-reload case that must fall back to the network.
+  async function mustNotTrust(name, body) {
+    const before = await tamper(body);
+    const r = await reload();
+    check(`${name}: the page still boots`, r.ok, r.error);
+    check(`${name}: the entry is not trusted (ready line says downloaded, not cache)`, /downloaded/.test(r.note) && !/cache/i.test(r.note), JSON.stringify(r.note));
+    check(`${name}: exactly one real GET /setup followed`, r.gets === 1, `${r.gets} GET /setup`);
+    const l = await lookupViaDom();
+    check(`${name}: a lookup is correct`, l?.ok === true && l.wei === lookup?.wei, JSON.stringify(l));
+    return before;
+  }
+
+  const sane = await tamper(`
+    const chunks = await getChunk(0);
+    return { schema: meta.schema, complete: meta.complete, n: Array.isArray(meta.chunkSha256) ? meta.chunkSha256.length : -1,
+             hex: (meta.chunkSha256 ?? []).every((d) => /^[0-9a-f]{64}$/.test(d)), size: meta.chunkSize, haveChunk: !!chunks,
+             match: !!chunks && (await sha(chunks.bytes)) === meta.chunkSha256?.[0] };
+  `);
+  check(
+    "the cache entry carries schema 2, a per-chunk SHA-256 list and the chunk size, and chunk 0 matches its digest",
+    sane?.schema === 2 && sane.complete === true && sane.n >= 1 && sane.hex && sane.size === 16 * 1024 * 1024 && sane.match,
+    JSON.stringify(sane),
+  );
+
+  await mustNotTrust(
+    "one flipped byte in a stored chunk",
+    `const c = await getChunk(0); c.bytes[100] ^= 0xff; await putChunk(c); return true;`,
+  );
+  await mustNotTrust(
+    "a corrupted chunk digest in the meta record",
+    `const d = meta.chunkSha256?.[0] ?? "0".repeat(64); (meta.chunkSha256 ??= [])[0] = (d[0] === "0" ? "1" : "0") + d.slice(1); await putMeta(meta); return true;`,
+  );
+  await mustNotTrust(
+    "an entry from the old cache format (no schema, no digests)",
+    `delete meta.schema; delete meta.chunkSha256; delete meta.chunkSize; await putMeta(meta); return true;`,
+  );
+  await mustNotTrust(
+    "a missing chunk",
+    `const tx = db.transaction("chunks", "readwrite"); tx.objectStore("chunks").delete([meta.epoch, 0]); await done(tx); return true;`,
+  );
+
+  // After a clean download the entry is back in the current format, so the
+  // *next* boot is a cache hit again -- the self-healing did not just turn the
+  // cache off.
+  {
+    const r = await reload();
+    check("after the heal the next boot is served from the cache again", r.ok && /cache/i.test(r.note) && r.gets === 0, JSON.stringify(r));
+  }
+
+  // A poisoned hint with a matching digest passes every Tier 1 check. Random
+  // words from inside the first segment's hint (past the 137-byte header, short
+  // of the next segment's length prefix) still decode as a well-formed bundle,
+  // so only the noise-margin self-check can see it.
+  await tamper(`
+    const c = await getChunk(0);
+    const from = 4096;
+    const to = Math.min(c.bytes.length, from + 1_000_000);
+    for (let i = from; i < to; i += 65536) crypto.getRandomValues(c.bytes.subarray(i, Math.min(to, i + 65536)));
+    await putChunk(c);
+    (meta.chunkSha256 ??= [])[0] = await sha(c.bytes);
+    await putMeta(meta);
+    return true;
+  `);
+  {
+    const r = await reload();
+    check("a poisoned hint with a matching digest still boots from the cache (Tier 1 cannot see it)", r.ok && /cache/i.test(r.note) && r.gets === 0, JSON.stringify(r));
+    const l = await lookupViaDom();
+    check(
+      "...but its lookup fails the integrity self-check instead of showing a balance",
+      l?.ok === false && /integrity self-check/.test(l.error ?? ""),
+      JSON.stringify(l),
+    );
+    check("...and the error tells the user to reload for a fresh hint", /reload/i.test(l?.error ?? ""), JSON.stringify(l?.error));
+    const left = await evaluate(`
+      const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+      const db = await req(indexedDB.open("risepir-hint-cache"));
+      const n = await req(db.transaction("meta").objectStore("meta").count());
+      db.close();
+      return n;
+    `);
+    check("...and the poisoned entry was evicted by that failure", left === 0, `${left} meta records left`);
+    const next = await reload();
+    check("the next boot is not served from the poisoned entry", next.ok && /downloaded/.test(next.note) && next.gets === 1, JSON.stringify(next));
+    const l2 = await lookupViaDom();
+    check("...and a lookup is correct again", l2?.ok === true && l2.wei === lookup?.wei, JSON.stringify(l2));
+  }
+}
+
 // ── 3.5 the capacity gate actually gates (mock only) ─────────────────
 //
 // ADR-0032's REFUSE path is a designed no-op against mock's ~1.77 MB

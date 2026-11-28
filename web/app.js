@@ -658,7 +658,11 @@ async function lookup(event) {
         errorBlock(
           "Could not complete the lookup. ",
           "The answer failed the client's integrity self-check (possibly corrupted or tampered " +
-            "with, or decoded against a hint that does not match), so no balance is shown.",
+            "with, or decoded against a hint that does not match), so no balance is shown." +
+            // The saved hint was dropped (ADR-0065); only a reload fetches a fresh one.
+            (e.hintEvicted
+              ? " The hint saved in this browser was removed, so reload the page to download a fresh one."
+              : ""),
         ),
       ]);
     } else if (e instanceof PirError) {

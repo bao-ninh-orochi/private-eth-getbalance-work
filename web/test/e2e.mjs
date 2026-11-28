@@ -774,6 +774,128 @@ check(
       );
     }
   }
+
+  // ── 9b. a 206 that does not continue the bytes already held is refused (#81) ──
+  //
+  // The positive test above shows an honest 206 is accepted. The danger is the
+  // other direction: the resume used to splice whatever a 206 carried at the
+  // offset already held, never reading `Content-Range`, so a hostile or buggy
+  // server (or middlebox) could hand over bytes from somewhere else, or a 206
+  // nobody asked for, and the page would boot from the splice. Each variant
+  // below must end in a `PirError` naming the 206, never a session and never a
+  // stall; the next attempt restarts at byte 0 because nothing is cached.
+  const len = fullSetupBytes.length;
+  const tailFrom = (first, last = len - 1) => fullSetupBytes.subarray(first, last + 1);
+  const variants = [
+    {
+      name: "a wrong first byte (the range starts one byte late)",
+      response: () => ({
+        body: tailFrom(truncateAt + 1),
+        headers: { "content-range": `bytes ${truncateAt + 1}-${len - 1}/${len}` },
+      }),
+    },
+    {
+      name: "a wrong instance length",
+      response: () => ({
+        body: tailFrom(truncateAt),
+        headers: { "content-range": `bytes ${truncateAt}-${len - 1}/${len + 7}` },
+      }),
+    },
+    {
+      name: "a range that stops short of the end",
+      response: () => ({
+        body: tailFrom(truncateAt, len - 2),
+        headers: { "content-range": `bytes ${truncateAt}-${len - 2}/${len}` },
+      }),
+    },
+    {
+      name: "a Content-Length that disagrees with the range",
+      response: () => ({
+        body: tailFrom(truncateAt),
+        headers: {
+          "content-range": `bytes ${truncateAt}-${len - 1}/${len}`,
+          "content-length": String(len - truncateAt - 1),
+        },
+      }),
+    },
+    {
+      name: "no Content-Range at all",
+      response: () => ({ body: tailFrom(truncateAt), headers: {} }),
+    },
+    {
+      name: "an unparseable Content-Range",
+      response: () => ({ body: tailFrom(truncateAt), headers: { "content-range": `bytes ${truncateAt}-${len - 1}/*` } }),
+    },
+    {
+      name: "a different ETag than the one the bytes were downloaded against",
+      response: () => ({
+        body: tailFrom(truncateAt),
+        headers: { "content-range": `bytes ${truncateAt}-${len - 1}/${len}`, etag: `${etagValue}-other` },
+      }),
+    },
+  ];
+
+  async function bootAgainst(stub) {
+    let err = null;
+    const out = await Promise.race([
+      connect(base, { wasmBytes, fetchImpl: stub, stallTimeoutMs: 1200, onProgress: () => {} }).catch((e) => {
+        err = e;
+        return null;
+      }),
+      new Promise((resolve) => setTimeout(() => resolve("hung"), 12_000)),
+    ]);
+    return { out, err };
+  }
+
+  for (const v of variants) {
+    let first = true;
+    const stub = async (input, init) => {
+      const url = String(input);
+      if (!url.includes("/setup")) return fetch(url, init);
+      if (first) {
+        first = false;
+        return new Response(truncatedThenHangStream(init.signal), {
+          status: 200,
+          headers: { "content-length": String(len), "x-risepir-mode": modeHeaderValue, etag: etagValue },
+        });
+      }
+      const { body, headers } = v.response();
+      return new Response(body, {
+        status: 206,
+        headers: { "x-risepir-mode": modeHeaderValue, etag: etagValue, ...headers },
+      });
+    };
+    const { out, err } = await bootAgainst(stub);
+    check(
+      `a 206 with ${v.name} is refused with a PirError, never a boot`,
+      out === null && err instanceof PirError && !(err instanceof TimeoutError) && /GET \/setup: 206/.test(err.message),
+      out === "hung" ? "hung" : `${err?.constructor?.name}: ${err?.message}`,
+    );
+  }
+
+  {
+    // A 206 for a request that carried no Range: nothing was held, so there is
+    // nothing for it to continue.
+    const stub = async (input, init) => {
+      const url = String(input);
+      if (!url.includes("/setup")) return fetch(url, init);
+      return new Response(fullSetupBytes, {
+        status: 206,
+        headers: {
+          "content-range": `bytes 0-${len - 1}/${len}`,
+          "content-length": String(len),
+          "x-risepir-mode": modeHeaderValue,
+          etag: etagValue,
+        },
+      });
+    };
+    const { out, err } = await bootAgainst(stub);
+    check(
+      "a 206 answering a request that sent no Range is refused with a PirError, never a boot",
+      out === null && err instanceof PirError && /GET \/setup: 206/.test(err.message),
+      out === "hung" ? "hung" : `${err?.constructor?.name}: ${err?.message}`,
+    );
+  }
 }
 
 // ── 10. an absurd /setup Content-Length is refused before any allocation ──

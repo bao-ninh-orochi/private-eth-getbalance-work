@@ -2148,7 +2148,7 @@ described above (`crates/risepir-rpc/tests/journal.rs`). `cargo clippy
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` all pass — see
 this change's commit for the literal output.
 
-### ADR-0038 — Persist the hint in IndexedDB, keyed by epoch, with server-side `Range`/`If-Range` resume **[NEW — builds ADR-0019's deferred hint caching, unblocked by ADR-0033]**
+### ADR-0038 — Persist the hint in IndexedDB, keyed by epoch, with server-side `Range`/`If-Range` resume **[NEW — builds ADR-0019's deferred hint caching, unblocked by ADR-0033]** **[AMENDED IN PART by ADR-0065 — the record format is now `schema: 2` with a SHA-256 per chunk, verified before every use; a damaged, old-format or rejected entry is evicted and re-downloaded; a `206` must continue the bytes held; a lookup that fails the noise-margin self-check evicts a cached or resumed hint. The key, the single retained epoch, the server's authority and the `Range`/`If-Range` design are unchanged]**
 
 **Chosen:** the browser client persists the raw `GET /setup` bytes in
 IndexedDB, in ~16 MiB chunks, keyed by the hint-lineage epoch
@@ -2317,6 +2317,29 @@ evidence — no state large enough to make a network transfer itself
 observable was exercised here — but the wire count is the property that
 actually matters and it is exact regardless of scale: a cache hit issues
 `GET /head` and nothing else.
+
+**Amended by ADR-0065 (#81): the cache record and its eviction rules.** The
+record format is bumped to `schema: 2`: the `meta` record gains `schema`,
+`chunkSize` and `chunkSha256` (one lowercase-hex SHA-256 per ~16 MiB chunk,
+computed when the chunk is flushed), next to the existing `epoch`, `mode`,
+`pinnedBlock`, `etag`, `totalBytes`, `bytesWritten`, `complete`, `updatedAt`.
+The IndexedDB database version and the two stores are unchanged. The eviction
+rules above ("a missing or short chunk ... cannot be trusted") are extended:
+an entry is evicted, and the boot falls through to the network, when
+- it has no `schema: 2`, or its digest list, chunk size or lengths do not fit
+  its `totalBytes` (an entry from before the bump costs one re-download);
+- any chunk, on a complete replay *or* in the replayed prefix of a resumed
+  partial entry, is missing, the wrong length, or does not hash to its recorded
+  digest (checked before a byte is copied into the wasm buffer);
+- `risepir_init` rejects the bytes (so a cached bundle the client's setup policy,
+  ADR-0062, no longer accepts cannot wedge boot);
+- the decoded epoch differs from the one `/head` named, which is now also checked
+  after a *network* load, where the bytes would otherwise be stored under the
+  wrong key;
+- a `206` does not continue the bytes held;
+- a lookup fails the noise-margin self-check (ADR-0064) while the hint came from
+  the cache or a resumed download.
+If `crypto.subtle` is unavailable (a non-secure context) nothing is cached.
 
 **Pinned by:** `crates/risepir-http/tests/setup_range.rs` (`Range`/`If-Range`
 handler behaviour, including the regeneration-splice hazard above and a
@@ -4641,3 +4664,28 @@ So the lookup does the same single matvec as before and the gate costs about 40 
 **Operator.** Rebuild the web assets (`cargo run -p xtask --release -- web`) and restart the server; no wire, store or state format moves. Clients should be updated together: an old client has no gate and keeps reading a corrupted response as `0x0`.
 
 **Status:** implemented for #60. ADR-0009's "Residual" paragraph is amended by it.
+
+
+### ADR-0065 — Hint-cache integrity: per-chunk digests, self-healing eviction, Content-Range validation **[NEW]**
+
+**Context:** issue #81, part 2. The browser keeps the 553.82 MB hint in IndexedDB (ADR-0038) and reuses it on every later visit. Nothing checked those bytes: the cache key is a server-sent header, `epoch` covers the seeds and dimensions but not the hint cells, and a cached bundle that failed `risepir_init` was not evicted. So a flipped bit on disk, a truncated or spliced download, or a planted hint all booted; a wrong hint gave wrong answers; and the cache made that persist across reloads, even after the server was honest again, until the user cleared site data. A `206` was also spliced at the offset already held without reading `Content-Range`, so a response that was not the continuation of those bytes was accepted. With ADR-0064 a wrong hint now fails every lookup loudly instead of reading as `0x0`, which makes self-healing possible.
+
+**Chosen (Tier 1, all client-side, `web/pir.js`).**
+1. **A SHA-256 per chunk.** When a ~16 MiB chunk is flushed, `crypto.subtle.digest` hashes it and the hex digest goes into the `meta` record with `schema: 2` and `chunkSize`. Per chunk, so no whole-body buffer and the memory budget (ADR-0032) is untouched; 553.82 MB is 34 hashes. Every chunk is hashed again and compared before a byte reaches the wasm buffer, on a complete replay and on the replayed prefix of a resumed partial entry. Any mismatch, a missing chunk, a wrong chunk length, or a malformed digest list evicts the epoch and falls through to the network. A record without `schema: 2` is a miss and is evicted, so the format bump costs one re-download. Without `crypto.subtle` (non-secure context; the public origin and `localhost` are secure) nothing is cached rather than cached unverified.
+2. **Evict when `risepir_init` fails.** Evicted whatever the source of the bytes, since a bundle the module rejects is not worth keeping. A cached bundle the setup policy (ADR-0062) now refuses can no longer wedge boot.
+3. **Evict and advise a reload when a lookup fails the noise-margin self-check (ADR-0064) and the hint came from the cache or a resumed download.** The page says the saved hint was removed and to reload (`web/app.js`; the error carries `hintEvicted`). A hint downloaded in one go from the live server is not evicted on that signal: a corrupted answer is the likelier cause there and a re-download costs the whole hint. (A poisoned one-shot download is cached, fails its first lookups, and is evicted by the first failing lookup of the *next* boot, which reads it back from the cache.)
+4. **Compare the decoded epoch with `/head`'s after a network load too.** A mismatch evicts and throws; previously a mislabelled bundle was stored under the wrong key. (A re-bootstrap between `/head` and `/setup` also lands here: one clean error, reload.)
+5. **Validate every `206`.** It must answer a `Range` that was sent; `Content-Range` must match `^bytes (\d+)-(\d+)/(\d+)$` with `first` equal to the offset held, `last = total - 1` and an instance length equal to the total; `Content-Length`, if present, must equal `last - first + 1`; `ETag`, if present, must equal the one the held bytes came from. Anything else evicts the epoch and throws `PirError("GET /setup: 206 does not continue the bytes already held")` (or "... received but no Range was sent"), so the next attempt starts at byte 0. This is the other half of ADR-0038's `If-Range` rule: the server declines to bridge a regeneration, and the client now refuses a continuation that is not one.
+6. **The JS body caps and the `/setup` `Content-Length` ceiling (ADR-0062) are unchanged**, and a resumed entry's recorded `bytesWritten` must now be a whole number of chunks.
+
+**Not chosen: the parameter fingerprint.** The cached bytes are the parameter set: every parameter is inside the encoded bundle, so the chunk digests cover it, and the setup policy checks (ADR-0062) run on every load. A second "params fingerprint" in `meta` would be one more thing to drift.
+
+**Tier 2, deferred: a server-published digest.** The server would send `x-risepir-setup-digest = SHA-256(concat(SHA-256(chunk_i)))` over the same chunking, and `/head` the digests of the last few retained bundles, so a client could check streaming bytes and a cache pinned at an older block against the live server. It protects against corruption or truncation between the server's cached bytes and the client's disk that TLS and Tier 1 did not already catch, and against a persisted poisoned entry after the server turns honest (the poisoned bytes' digest is not in the honest server's list). It does **not** protect against a hostile server (it can serve a poisoned hint with a matching digest) or an on-path attacker without TLS (same). Tier 1 plus the margin gate already give self-healing for the honest-again case, and Tier 2 needs a protocol addition and a server-side `sha2` dependency (ONR-039 checks), so it is not built. Revisit if a deployment stops serving over TLS, or if a second operator can serve hints.
+
+**What Tier 1 does and does not protect against.** It catches accidental corruption of a stored entry (bit rot, a partial or interrupted write, a truncated or spliced resume, an entry from an older build, a hand edit that left the digests behind) and turns a persisted bad entry into one failed lookup and one re-download. It does **not** authenticate the hint: the digests live in the same IndexedDB as the chunks, so whoever can rewrite both (a malicious browser extension, a DevTools edit that fixes the digest, the server at download time) is not stopped by the digest. For a hint that passes Tier 1 but is wrong, the only defence is the noise-margin self-check, which turns it into an error unless the shift is a multiple of Δ (ADR-0064's documented residual); a hostile server is outside this ADR (threat model §4.2).
+
+**Pinned by:** `web/test/e2e.mjs` section 9b (a `206` with a wrong first byte, wrong or short range, wrong instance length, wrong `Content-Length`, missing or unparseable `Content-Range`, a different `ETag`, or with no `Range` sent is a `PirError`, never a boot; the honest `206` of section 9 still resumes). `web/test/browser.mjs` section 3.4b (real IndexedDB, mock only): the entry carries `schema: 2` and digests; a flipped byte in a chunk, a corrupted digest, an old-format entry and a missing chunk each boot from a fresh download with a correct lookup; the next boot is a cache hit again; a poisoned chunk with a fixed-up digest boots from the cache, its lookup fails the integrity self-check and tells the user to reload, the entry is evicted, and the next boot downloads.
+
+**Operator.** None: web assets only; no wire, server or state format moves. Browsers that hold a `schema: 1` entry re-download once (~554 MB at the deployed geometry).
+
+**Status:** implemented for #81 part 2 (part 1, the wedged session, is `risepir_cancel`).

@@ -80,6 +80,14 @@
 //!   checkpoint could not verify is queued in a bounded reservoir and
 //!   drained a couple at a time once checkpoints resume normally (ADR-0036
 //!   §4) — deferring verification rather than skipping it outright.
+//! - Which blocks and which accounts a checkpoint compares is **unpredictable
+//!   to the feed provider** (ADR-0059, #55): every applied block independently
+//!   runs a checkpoint with probability `1/reconcile_every` from a
+//!   process-private CSPRNG, the accounts are a uniform draw (not the lowest
+//!   addresses) of the deduplicated touched set, and in complete mode one
+//!   withdrawal recipient is always drawn as well. Sampling bounds a feed that
+//!   corrupts *many* accounts; it does not catch a single-account, single-block
+//!   lie with any useful probability (`docs/threat-model.md` §6).
 
 use std::collections::{HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -88,6 +96,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ikpir_common::SimpleConfig;
+use rand::rngs::StdRng;
+use rand::seq::{index, IndexedRandom, SliceRandom};
+use rand::{Rng, SeedableRng};
 use risepir_feed::rpc::{Address, FetchedBlock, RpcClient, RpcFeed};
 use risepir_feed::snapshot;
 use risepir_feed::FeedError;
@@ -180,15 +191,16 @@ fn check_link(last_hash: Option<[u8; 32]>, fetched: &FetchedBlock, strikes: u32)
 /// the follow loop; see the module docs and ADR-0027 for why only a value
 /// mismatch halts.
 ///
-/// Chosen from the actual cadence, not a round number picked in the air:
-/// at the default `reconcile_every` (30 blocks) and mainnet's ~12 s block
-/// time, one checkpoint runs every 30 × 12 s = 360 s = **6 min** of chain
-/// time. `20` consecutive dark checkpoints is therefore 20 × 6 min =
-/// **120 min (~2 h)** — comfortably past a single transient hiccup at the
-/// reference provider, and matching the ~2-hour completely-dark catch-up
-/// this repo actually hit on 2026-07-26 (`docs/deploy.md` §5.3), which is
-/// the incident this constant exists to make loud the *next* time it
-/// happens instead of the operator finding out afterward from the log.
+/// Calibrated when the cadence was fixed at one checkpoint per 30 blocks
+/// (30 × 12 s = **6 min** of chain time, so `20` consecutive dark checkpoints
+/// were ~2 h, matching the ~2-hour completely-dark catch-up this repo hit on
+/// 2026-07-26, `docs/deploy.md` §5.3 — the incident this constant exists to
+/// make loud). Since ADR-0059 a checkpoint runs on average once per
+/// `reconcile_every` blocks, and the default is 8: one per ~96 s of chain
+/// time on average, so `20` consecutive dark checkpoints are now ~32 min on
+/// average (and vary run to run). The threshold is a count of checkpoints and
+/// was left alone; an operator who wants the old ~2 h wall-clock window can
+/// raise it in `risepir-http`.
 ///
 /// That `~2 h` is **chain** time, and only equals wall-clock while the
 /// deployment is following the head. A catch-up replay applies blocks far
@@ -373,9 +385,12 @@ pub struct MainnetConfig {
     /// up*, `finalized` is at most a block or two ahead, so the lookahead
     /// naturally degenerates to 0–1 and this changes nothing.
     pub prefetch: usize,
-    /// Reconcile every N applied blocks (`0` disables — not recommended).
+    /// Reconcile on average once per N applied blocks: each block
+    /// independently runs a checkpoint with probability `1/N` (ADR-0059).
+    /// `1` = every block; `0` disables (not recommended).
     pub reconcile_every: u64,
-    /// Sampled addresses per reconciliation.
+    /// Addresses drawn uniformly from the touched set per checkpoint (plus
+    /// one withdrawal recipient in complete mode).
     pub reconcile_samples: usize,
     /// Delta-ring retention, blocks.
     pub ring_capacity: usize,
@@ -479,8 +494,11 @@ impl Default for MainnetConfig {
             // deployment posture is "following the head", where it does
             // nothing. An operator facing a long replay asks for it.
             prefetch: 1,
-            reconcile_every: 30,
-            reconcile_samples: 8,
+            // ADR-0059: a mean interval, not a fixed one. 8 / 2 (+1
+            // withdrawal recipient in complete mode) costs ~0.375-0.5
+            // reference requests per block, against ~0.27-0.33 before.
+            reconcile_every: 8,
+            reconcile_samples: 2,
             ring_capacity: 600,
             lwe_dim: None,
             web_dir: None,
@@ -1347,8 +1365,10 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
     node.set_follow_configured(true);
     if cfg.reconcile_every > 0 {
         logln!(
-            "risepir-rpc mainnet: reconcile: every {} block(s), {} sample(s) per checkpoint against {} — \
-             GET /healthz reports this check's own health (reconcile_* fields, ADR-0027)",
+            "risepir-rpc mainnet: reconcile: a checkpoint on average once per {} block(s) (each block \
+             independently, unpredictably), {} random sample(s) per checkpoint (+1 withdrawal recipient on a \
+             complete set) against {} — GET /healthz reports this check's own health (reconcile_* \
+             fields, ADR-0027, ADR-0059)",
             cfg.reconcile_every, cfg.reconcile_samples, cfg.confirm_url
         );
     } else {
@@ -1744,6 +1764,10 @@ async fn follow_loop(
     // §4) — addresses queued here during a blind checkpoint are verified
     // later, a couple at a time, once checkpoints run normally again.
     let mut reservoir = DeferredReservoir::default();
+    // Seeds every reconcile choice (ADR-0059): one ChaCha12 stream from the
+    // OS, private to this process, created once. `StdRng` is `Send`, so it
+    // can live across the `.await`s below (`rand::rng()` could not).
+    let mut rng = StdRng::from_os_rng();
     // Cumulative `/answer` compute count/seconds as of the *previous*
     // applied block — `None` until this run has actually applied one
     // (the CSV's `answers_since_prev_block`/
@@ -2131,7 +2155,7 @@ async fn follow_loop(
             node.note_recent(changed.iter().map(|(addr, _)| *addr))
                 .await;
 
-            if cfg.reconcile_every > 0 && n.is_multiple_of(cfg.reconcile_every) {
+            if checkpoint_due(&mut rng, cfg.reconcile_every) {
                 // Free: `finalized` and `n` (the block just applied) are
                 // both already in hand, so this adds no new trust
                 // dependency (ADR-0036 §3).
@@ -2146,6 +2170,7 @@ async fn follow_loop(
                     cfg.complete,
                     cfg.reconcile_samples,
                     cfg.reconcile_every,
+                    &mut rng,
                     &mut reservoir,
                 )
                 .await;
@@ -2160,6 +2185,79 @@ async fn follow_loop(
 
         tokio::time::sleep(POLL_INTERVAL).await;
     }
+}
+
+/// Whether this applied block runs a reconcile checkpoint (ADR-0059): an
+/// independent Bernoulli trial with probability `1 / every`, so *which*
+/// blocks are checked is unpredictable to anyone without the process-private
+/// seed — unlike the old `n % every == 0`, which named the checked blocks in
+/// advance. `0` never (reconcile disabled); `1` always, without consuming
+/// randomness. Not conditioned on `lag`: a trial that hits during a catch-up
+/// is *deferred* by [`reconcile`] (ADR-0036), which is what feeds the
+/// deferred reservoir and the catch-up health fields.
+fn checkpoint_due<R: Rng + ?Sized>(rng: &mut R, every: u64) -> bool {
+    match every {
+        0 => false,
+        1 => true,
+        n => rng.random_range(0..n) == 0,
+    }
+}
+
+/// `addrs` without duplicates, keeping first occurrences in order. (The
+/// `Vec::dedup` this replaces removed only *adjacent* duplicates, so an
+/// address in both `changed` and `credited` was usually kept twice and spent
+/// two of the checkpoint's samples on one account — #55.)
+fn dedup_addresses(addrs: impl IntoIterator<Item = Address>) -> Vec<Address> {
+    let mut seen = HashSet::new();
+    addrs.into_iter().filter(|a| seen.insert(*a)).collect()
+}
+
+/// Choose which accounts one checkpoint asks the reference about (ADR-0059).
+///
+/// `pool` is the deduplicated, non-quarantined touched set (`changed`, plus
+/// `credited` in complete mode); `credited` is the deduplicated,
+/// non-quarantined withdrawal recipients — **empty in partial mode**, where
+/// credits to untracked recipients are skipped and so are never sampled.
+///
+/// Returns `(ordered, want)`. The first `want` entries are the checkpoint's
+/// samples: `min(samples, pool.len())` addresses drawn uniformly without
+/// replacement from `pool` (no dependence on address order), then, if
+/// `credited` has a recipient not already drawn, one more drawn uniformly from
+/// those (the withdrawal stratum: ~16 recipients against ~300 changed
+/// accounts, so a uniform draw over the union would reach them ~5% of the
+/// time). The rest of `ordered` are uniformly drawn fallbacks, up to
+/// `2 × want` entries in all, which [`sample_reference`] walks only when a
+/// fetch fails — the old attempt budget (ADR-0036 §1), unchanged.
+fn pick_samples<R: Rng + ?Sized>(
+    rng: &mut R,
+    pool: &[Address],
+    credited: &[Address],
+    samples: usize,
+) -> (Vec<Address>, usize) {
+    // Enough random distinct indices for the largest possible budget.
+    let draw = pool.len().min(samples.saturating_add(1).saturating_mul(2));
+    let mut idx = index::sample(rng, pool.len(), draw).into_vec();
+    // `sample` does not promise a uniformly random order.
+    idx.shuffle(rng);
+    let k = samples.min(pool.len());
+    let mut ordered: Vec<Address> = idx[..k].iter().map(|&i| pool[i]).collect();
+    let taken: HashSet<Address> = ordered.iter().copied().collect();
+    let remaining: Vec<Address> = credited
+        .iter()
+        .copied()
+        .filter(|a| !taken.contains(a))
+        .collect();
+    let stratum = remaining.choose(rng).copied();
+    ordered.extend(stratum);
+    let want = ordered.len();
+    ordered.extend(
+        idx[k..]
+            .iter()
+            .map(|&i| pool[i])
+            .filter(|a| Some(*a) != stratum),
+    );
+    ordered.truncate(want.saturating_mul(2));
+    (ordered, want)
 }
 
 /// The reconcile loop's view of "ask an independent source for the balance
@@ -2636,8 +2734,10 @@ fn maybe_escalate(health: &ReconcileHealth, reconcile_every: u64) {
     ));
 }
 
-/// Diff up to `samples` of block `n`'s own touched accounts against the
-/// independent provider at height `n`, classify the checkpoint
+/// Diff a random sample of block `n`'s own touched accounts against the
+/// independent provider at height `n` ([`pick_samples`], ADR-0059: `samples`
+/// uniform draws from the deduplicated touched set, plus one withdrawal
+/// recipient in complete mode), classify the checkpoint
 /// ([`classify_checkpoint`]), record it into `node`'s reconcile health
 /// ([`risepir_http::NodeState::record_reconcile_checkpoint`]), and log it —
 /// every checkpoint, including a dark or deferred one.
@@ -2654,10 +2754,11 @@ fn maybe_escalate(health: &ReconcileHealth, reconcile_every: u64) {
 /// are verified later (ADR-0036 §4) once checkpoints are no longer
 /// deferred.
 ///
-/// Otherwise, up to `samples.saturating_mul(2)` fetches are attempted
+/// Otherwise, up to twice the number of picked samples are attempted
 /// ([`sample_reference`], ADR-0036 §1) — bounding a fully-failing
 /// checkpoint's request volume without needing the whole ~300-address
-/// candidate list to be walked first. A fetch failure is not evidence of
+/// candidate list to be walked first; a failed fetch is replaced by the next
+/// uniformly drawn fallback. A fetch failure is not evidence of
 /// anything wrong with *this* deployment; it only marks that sample
 /// [`SampleResult::FetchFailed`] (logged verbatim at most
 /// [`FailureLogger::VERBATIM_CAP`] times, ADR-0036 §5). A value
@@ -2689,26 +2790,32 @@ async fn reconcile<C: ConfirmSource>(
     complete: bool,
     samples: usize,
     reconcile_every: u64,
+    rng: &mut (impl Rng + Send),
     reservoir: &mut DeferredReservoir,
 ) -> ReconcileOutcome {
     // Tx-changed accounts are exact in both modes; credited recipients
-    // are only guaranteed tracked in complete mode.
-    let mut candidates: Vec<Address> = changed.iter().map(|(a, _)| *a).collect();
-    if complete {
-        candidates.extend(credited.iter().map(|(a, _)| *a));
-    }
-    candidates.dedup();
+    // are only guaranteed tracked in complete mode (in partial mode the
+    // withdrawal stratum is empty too).
+    let credited: &[(Address, Balance)] = if complete { credited } else { &[] };
+    let union = dedup_addresses(changed.iter().chain(credited.iter()).map(|(a, _)| *a));
     // A quarantined key has no trustworthy slot (ADR-0056): the store would
     // read `0` for an unplaced key and another account's balance for an
     // alias, so comparing it against the reference would halt a healthy
     // deployment. Never sampled.
-    let mut kept = Vec::with_capacity(candidates.len());
-    for a in candidates {
+    let mut candidates = Vec::with_capacity(union.len());
+    let mut kept: HashSet<Address> = HashSet::with_capacity(union.len());
+    for a in union {
         if !node.is_quarantined(&keccak256(&a)).await {
-            kept.push(a);
+            kept.insert(a);
+            candidates.push(a);
         }
     }
-    let candidates = kept;
+    let credited_pool = dedup_addresses(
+        credited
+            .iter()
+            .map(|(a, _)| *a)
+            .filter(|a| kept.contains(a)),
+    );
     let candidate_count = candidates.len();
 
     // Deferred: decided from `lag` alone, via the same pure classifier the
@@ -2728,13 +2835,14 @@ async fn reconcile<C: ConfirmSource>(
         return ReconcileOutcome::Continued;
     }
 
-    let budget = samples.saturating_mul(2);
+    let (picked, want) = pick_samples(rng, &candidates, &credited_pool, samples);
+    let budget = want.saturating_mul(2);
     let deadline = tokio::time::Instant::now() + RECONCILE_CHECKPOINT_DEADLINE;
-    let outcomes = sample_reference(confirm, n, &candidates, samples, budget, deadline).await;
+    let outcomes = sample_reference(confirm, n, &picked, want, budget, deadline).await;
 
     let mut failures = FailureLogger::new();
     let mut results: Vec<SampleResult> = Vec::with_capacity(outcomes.len());
-    for (addr, outcome) in candidates.iter().zip(outcomes.iter()) {
+    for (addr, outcome) in picked.iter().zip(outcomes.iter()) {
         match outcome {
             Err(e) => {
                 failures.log(addr, n, e);
@@ -3563,6 +3671,7 @@ mod tests {
             true,
             8,
             1,
+            &mut StdRng::seed_from_u64(1),
             &mut reservoir,
         )
         .await;
@@ -3579,6 +3688,7 @@ mod tests {
             true,
             8,
             1,
+            &mut StdRng::seed_from_u64(1),
             &mut reservoir,
         )
         .await;
@@ -3651,6 +3761,7 @@ mod tests {
             true,
             8,
             1,
+            &mut StdRng::seed_from_u64(1),
             &mut reservoir,
         )
         .await
@@ -3749,6 +3860,254 @@ mod tests {
         let confirm = Scripted::new([Ok(12_345), Ok(12_345)]);
         let out = reconcile_one(&confirm, &node, other).await;
         assert!(matches!(out, ReconcileOutcome::Halted(_)));
+    }
+
+    // ── ADR-0059 (#55): unpredictable sampling ──────────────────────────
+
+    /// A reference that answers `0` for everything (the stores in these
+    /// tests hold none of the sampled addresses, which read as `0`) and
+    /// records which addresses it was asked about, in order.
+    struct Recording {
+        seen: std::sync::Mutex<Vec<Address>>,
+    }
+    impl Recording {
+        fn new() -> Self {
+            Self {
+                seen: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn seen(&self) -> Vec<Address> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+    impl ConfirmSource for Recording {
+        async fn balance_at(&self, a: &Address, _b: u64) -> Result<Balance, FeedError> {
+            self.seen.lock().unwrap().push(*a);
+            Ok(0)
+        }
+    }
+
+    /// One checkpoint at block 3 against a recording reference, seeded.
+    async fn checkpoint_seen(
+        node: &Arc<NodeState>,
+        changed: &[Address],
+        credited: &[Address],
+        complete: bool,
+        samples: usize,
+        seed: u64,
+    ) -> Vec<Address> {
+        let confirm = Recording::new();
+        let to_pairs = |v: &[Address]| v.iter().map(|a| (*a, 0u128)).collect::<Vec<_>>();
+        let mut reservoir = DeferredReservoir::default();
+        let out = reconcile(
+            &confirm,
+            node,
+            3,
+            0,
+            &to_pairs(changed),
+            &to_pairs(credited),
+            complete,
+            samples,
+            8,
+            &mut StdRng::seed_from_u64(seed),
+            &mut reservoir,
+        )
+        .await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        confirm.seen()
+    }
+
+    /// The old selection took the lowest addresses of the (sorted) touched
+    /// set; the draw is now uniform over it. 300 sorted candidates, 2 draws
+    /// per checkpoint, 10,000 checkpoints from a fixed seed: each index is
+    /// expected `10_000 * 2 / 300 = 66.7` times with sigma
+    /// `sqrt(10_000 * (2/300) * (1 - 2/300)) = 8.1`. The bound below is 5
+    /// sigma (a deterministic seed makes this a fixed outcome, not a flaky
+    /// one; the margin only guards against a future seed/algorithm change).
+    /// The old first-`k` behaviour gives index 0 and 1 a count of 10,000 and
+    /// everything else 0, so it fails by orders of magnitude.
+    #[test]
+    fn uniform_sampling_is_not_address_ordered() {
+        let pool: Vec<Address> = (0..300u32).map(addr_for).collect();
+        let mut rng = StdRng::seed_from_u64(0x55_0001);
+        let (draws, samples) = (10_000usize, 2usize);
+        let mut counts = vec![0usize; pool.len()];
+        for _ in 0..draws {
+            let (ordered, want) = pick_samples(&mut rng, &pool, &[], samples);
+            assert_eq!(want, samples);
+            for a in &ordered[..want] {
+                counts[pool.iter().position(|p| p == a).unwrap()] += 1;
+            }
+        }
+        let p = samples as f64 / pool.len() as f64;
+        let mean = draws as f64 * p;
+        let sigma = (draws as f64 * p * (1.0 - p)).sqrt();
+        for (i, c) in counts.iter().enumerate() {
+            assert!(
+                (*c as f64 - mean).abs() < 5.0 * sigma,
+                "index {i} drawn {c} times; expected {mean:.1} +/- {:.1}",
+                5.0 * sigma
+            );
+        }
+        assert_eq!(counts.iter().sum::<usize>(), draws * samples);
+    }
+
+    /// `checkpoint_due` fires with probability `1/every`: 100,000 seeded
+    /// blocks land within 5 sigma of `100_000 / every` (sigma 104.6 at
+    /// `every = 8`); `1` fires on every block and `0` never fires.
+    #[test]
+    fn checkpoint_probability_matches_reconcile_every() {
+        let mut rng = StdRng::seed_from_u64(0x55_0002);
+        let blocks = 100_000u64;
+        for every in [2u64, 8, 30] {
+            let hits = (0..blocks)
+                .filter(|_| checkpoint_due(&mut rng, every))
+                .count() as f64;
+            let p = 1.0 / every as f64;
+            let mean = blocks as f64 * p;
+            let sigma = (blocks as f64 * p * (1.0 - p)).sqrt();
+            assert!(
+                (hits - mean).abs() < 5.0 * sigma,
+                "every={every}: {hits} checkpoints, expected {mean:.0} +/- {:.0}",
+                5.0 * sigma
+            );
+        }
+        assert!(
+            (0..blocks).all(|_| checkpoint_due(&mut rng, 1)),
+            "N=1: every block"
+        );
+        assert!(
+            !(0..blocks).any(|_| checkpoint_due(&mut rng, 0)),
+            "N=0: never"
+        );
+    }
+
+    /// The checked blocks are not a function of the height: consecutive
+    /// hits are not spaced `every` apart.
+    #[test]
+    fn checkpoint_blocks_are_not_a_fixed_cadence() {
+        let mut rng = StdRng::seed_from_u64(0x55_0003);
+        let hits: Vec<u64> = (1..=2_000u64)
+            .filter(|_| checkpoint_due(&mut rng, 8))
+            .collect();
+        let gaps: HashSet<u64> = hits.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.len() > 4, "gaps {gaps:?} look periodic");
+    }
+
+    fn pool_with_credits() -> (Vec<Address>, Vec<Address>) {
+        // 300 touched accounts, 16 of which are also withdrawal recipients
+        // (spread through the sorted order, not clustered at the front).
+        let pool: Vec<Address> = (0..300u32).map(addr_for).collect();
+        let credited: Vec<Address> = (0..16usize).map(|i| pool[i * 18 + 5]).collect();
+        (pool, credited)
+    }
+
+    /// Complete mode: every checkpoint carries exactly one withdrawal
+    /// recipient beyond its `samples` draws — over many seeds, with the
+    /// recipient never a duplicate of a drawn account.
+    #[test]
+    fn withdrawal_stratum_is_always_sampled_in_complete_mode() {
+        let (pool, credited) = pool_with_credits();
+        for seed in 0..2_000u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (ordered, want) = pick_samples(&mut rng, &pool, &credited, 2);
+            assert_eq!(want, 3, "2 uniform draws + 1 withdrawal recipient");
+            let primary = &ordered[..want];
+            assert_eq!(
+                primary.iter().collect::<HashSet<_>>().len(),
+                want,
+                "distinct"
+            );
+            assert!(
+                primary.iter().any(|a| credited.contains(a)),
+                "seed {seed}: no withdrawal recipient among {primary:?}"
+            );
+            assert!(
+                credited.contains(&primary[2]),
+                "the stratum draw is a credited address"
+            );
+        }
+    }
+
+    /// Partial mode never samples a withdrawal recipient: `reconcile` hands
+    /// the picker an empty `credited` pool, so `want == samples` and no
+    /// credited-only address is ever fetched.
+    #[tokio::test]
+    async fn withdrawal_stratum_is_never_sampled_in_partial_mode() {
+        let (pool, _) = pool_with_credits();
+        let mut rng = StdRng::seed_from_u64(7);
+        let (_, want) = pick_samples(&mut rng, &pool, &[], 2);
+        assert_eq!(want, 2);
+
+        // End to end through `reconcile`: recipients disjoint from `changed`
+        // (a partial store would not track them), partial mode, many seeds.
+        let node = tiny_node(3, addr_for(1_000_000), 100).await;
+        let changed: Vec<Address> = (0..50u32).map(addr_for).collect();
+        let credited: Vec<Address> = (500..516u32).map(addr_for).collect();
+        for seed in 0..100u64 {
+            let seen = checkpoint_seen(&node, &changed, &credited, false, 2, seed).await;
+            assert_eq!(seen.len(), 2, "partial mode: exactly `samples` fetches");
+            assert!(seen.iter().all(|a| !credited.contains(a)), "seed {seed}");
+        }
+        // Control: the same inputs in complete mode do sample a recipient.
+        for seed in 0..100u64 {
+            let seen = checkpoint_seen(&node, &changed, &credited, true, 2, seed).await;
+            assert_eq!(seen.len(), 3);
+            assert!(seen.iter().any(|a| credited.contains(a)), "seed {seed}");
+        }
+    }
+
+    /// An address in both `changed` and `credited` is one candidate. The old
+    /// adjacent-only `Vec::dedup` kept `[A, B, A]` as three, so the checkpoint
+    /// fetched `A` twice; now it fetches `A` and `B` once each.
+    #[tokio::test]
+    async fn duplicate_address_in_changed_and_credited_counts_once() {
+        assert_eq!(
+            dedup_addresses([addr_for(1), addr_for(2), addr_for(1), addr_for(1)]),
+            vec![addr_for(1), addr_for(2)]
+        );
+        let node = tiny_node(3, addr_for(1_000_000), 100).await;
+        let (a, b) = (addr_for(1), addr_for(2));
+        let seen = checkpoint_seen(&node, &[a, b], &[a], true, 3, 11).await;
+        assert_eq!(
+            seen.len(),
+            2,
+            "two distinct accounts, one fetch each: {seen:?}"
+        );
+        assert_eq!(seen.iter().collect::<HashSet<_>>().len(), 2);
+    }
+
+    /// A quarantined key is never drawn, from either list, whatever the
+    /// seed (ADR-0056); the ordinary keys around it still are.
+    #[tokio::test]
+    async fn quarantined_key_is_never_selected() {
+        let held = addr_for(1_000_000);
+        let quarantined = addr_for(9);
+        let node = tiny_node_quarantining(3, held, 100, quarantined).await;
+        let changed = [addr_for(1), quarantined, addr_for(2), addr_for(3)];
+        let credited = [quarantined];
+        for seed in 0..200u64 {
+            let seen = checkpoint_seen(&node, &changed, &credited, true, 8, seed).await;
+            assert!(!seen.contains(&quarantined), "seed {seed}: {seen:?}");
+            assert_eq!(seen.len(), 3, "the three ordinary accounts are all sampled");
+        }
+    }
+
+    /// The picked list is `want` primaries followed by distinct fallbacks
+    /// (for fetch failures), `2 * want` long at most, with no repeats.
+    #[test]
+    fn pick_samples_orders_primary_then_distinct_fallbacks() {
+        let (pool, credited) = pool_with_credits();
+        let mut rng = StdRng::seed_from_u64(3);
+        let (ordered, want) = pick_samples(&mut rng, &pool, &credited, 2);
+        assert_eq!((want, ordered.len()), (3, 6));
+        assert_eq!(ordered.iter().collect::<HashSet<_>>().len(), ordered.len());
+        // Fewer candidates than samples: take them all, no more.
+        let small: Vec<Address> = (0..2u32).map(addr_for).collect();
+        let (ordered, want) = pick_samples(&mut rng, &small, &[], 8);
+        assert_eq!((want, ordered.len()), (2, 2));
+        // Nothing to pick from.
+        assert_eq!(pick_samples(&mut rng, &[], &[], 8), (vec![], 0));
     }
 
     fn halt_test_saver(name: &str) -> (Arc<StateSaver>, std::path::PathBuf) {

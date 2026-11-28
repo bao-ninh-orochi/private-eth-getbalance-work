@@ -28,7 +28,8 @@ recorded evidence).
   `debug_traceBlockByNumber` + `prestateTracer` — the per-block balance change set.
 - **Confirm** (default `https://ethereum-rpc.publicnode.com`, keyless, free): an
   *independent operator* whose `eth_getBalance` the follow loop diffs sampled
-  accounts against every `--reconcile-every` blocks. A mismatch (re-checked once
+  accounts against, on average, every `--reconcile-every` blocks (a per-block
+  random trial, not a fixed cadence: ADR-0059). A mismatch (re-checked once
   before it counts) halts the deployment: it stops following *and stops
   answering* (`503` on every data route) until it is re-bootstrapped (ADR-0054)
   — the never-wrong-answer backstop against a buggy or lying feed.
@@ -1125,6 +1126,19 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   quarantined key. The ingest now runs every row through the verified
   fp ∧ `key_tag` scan (one extra bucket scan per row, small next to the
   16-minute ingest).
+- **`--reconcile-every N` is a mean interval, not a cadence (ADR-0059).** Each
+  applied block independently runs a checkpoint with probability `1/N`, so the
+  checked blocks are unpredictable (a fixed cadence told a lying feed which
+  blocks to behave on); `1` checks every block, `0` turns the check off. A
+  checkpoint compares `--reconcile-samples` accounts drawn uniformly from the
+  block's touched set (not the lowest addresses), plus one withdrawal recipient
+  on a complete set. The defaults moved from `30` / `8` to `8` / `2`: about 900
+  checkpoints a day and 0.25-0.375 reference requests per block (partial /
+  complete), against 0.27 before. Expect more, shorter `reconcile at block ...`
+  lines (one per checkpoint) at irregular spacing. Raise `N` (e.g. `12`) to cut
+  the request rate to roughly the old one; the count of checkpoints per
+  `DEGRADED` escalation is unchanged, so the escalation now fires after ~32 min
+  of dark checkpoints on average rather than ~2 h.
 - **`DEGRADED` in the log** (ADR-0053) is the reconcile backstop being dark
   for a long streak — a safety net is down, following and answering
   continue. It was `CRITICAL` before ADR-0053, which is why the live log held
@@ -1169,7 +1183,8 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   present. The signal to watch for the reconcile check is a climbing
   `reconcile_consecutive_dark` alongside a `reconcile_last_success_unix` that
   stops advancing — the log itself escalates at 20 consecutive dark
-  checkpoints (~2h, `DARK_ESCALATION_THRESHOLD`) with a `DEGRADED` line, so
+  checkpoints (~2h at the original one-per-30-blocks cadence, ~32 min at the
+  ADR-0059 default of one per 8 blocks on average, `DARK_ESCALATION_THRESHOLD`) with a `DEGRADED` line, so
   this need not be polled continuously, but a dashboard on these fields
   catches it sooner.
 - **`GET /healthz` is a tri-state probe (ADR-0053).** Alert on the status

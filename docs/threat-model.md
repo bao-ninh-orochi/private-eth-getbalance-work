@@ -257,9 +257,14 @@ withdrawals). A poisoned or subtly wrong feed writes well-formed wrong
 balances that every client-side check accepts — the ingest path is where
 *never-wrong-answer* currently stops.
 
-**Present defense — detection with bounded lag:** every `reconcile_every`
-blocks the server diffs a sample of that block's own touched accounts
-against an independent operator (publicnode) at the same explicit height; a
+**Present defense — detection with bounded lag:** on average once every
+`reconcile_every` blocks (each applied block independently runs a checkpoint
+with probability `1/reconcile_every`, from a process-private CSPRNG, so which
+blocks are checked is unpredictable to the feed provider; ADR-0059) the server
+diffs a uniform random sample of that block's own touched accounts — not the
+lowest addresses, as it did until ADR-0059 — plus, on a complete set, one
+withdrawal recipient, against an independent operator (publicnode) at the same
+explicit height; a
 mismatch is re-checked once (the reference is fetched again and our store
 re-read, so a transient provider disagreement does not take the service
 down), and a confirmed one is CRITICAL and **fails closed** (ADR-0054): the
@@ -274,17 +279,33 @@ already ingested the deltas), and stopping is what keeps a wrong balance from
 being served (`risepir-rpc/src/mainnet.rs`, `risepir-http/src/node.rs`). The live feed gate
 (`cargo test -p risepir-feed --release -- --ignored`) independently
 cross-validates trace parsing. Assumes feed and reconcile providers do not
-collude; sampled, so a targeted single-account poisoning can win the lottery
-between checkpoints.
+collude. The sample is random, so it bounds **systematic** corruption (a feed
+that gets a fraction of accounts wrong) but not a **targeted** lie: a
+single-account, single-block falsification is caught with probability about
+`(1/8) x (2/300)` = 0.1% per lie at the defaults (~0.8% for a withdrawal
+recipient on a complete set). The deterministic checks do not depend on
+sampling and bound those: the block binding (ADR-0058, §6 below) today, a
+reference-side block cross-check later, and the N-provider quorum (A3) as the
+end state. An account the feed *omits* from a block's change set is never a
+candidate, so sampling cannot see it either.
 
-**Honest throughput:** at the defaults (`reconcile_every 30`,
-`reconcile_samples 8`) that is one checkpoint per ~6 min of chain time and up
-to 8 comparisons each — **~1,920 account comparisons per day** against a
-complete set of **204.7 M** accounts (2026-09-03; was 200.5 M). Say plainly
-what that is: not coverage, but
-a well-targeted smoke test, because the accounts it samples are exactly the
-ones the block just changed — precisely where a feed error would actually
-show up, not a uniform sample of the whole universe.
+**Honest throughput:** at the defaults (`reconcile_every 8`,
+`reconcile_samples 2`) that is a checkpoint on ~12.5% of blocks (~900 a day,
+one per ~96 s of chain time on average, at unpredictable heights) with 2
+comparisons each, plus one withdrawal recipient on a complete set: **~1,800
+(partial) to ~2,700 (complete) account comparisons per day** against a complete
+set of **204.7 M** accounts (2026-09-03; was 200.5 M) — 0.25 to 0.375 reference
+requests per block, against 0.27 before (up to 0.625 while a backlog of
+deferred addresses drains). Say plainly what that is: not coverage of the
+whole set, but a uniform sample of the accounts each checked block just
+changed — precisely where a feed error would actually show up. Against a feed
+that corrupts a fraction `f` of touched accounts, the expected time to first
+detection is about `1 / (0.25 f)` blocks: ~80 min at `f = 1%`, ~13 h at
+`f = 0.1%`; the chance of going a whole day unseen is about `1e-8` to `1e-12`
+at `f = 1%` and 7-17% at `f = 0.1%`. The store holds only `keccak256(address)`,
+so a uniform sample of the whole 204.7 M set is not possible without an address
+list. Before ADR-0059 the same ~1,920 comparisons a day were *predictable* (every
+30th block, the lowest 8 addresses) and so gave no assurance about any other account.
 
 **Observability of the check itself (ADR-0027):** the check can go dark —
 every fetch to the independent provider failing, e.g. a keyless tier refusing
@@ -415,7 +436,8 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | Apex-page host (`risepir.org`, Cloudflare Pages) sends a reader to the wrong demo, or shows false screenshots | **undefended** (§4.2, ADR-0043) — but it delivers no client and holds no key, and a wrong destination is visible in the address bar where a tampered wasm client is visible to nobody. Adds no party: Cloudflare is already this zone's registrar and DNS, so the same account could already repoint `demo.` |
 | Traffic analysis / timing correlation | **undefended** (§5) |
 | `GET /metrics`/`GET /status` publish aggregate request-rate, error-rate, block-lag, and answer-latency metadata publicly | **same status as traffic analysis above, now ask-able without a network position** (§5, ADR-0039) — every field is an aggregate, never per-query, and the latency histogram is timing-side-channel-safe by construction |
-| Feed poisoning between reconcile checkpoints | detected with lag, sampled (§6) |
+| Feed poisoning between reconcile checkpoints | systematic corruption detected with lag by unpredictable uniform sampling (§6, ADR-0059); a **targeted** single-account lie is caught with ~0.1% probability per lie — only the deterministic checks and A3 bound that |
+| A feed that omits an account's change | **undetected by sampling** (§6) — the candidates are the feed's own list; the reference-block cross-check is the planned bound |
 | Feed + reconcile providers collude | undetected (§6) |
 | Volumetric DoS | partially mitigated (§3) |
 | Hostile server OOMs/hangs a client | bounded: per-endpoint body caps + stall timeouts (§3) |

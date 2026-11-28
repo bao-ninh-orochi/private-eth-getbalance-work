@@ -49,6 +49,12 @@ segmented-cuckoo = { workspace = true }
 # style as this file's other bare `"1"` specs.
 rayon      = "1"
 
+# Unpredictable reconcile sampling (ADR-0059, #55): `StdRng::from_os_rng()`
+# seeds one ChaCha12 stream per follow loop. Must stay `"0.9"` so cargo
+# unifies it with the `rand 0.9` already locked via `ikpir-common` (zero
+# new crates; `rand 0.10` is in the lock only through quinn-proto).
+rand       = "0.9"
+
 axum       = "0.8"
 # Request timeout on the JSON-RPC listener (rpc.rs) — same layer the PIR
 # transport already uses; already in the graph via risepir-http.

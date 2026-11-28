@@ -901,7 +901,7 @@ default (`--journal-restore` off, `--save-interval` unchanged) is
 byte-for-byte today's behavior plus a sidecar file and a report line, which
 is the point — the feature must be free to ignore before it is trusted to
 lean on.
-### ADR-0027 — Make the reconcile check's own health observable; escalate on prolonged darkness, never halt on it **[NEW]** **[AMENDED IN PART by ADR-0053 — the prolonged-dark escalation logs `DEGRADED` (or one `INFO` line for a pure catch-up), not `CRITICAL`, and a reconcile halt turns `/healthz` into a `503`; everything else stands]**
+### ADR-0027 — Make the reconcile check's own health observable; escalate on prolonged darkness, never halt on it **[NEW]** **[AMENDED IN PART by ADR-0053 — the prolonged-dark escalation logs `DEGRADED` (or one `INFO` line for a pure catch-up), not `CRITICAL`, and a reconcile halt turns `/healthz` into a `503`; everything else stands]** **[AMENDED IN PART by ADR-0059 — the "Cost" paragraph below describes the old fixed cadence (every 30th block, first 8 accounts); sampling is now a per-block trial over a uniform draw, ~2,700 comparisons a day, and the dark threshold of 20 checkpoints is ~32 min on average, not ~2 h]**
 
 **Chosen:** track the cross-provider reconciliation check's own health —
 `ReconcileHealth` on `risepir-http`'s `NodeState`, guarded by its own
@@ -1870,7 +1870,7 @@ still says to reload, because there a fresh hint really is the only sound
 recovery. ADR-0029's "not covered: the browser front end" is now covered for
 stalls; the aged-out case remains a reload by design.
 
-### ADR-0036 — Bound reconcile's request storm during catch-up; defer by lag, backfill from a reservoir **[NEW — extends ADR-0027]**
+### ADR-0036 — Bound reconcile's request storm during catch-up; defer by lag, backfill from a reservoir **[NEW — extends ADR-0027]** **[AMENDED IN PART by ADR-0059 — §1: the budget is now twice the number of *picked* samples (`samples`, plus one withdrawal recipient on a complete set), and `sample_reference` walks a uniformly drawn list instead of the first addresses in sorted order; the budget mechanism, deferral, reservoir and drain are unchanged]**
 
 **Chosen:** five changes to `reconcile` (`crates/risepir-rpc/src/mainnet.rs`):
 
@@ -4399,3 +4399,48 @@ The hard constraint: PIR hides which key a client asks about, so the server cann
 - **Tolerating a missing `withdrawals` field after Shanghai:** the field is mandatory in every post-Shanghai block, so its absence is the feed being wrong, not the block being empty.
 
 **Status:** implemented for #61 (feed side). The `--ignored` live gate (`cargo test -p risepir-feed --release -- --ignored`) now also asserts that the reported `hash` and `parent_hash` equal an independent provider's for the same block.
+
+### ADR-0059 — Reconcile samples unpredictably: a per-block trial, uniform over the touched set, a withdrawal stratum **[NEW]**
+
+**Context:** issue #55. Reconcile is the only defence against a feed that lies about balances, and it was predictable in three ways. *Which blocks:* `n % reconcile_every == 0`, with `reconcile_every` public (30) in `docs/threat-model.md` §6, so anyone who knows it knows the 3.3% of blocks that are checked. *Which accounts:* the candidates came from `changes_from_trace`, a `BTreeMap`, so they arrived in ascending address order, and `sample_reference` took the first 8; an account whose address does not sort among the lowest 8 touched in a checked block was never compared. *Withdrawals:* recipients were appended after `changed`, so they were reached only when a block touched fewer than 8 other accounts, and never in partial mode. A fourth, smaller defect: `candidates.dedup()` removes only *adjacent* duplicates, and `credited` is appended unsorted, so an address in both lists was usually kept twice and spent two of the 8 samples on one account.
+
+**Adversary model.** What must be unpredictable is *which (block, account) pairs are compared*, from the point of view of the **feed provider** and anyone on the feed's network path. The feed provider never sees reconcile requests (they go to the reference provider), so the seed has to be private to this process; it does not have to be secret from the reference provider, and a feed and a reference operated by the same party are already out of scope (threat-model §6, "assumes feed and reconcile providers do not collude"). A CSPRNG seeded from the OS is enough. The non-cryptographic generators already in the repo (`SplitMix64` in `snapshot_audit.rs`, the jitter in `hard_refresh.rs`) are fine for their bootstrap-time jobs and are deliberately not reused: a 64-bit state is recoverable from a few outputs.
+
+**Chosen** (`crates/risepir-rpc/src/mainnet.rs`):
+1. **A per-block Bernoulli trial.** After every applied block, `checkpoint_due` draws `random_range(0..reconcile_every) == 0`. `--reconcile-every N` now means "on average one checkpoint per N blocks"; `1` is every block, `0` still disables. The trial is not conditioned on lag: a hit during a catch-up is deferred by `reconcile` exactly as before (ADR-0036 §3), which is what keeps the deferred reservoir and the `reconcile_catchup` health reading working.
+2. **A uniform draw from the touched set.** The candidates are the deduplicated (order-preserving, `HashSet`) union of `changed` and, in complete mode, `credited`, with quarantined keys removed (ADR-0056). `pick_samples` draws `min(samples, len)` distinct indices with `rand::seq::index::sample` and shuffles them, so no address ordering survives.
+3. **A withdrawal stratum.** In complete mode one extra account is drawn uniformly from `credited` (recipients not already drawn), on top of the `samples` draws. A uniform draw over the union alone would reach a recipient about 5% of the time (~16 against ~300). It is never drawn in partial mode, where credits to untracked recipients are skipped and the recipient is not necessarily in the store.
+4. **Budget and the rest are kept.** `pick_samples` returns the picked samples followed by further uniform draws as fallbacks, `2 x picked` entries in all; `sample_reference` walks that list and stops at `picked` successes, the budget, or the checkpoint deadline (ADR-0057), so a failed fetch is replaced by another uniform draw as before. The deferred reservoir and its drain (2 per checkpoint) and the re-confirmation of a mismatch before it halts (ADR-0054) are unchanged.
+5. **The generator.** One `StdRng` (`rand` 0.9, ChaCha12) from `StdRng::from_os_rng()`, created once at the start of the follow loop and passed by `&mut`. It is `Send`, which a `ThreadRng` held across an `.await` in a spawned task would not be. The helpers are generic over `rand::Rng`, so the tests seed them. `rand = "0.9"` is a new dependency edge on `risepir-rpc` only: it is already locked (0.9.5, via `ikpir-common`), adding no package, and `cargo deny` is unchanged.
+
+**Defaults:** `reconcile_every 8`, `reconcile_samples 2` (was 30 / 8). That is a checkpoint on 12.5% of blocks, ~900 a day, against ~240 predictable ones.
+
+| | requests per checkpoint | per day (7,200 blocks) | per block |
+|---|---|---|---|
+| before (30 / 8) | 8 | ~1,920 | 0.27 |
+| now, partial | 2 | ~1,800 | 0.25 |
+| now, complete | 2 + 1 withdrawal = 3 | ~2,700 | 0.375 |
+| either, reservoir non-empty | + up to 2 drained | at most ~4,500 | at most 0.625 |
+
+Before the change, the 8 fetches of a checkpoint were also followed by up to 2 reservoir drains (0.33 per block, ~2,400 a day). The reference is a free keyless endpoint that rate-limits bursts hard (ADR-0041: 67,791 HTTP 429s at 8 concurrent reads), so the budget stays in the same order as before and the fetches stay sequential. Each checkpoint adds about 3 round trips to a 12 s block interval, once per ~8 blocks.
+
+**What the sampling buys, honestly.**
+- *Systematic corruption* (a feed or tracer that gets a fraction `f` of touched accounts wrong). Changed-account comparisons arrive at ~0.25 per block, so the expected time to first detection is about `1 / (0.25 f)` blocks: `f = 1%` ~400 blocks (~80 min), `f = 0.1%` ~4,000 blocks (~13 h). The chance of going a whole day undetected is `(1 - f)^N` with `N` ~1,800 changed-account comparisons (partial) or ~2,700 (complete, the withdrawal draws included): `f = 1%` about 1e-8 or 1e-12, `f = 0.1%` about 17% or 7%. Before, any victim not among the lowest 8 addresses of a checked block had probability 0.
+- *A targeted lie about one account in one block* is caught with probability about `(1/8) x (2/300)` = 0.1% per lie (a withdrawal recipient on a complete set: `(1/8) x ~1/16` = ~0.8%). Sampling cannot fix that, by construction, and this ADR does not claim to. What bounds targeted lies is deterministic structure that needs no sampling: the block binding already in place (ADR-0058: height, body-to-trace correspondence, parent-hash linkage), and the reference-side cross-check described below, once it lands; the N-provider quorum (threat-model §6, A3) is the end state.
+- *Omission* (an account the feed leaves out of `changed` entirely) is still invisible to this check: candidates are the feed's own list. That is what the reference-block cross-check is for.
+
+**Consequence for the dark threshold.** `DARK_ESCALATION_THRESHOLD` (20) counts checkpoints. At the new default a checkpoint is one per ~96 s of chain time on average, so 20 consecutive dark ones is ~32 min on average (and varies run to run), not the ~2 h it was calibrated to at one per 6 min (ADR-0027). It stays a `DEGRADED` log line and a `degraded=` reading on `/healthz`, never a halt, so this is only earlier noise during a real reference outage. The constant lives in `risepir-http` and was left alone.
+
+**Rejected:**
+- **Keep `n % N == 0` and randomise only the accounts:** the checked blocks stay known to the adversary, who then only has to avoid those.
+- **Hash-based cadence (`H(secret || n) % N == 0`):** equivalent unpredictability, but a stored secret to manage and nothing gained over a CSPRNG that is never persisted. A restart simply redraws.
+- **A uniform sample over the whole 204.7 M store:** the store holds `keccak256(address)` and a 32-bit tag (ADR-0008), so addresses cannot be enumerated from it, and the reference needs the address. Not implementable without an address list.
+- **Reusing `snapshot_audit::SplitMix64`:** see the adversary model.
+
+**Deferred (decided, not built here):**
+- *An audit pool:* a bounded reservoir of raw addresses observed in the **reference's** blocks (independent of the feed), one drawn per checkpoint and compared, to catch an account the feed stopped updating long ago. It would still not be a uniform sample of the whole set. Left out to keep this change to the sampling itself.
+- *The reference-block cross-check:* comparing the feed's block hash, transaction list, withdrawals and sender set with the reference operator's at each checkpoint. It is the deterministic bound on omission and on targeted lies, and is a later change; a reference that is merely behind (null for a recent block) must be treated as unavailable, not as disagreement.
+
+**Same pattern elsewhere (ONR-009):** `hard_refresh.rs` and `snapshot_audit.rs` sample with non-cryptographic generators, but over snapshot data in a bootstrap phase, not a live adversarial feed. Untouched.
+
+**Status:** implemented for #55 (sampling). `docs/threat-model.md` §6 and §8 and `docs/deploy.md` are updated with it. Tests: `uniform_sampling_is_not_address_ordered` (fails against first-`k` selection), `checkpoint_probability_matches_reconcile_every`, `withdrawal_stratum_is_always_sampled_in_complete_mode`, `withdrawal_stratum_is_never_sampled_in_partial_mode`, `duplicate_address_in_changed_and_credited_counts_once`, `quarantined_key_is_never_selected`.

@@ -726,6 +726,19 @@ fn print_usage() {
     eprintln!("configured provider agrees on a value differing from what is stored — runs in the background,");
     eprintln!("never blocking serving or following; corrections drain into blocks 2000 at a time (ADR-0040).");
     eprintln!(
+        "--reconcile-every <N> (default 8; 0 = off) is a MEAN interval (ADR-0059): every applied block"
+    );
+    eprintln!(
+        "independently runs a checkpoint with probability 1/N, so the checked blocks are unpredictable"
+    );
+    eprintln!(
+        "(1 = every block). --reconcile-samples <K> (default 2) accounts are drawn uniformly from the"
+    );
+    eprintln!(
+        "block's touched set, plus one withdrawal recipient on a complete set, and compared with"
+    );
+    eprintln!("--confirm-url at the same height; a confirmed mismatch halts the deployment.");
+    eprintln!(
         "--prefetch <k> (default 1, max 32) fetches up to k blocks concurrently while applying them"
     );
     eprintln!(
@@ -1051,6 +1064,17 @@ mod tests {
             parse_mainnet(&args(&["--partial", "--snapshot-rewind", "0"])).snapshot_rewind,
             0
         );
+    }
+
+    // ── ADR-0059: --reconcile-every is a mean interval ──────────────────
+
+    /// The defaults are the ADR-0059 budget (8 / 2), and `1` (every block) parses.
+    #[test]
+    fn reconcile_defaults_are_the_adr_0059_mean_interval() {
+        let cfg = parse_mainnet(&args(&["--partial"]));
+        assert_eq!((cfg.reconcile_every, cfg.reconcile_samples), (8, 2));
+        let cfg = parse_mainnet(&args(&["--partial", "--reconcile-every", "1"]));
+        assert_eq!(cfg.reconcile_every, 1);
     }
 
     // ── ADR-0047: --prefetch ────────────────────────────────────────────

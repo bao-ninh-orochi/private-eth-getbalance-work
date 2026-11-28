@@ -1114,6 +1114,39 @@ export class PirSession {
 
     const qlen = e.risepir_query(this.#writeIn(addr));
     if (qlen < 0n) throw new PirError(this.#lastError());
+
+    // From here the module holds one in-flight query, and only `finish` (or a
+    // cancel) clears it. ANY failure before `finish` completes -- a stalled or
+    // failed /answer, a rejected answer, a failed sync -- would otherwise leave
+    // it set and refuse every later lookup until reload (#81). The recoverable
+    // refusals (SyncRequired, quarantine stale) are retried *inside*
+    // #completeLookup against the same query, so only a failure that escapes
+    // it reaches the cancel below.
+    try {
+      return await this.#completeLookup();
+    } catch (err) {
+      this.#cancelQuery();
+      throw err;
+    }
+  }
+
+  /// Abandon the module's in-flight query so the next lookup is accepted.
+  /// Idempotent. A cached older wasm has no `risepir_cancel`; then this is a
+  /// no-op and behaviour is what it was before the export existed. Never
+  /// throws: it runs on a failure path and must not mask the original error.
+  #cancelQuery() {
+    try {
+      if (typeof this.exports.risepir_cancel === "function") this.exports.risepir_cancel();
+    } catch {
+      // The original error is the one worth reporting.
+    }
+  }
+
+  /// Steps after `risepir_query` succeeded: POST the query, accept the
+  /// answer, reconcile the quarantine list, sync, finish. `getBalance` cancels
+  /// the in-flight query if this throws.
+  async #completeLookup() {
+    const e = this.exports;
     const query = this.#readOut();
     this.traffic.queryBytes = query.length;
     this.lastQueryTail = Array.from(query.subarray(Math.max(0, query.length - 32)))

@@ -44,6 +44,8 @@
 //! risepir_query(len)          20-byte address in        -> OUT = /answer body
 //! risepir_answer(len)         POST /answer's body in    -> block answered at
 //! risepir_finish()            -> status; OUT = 16-byte LE u128 balance
+//! risepir_cancel()            abandon the in-flight query (call on ANY
+//!                             failure between query and finish)
 //!
 //! risepir_quarantine_set(len)       ingest GET /quarantine's body   -> keys held
 //! risepir_quarantine_count()        keys held

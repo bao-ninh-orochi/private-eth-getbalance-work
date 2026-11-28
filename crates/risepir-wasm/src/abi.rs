@@ -418,6 +418,27 @@ pub extern "C" fn risepir_answer(len: usize) -> i64 {
     }
 }
 
+/// Abandon the in-flight query, if any, so the next [`risepir_query`] is
+/// accepted. The host calls this when a lookup fails anywhere between
+/// [`risepir_query`] and [`risepir_finish`] (the `POST /answer` failed, the
+/// answer was rejected, a sync failed); without it every later lookup is
+/// refused as already in flight until the page reloads.
+///
+/// Idempotent: returns `0` whether or not a query was outstanding, and
+/// [`STATUS_ERROR`] only for an uninitialised session. It never touches the
+/// accumulated delta, the quarantine list or the hint.
+#[unsafe(no_mangle)]
+pub extern "C" fn risepir_cancel() -> i32 {
+    clear_err();
+    match with_session(|s| {
+        s.cancel_query();
+        Ok(())
+    }) {
+        Ok(()) => 0,
+        Err(e) => set_err(e),
+    }
+}
+
 /// Complete the lookup. Returns one of [`STATUS_FOUND`] (balance in the
 /// output buffer as 16 little-endian bytes), [`STATUS_ZERO`],
 /// [`STATUS_UNTRACKED`], [`STATUS_DECODE_FAILED`], [`STATUS_QUARANTINED`],

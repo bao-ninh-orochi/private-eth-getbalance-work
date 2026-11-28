@@ -443,6 +443,106 @@ fn a_second_query_before_finishing_is_refused() {
     assert_eq!(balance_of(&output()), expected);
 }
 
+/// The wedge (#81): the host's lookup failed after `risepir_query` — here a
+/// garbage `/answer` body — and without an explicit cancel the slot stays
+/// set, so every later lookup is refused until reload. `risepir_cancel` is
+/// the host's way out; the next full lookup then succeeds.
+#[test]
+fn a_failed_answer_does_not_wedge_the_session() {
+    let server = build_server();
+    init(&server, true);
+    let (addr, expected) = account(11);
+
+    let n = put_input(&addr);
+    assert!(risepir_query(n) > 0, "{}", last_error());
+    let n = put_input(&[0xAB; 64]);
+    assert_eq!(risepir_answer(n), -1, "garbage must be rejected");
+
+    // Not auto-cleared: the guard still refuses a second query...
+    let n = put_input(&addr);
+    assert_eq!(risepir_query(n), i64::from(STATUS_ERROR));
+    assert!(
+        last_error().contains("already in flight"),
+        "{}",
+        last_error()
+    );
+
+    // ...until the host says the lookup is dead.
+    assert_eq!(risepir_cancel(), 0, "{}", last_error());
+    let (status, bytes) = lookup(&server, &addr);
+    assert_eq!(status, STATUS_FOUND, "{}", last_error());
+    assert_eq!(balance_of(&bytes), expected);
+}
+
+/// Cancel is safe to call blindly from a host's failure path: with nothing
+/// in flight, twice in a row, and it leaves the session usable.
+#[test]
+fn cancel_is_idempotent_and_needs_no_query() {
+    // No session yet: a clean error, not a panic.
+    assert_eq!(risepir_cancel(), STATUS_ERROR);
+    assert!(last_error().contains("not initialised"), "{}", last_error());
+
+    let server = build_server();
+    init(&server, true);
+    assert_eq!(risepir_cancel(), 0, "{}", last_error());
+    assert_eq!(risepir_cancel(), 0, "{}", last_error());
+    assert_eq!(last_error(), "", "success clears the error slot");
+
+    // After a real query, cancelling twice is still fine, and the slot is gone.
+    let (addr, expected) = account(3);
+    let n = put_input(&addr);
+    assert!(risepir_query(n) > 0);
+    assert_eq!(risepir_cancel(), 0);
+    assert_eq!(risepir_cancel(), 0);
+    assert_eq!(risepir_finish(), STATUS_ERROR);
+    assert!(
+        last_error().contains("no query in flight"),
+        "{}",
+        last_error()
+    );
+
+    let (status, bytes) = lookup(&server, &addr);
+    assert_eq!(status, STATUS_FOUND, "{}", last_error());
+    assert_eq!(balance_of(&bytes), expected);
+}
+
+/// A host that fails to sync after `SyncRequired` abandons the lookup; the
+/// next one, once the delta is in, runs from scratch and sees the new block.
+#[test]
+fn cancel_after_sync_required_allows_a_fresh_query() {
+    let mut server = build_server();
+    init(&server, true);
+    let (addr, _) = account(42);
+    let key = keccak256(&addr);
+    let new_balance = 777_000_777u128;
+    let delta = server
+        .apply_block(&BlockUpdate {
+            block: 1,
+            changes: vec![(key, new_balance)],
+            credits: Vec::new(),
+        })
+        .expect("apply_block");
+
+    let n = put_input(&addr);
+    assert!(risepir_query(n) > 0, "{}", last_error());
+    let response_body = answer_over_wire(&server, &output());
+    let n = put_input(&response_body);
+    assert_eq!(risepir_answer(n), 1);
+    assert_eq!(risepir_finish(), STATUS_ERROR);
+    assert!(last_error().contains("sync"), "{}", last_error());
+
+    // The sync itself failed host-side: give the lookup up.
+    assert_eq!(risepir_cancel(), 0, "{}", last_error());
+
+    // Later, with the delta in, a fresh lookup completes at the new block.
+    let delta_bytes = codec::encode_block_delta(&delta, server.params().plaintext_bits);
+    let n = put_input(&delta_bytes);
+    assert_eq!(risepir_ingest(n), 1, "ingest: {}", last_error());
+    let (status, bytes) = lookup(&server, &addr);
+    assert_eq!(status, STATUS_FOUND, "{}", last_error());
+    assert_eq!(balance_of(&bytes), new_balance);
+}
+
 #[test]
 fn finish_without_a_query_is_refused() {
     let server = build_server();
@@ -495,11 +595,9 @@ fn a_corrupted_response_never_becomes_a_wrong_balance() {
         let n = put_input(&body);
         if risepir_answer(n) < 0 {
             // Rejected at the wire boundary (mangled length prefix). The
-            // in-flight query is still open — close it out cleanly so the
-            // next iteration starts from a known state.
-            let n = put_input(&clean);
-            assert!(risepir_answer(n) >= 0, "{}", last_error());
-            assert_eq!(risepir_finish(), STATUS_FOUND, "{}", last_error());
+            // in-flight query is still open — the host abandons it, as
+            // `pir.js` does, so the next iteration starts from a known state.
+            assert_eq!(risepir_cancel(), 0, "{}", last_error());
             return None;
         }
         match risepir_finish() {

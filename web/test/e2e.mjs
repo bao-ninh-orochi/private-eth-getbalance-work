@@ -489,6 +489,70 @@ check(
   );
 }
 
+// ── 8b. a failure AFTER the query was built does not wedge the session ──
+//
+// Section 8 stalls every request, so the lookup dies in `/head`, before the
+// module is ever asked to build a query. The nastier case is a failure after
+// `risepir_query`: the module then holds one in-flight query, and until the
+// host cancels it every later lookup is refused ("already in flight") for the
+// life of the page -- so the UI's "Retry" button could never work (#81).
+// Here `/head` and `/sync` pass through and only `POST /answer` fails: once by
+// stalling until the client's own timeout, once with a 500.
+{
+  const realFetch = globalThis.fetch;
+  const stallMs = 1200;
+  const isAnswer = (input) => String(input?.url ?? input).includes("/answer");
+
+  const failing = async (label, stub, expectTimeout) => {
+    session.stallTimeoutMs = stallMs;
+    globalThis.fetch = (input, init) => (isAnswer(input) ? stub(init) : realFetch(input, init));
+    let err = null;
+    try {
+      await session.getBalance(target);
+    } catch (e) {
+      err = e;
+    } finally {
+      globalThis.fetch = realFetch;
+      session.stallTimeoutMs = STALL_TIMEOUT_MS;
+    }
+    check(
+      `${label}: the lookup rejects`,
+      err instanceof PirError && (!expectTimeout || err instanceof TimeoutError),
+      `got ${err?.constructor?.name ?? String(err)}: ${err?.message ?? ""}`,
+    );
+    check(
+      `${label}: ...and the failure is the /answer one, not a wedge from an earlier failure`,
+      err !== null && !/already in flight/.test(err.message),
+      err?.message ?? "",
+    );
+    const retry = await session.getBalance(target).catch((e) => e);
+    check(
+      `${label}: a retry succeeds without a reload`,
+      !(retry instanceof Error) && retry.status === result.status && retry.balanceWei === result.balanceWei,
+      retry instanceof Error ? retry.message : `status ${retry.status} vs ${result.status}`,
+    );
+  };
+
+  await failing(
+    "a /answer that stalls",
+    (init) =>
+      new Promise((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) return;
+        if (signal.aborted) reject(new Error("aborted"));
+        signal.addEventListener("abort", () => reject(new Error("aborted")));
+      }),
+    true,
+  );
+  await failing("a /answer that returns 500", () => Promise.resolve(new Response("boom", { status: 500 })), false);
+
+  check(
+    "...and neither failure re-fetched the hint",
+    session.traffic.setupBytes === setupBytesAtBoot,
+    `${session.traffic.setupBytes} vs ${setupBytesAtBoot}`,
+  );
+}
+
 // ── 9. a stalled /setup resumes with Range + If-Range (ADR-0038) ───────
 //
 // Before this landed, any stall during the hint download — mid-transfer

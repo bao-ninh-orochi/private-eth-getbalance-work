@@ -105,6 +105,10 @@ pub enum SessionError {
     /// A second `build_query` before the first was finished. The backend
     /// keeps one in-flight slot per segment, so this would discard the
     /// first query's secret and decode the first lookup into garbage.
+    /// Deliberately not self-healing: a host whose lookup failed between
+    /// `build_query` and `finish` (a network error, a rejected answer, a
+    /// failed sync) must say so with [`Session::cancel_query`], or it
+    /// would wedge here for the life of the page.
     QueryAlreadyInFlight,
     /// `accept_answer`/`finish` with no query outstanding.
     NoQueryInFlight,
@@ -231,6 +235,11 @@ pub struct Session {
     /// deliberately does not publish it.
     pending_head: u64,
     pinned_block: u64,
+    /// The one query built and not yet finished. Set by
+    /// [`Self::build_query`]; cleared by [`Self::finish`] (which consumes it
+    /// on success and on any failure that leaves it unusable) or by
+    /// [`Self::cancel_query`]. Nothing else clears it — a host-side failure
+    /// between the two calls leaves it set until the host cancels.
     in_flight: Option<InFlight>,
     /// The server's quarantine list (ADR-0056): empty until the host sets
     /// it from `GET /quarantine`, and replaced wholesale each time.
@@ -427,6 +436,23 @@ impl Session {
             answer: None,
         });
         Ok(body)
+    }
+
+    /// Abandon the in-flight query, if any, so the next
+    /// [`Self::build_query`] is accepted. Returns whether one existed.
+    ///
+    /// The host calls this when a lookup fails anywhere between
+    /// [`Self::build_query`] and [`Self::finish`] — the `POST /answer`
+    /// failed or timed out, the answer was rejected, a sync failed. Without
+    /// it the slot stays set and every later lookup is refused with
+    /// [`SessionError::QueryAlreadyInFlight`] until the page reloads.
+    ///
+    /// Idempotent, and safe to call when nothing is in flight. It drops the
+    /// query's secret and any accepted answer; the delta accumulator, the
+    /// quarantine list and the pinned hint are untouched, so no state that
+    /// could affect a later balance changes.
+    pub fn cancel_query(&mut self) -> bool {
+        self.in_flight.take().is_some()
     }
 
     /// Decode a `POST /answer` response body against this deployment's

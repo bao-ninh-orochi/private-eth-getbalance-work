@@ -8,7 +8,7 @@ the geometry via `risepir_proto::Geometry::sizes`), or **derived** (arithmetic o
 extrapolated; a quantity that could not be measured is listed as absent with the reason. Raw data:
 [`docs/data/deployment-20260903/`](data/deployment-20260903/) — one row per private query, one row per delta
 fetch, one row per applied block, the `time-setup` JSON, the end-of-window `/metrics` and `/healthz` snapshots.
-Every statistic below is recomputable from those files alone with `cargo run -p xtask --release -- report …`
+Every statistic below is recomputable from those files alone with `cargo run --locked -p xtask --release -- report …`
 (the exact command is §7). All times are UTC.
 
 ## 0. Provenance
@@ -519,7 +519,7 @@ awk -F, 'NR==1 || ($1>=25893198 && $1<=25894156)' server-blocks.csv \
 **6 — render the tables:**
 
 ```bash
-cargo run -p xtask --release -- report \
+cargo run --locked -p xtask --release -- report \
   --trials         docs/data/deployment-20260903/trials.csv \
   --client-blocks  docs/data/deployment-20260903/client-blocks.csv \
   --server-blocks  docs/data/deployment-20260903/server-blocks-window.csv \

@@ -79,7 +79,7 @@ today** and there is a **live GCP deployment** (below).
   `.cargo/config.toml`'s `[build] rustflags` for the x86_64 host target
   only, without editing that file or touching any other target's own
   rustflags — unlike plain `RUSTFLAGS`, which overrides *every* rustflags
-  source, including the `wasm32` target's, and breaks `cargo run -p xtask
+  source, including the `wasm32` target's, and breaks `cargo run --locked -p xtask
   --release -- web`'s wasm build if that step is ever run this way (deploy.md
   §5.13 has the verified failure and the verified fix). This does not
   change `.cargo/config.toml`'s default, which stays `native` for every
@@ -92,9 +92,9 @@ today** and there is a **live GCP deployment** (below).
   API. No kernel, hash lineage, or geometry moved with it, so every claim
   above still holds for the *current* tag too, except literal bit-identity
   to `0f3b99b`, which the sampler diff breaks; see ADR-0046.
-- Gates, in escalating strength: `cargo test --workspace` (fast, run always) →
-  `cargo run -p xtask --release -- conformance` (byte-exact vs ground truth) →
-  `cargo test -p risepir-feed --release -- --ignored` (live: trace parsing vs an
+- Gates, in escalating strength: `cargo test --locked --workspace` (fast, run always) →
+  `cargo run --locked -p xtask --release -- conformance` (byte-exact vs ground truth) →
+  `cargo test --locked -p risepir-feed --release -- --ignored` (live: trace parsing vs an
   independent provider) → a `mainnet --partial` smoke run (deploy.md §1). Run
   the live ones after touching the feed or the apply path. Report real output.
 - Touching the browser client (`crates/risepir-wasm`, `web/`) adds two more:
@@ -110,7 +110,7 @@ today** and there is a **live GCP deployment** (below).
   the rayon kernels via its own default-on `parallel` feature. A new crate
   depending on it needs that forwarding feature or it silently builds the scalar
   kernels the numbers were not measured against (ADR-0019).
-- CI (`.github/workflows/`, ADR-0021) enforces `cargo clippy --workspace
+- CI (`.github/workflows/`, ADR-0021) enforces `cargo clippy --locked --workspace
   --all-targets -- -D warnings` + the tests on every push, conformance and the
   browser gate (mock mode, real headless Chromium) on PRs, and runs the live
   gate plus the `fuzz/` targets nightly (on the fork, not on upstream; see the
@@ -190,7 +190,7 @@ client --pir-url http://host:8645
                               a remote PIR server (address never leaves it)
 mock/mainnet --web web        also serve the browser front end on the PIR port
                               (ADR-0019); build it first with
-                              `cargo run -p xtask --release -- web`
+                              `cargo run --locked -p xtask --release -- web`
 probe --pir-url <url> --queries-csv <p> --blocks-csv <p>
                               client-side measurement campaign against a live
                               deployment: one long-lived product session (one
@@ -407,7 +407,7 @@ compiled for the *old* CPU and `cargo build` cannot tell `target-cpu=native`
 changed, so it silently reuses stale kernels — always `cargo clean` (or
 clone fresh) before the first build on a new machine. And `web/client.wasm`
 is a build artifact, absent from a fresh clone — `--web web` fails at
-startup (`web/client.wasm: No such file`) until `cargo run -p xtask
+startup (`web/client.wasm: No such file`) until `cargo run --locked -p xtask
 --release -- web` runs once.
 
 ```bash

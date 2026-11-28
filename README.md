@@ -13,13 +13,13 @@ size. See [`docs/plan.md`](docs/plan.md) §7.
 ## Status: runs against real mainnet
 
 ```bash
-cargo build --release -p risepir-rpc
+cargo build --locked --release -p risepir-rpc
 ./target/release/risepir-rpc mainnet --partial     # zero-prerequisite live demo
 ./target/release/risepir-rpc mock                  # synthetic demo, no network
 
 # ...or in a browser (ADR-0019): the same client, compiled to wasm, in the page
 rustup target add wasm32-unknown-unknown
-cargo run -p xtask --release -- web                # builds web/client.wasm
+cargo run --locked -p xtask --release -- web                # builds web/client.wasm
 ./target/release/risepir-rpc mainnet --partial --partial-capacity 1000000 --web web
 open http://127.0.0.1:8645/
 
@@ -65,9 +65,9 @@ against publicnode on real blocks — in [`docs/deploy.md`](docs/deploy.md) §5,
 which is also the complete runbook (including the BigQuery snapshot export that
 upgrades `--partial` to the complete ≈204.7 M-account set (2026-09-03)).
 
-Eight crates, **513 tests** (as of 2026-09-03), plus two heavier gates: `cargo run -p xtask
+Eight crates, **513 tests** (as of 2026-09-03), plus two heavier gates: `cargo run --locked -p xtask
 --release -- conformance` (≥1200 addrs × 120 blocks, byte-identical, all account
-categories) and the live test `cargo test -p risepir-feed --release --
+categories) and the live test `cargo test --locked -p risepir-feed --release --
 --ignored` (trace-derived balances vs an independent provider on a real
 finalized block). CI enforces clippy + tests on every push, conformance on
 PRs, and runs the live gate plus coverage-guided fuzzing of every

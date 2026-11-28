@@ -4863,3 +4863,20 @@ So the lookup does the same single matvec as before and the gate costs about 40 
 **Operator.** None required to deploy (no key configured means no change). To turn it on: generate the key, `state-sign` once with the server stopped, add `--state-key-file` (or `LoadCredential=`), start. Take `.bin`, `.mac`, `.journal` and `.quarantine` together when copying, and run `state-verify` on the destination.
 
 **Status:** implemented for #78 part C.
+
+### ADR-0070 — Builds are --locked; only merged, signature-checked commits of main are deployed **[NEW]**
+
+**Context:** issue #65. The first public deployment was built from an unmerged personal-fork branch, so nothing reviewed or CI-gated stood between a commit and the origin; no build used `--locked`, so a re-resolve could pull code the lockfile did not pin; and the cryptographic core (IKPIR) is a git dependency in one personal account, pinned by tag.
+
+**Chosen.**
+1. **`--locked` on every CI and deploy build.** Every `cargo build`, `run`, `test`, `clippy`, `doc` and `check` in `.github/workflows/` and in the build recipes of the docs carries `--locked`, so a stale or incomplete `Cargo.lock` is an error, not a silent re-resolve, and the dependency graph that was tested is the one that ships. `cargo fuzz run` has no such flag, so the nightly job first runs `cargo +nightly metadata --locked --manifest-path fuzz/Cargo.toml`, and PR CI already runs `cargo check --locked` on the fuzz workspace (#78). The developers' own gate commands in `CLAUDE.md` and `CONTRIBUTING.md` carry it too; a developer deliberately changing a dependency drops it for that one command. The inner `cargo build` that `xtask web` spawns is left alone: the outer `cargo run --locked -p xtask` has already checked the one workspace lock it shares.
+2. **Deploy only merged commits of `main`, verified on the host.** `docs/deploy.md` §3.8 replaces `git pull` with a detached checkout of a chosen commit, `git merge-base --is-ancestor HEAD origin/main`, `git verify-commit HEAD`, then `--locked` builds, and records the deployed SHA and the `sha256` of `Cargo.lock`, the server binary and `web/client.wasm` in the deploy notes; the served `/client.wasm` is checkable against that hash. The rule is stated as: never deploy a feature or fork branch.
+3. **IKPIR custody is an operator item, not a repo change.** A tag ruleset on `bao-ninh-orochi/IKPIR` (exact `gh api` command in §3.8, not run from here), with the single-account risk written down. `Cargo.lock` pins the commit and `deny.toml` `[sources]` already refuses any other git source.
+
+**Rejected.**
+- **`--locked` on xtask's inner wasm build.** No benefit; same lock, already checked by the outer invocation, and it would be a Rust change.
+- **Vendoring IKPIR.** Stronger, but a large change to the supply chain for a risk `--locked`, the lock's pinned commit and the tag ruleset already cover.
+
+**Operator.** Create the tag ruleset on IKPIR, set up signature verification on each build host, and from the next deploy on follow §3.8 and record the three hashes. No wire, store or state format moves.
+
+**Status:** implemented for #65 (repo side); the IKPIR ruleset and the host setup are operator steps.

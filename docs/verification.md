@@ -606,7 +606,8 @@ committed seed corpus. List the seeds second, or new inputs are written into
 legal state file (about 3 KB) but leaves no room to grow it.
 `-rss_limit_mb` makes an allocation sized from an unvalidated in-file count a
 crash rather than an OOM kill. The nightly job (`.github/workflows/nightly.yml`)
-runs every target this way for two minutes; PR CI runs `cargo check --locked
+runs every target this way for two minutes, after a `cargo +nightly metadata --locked
+--manifest-path fuzz/Cargo.toml` guard (`cargo fuzz run` itself has no `--locked`); PR CI runs `cargo check --locked
 --manifest-path fuzz/Cargo.toml --bins`, so the targets cannot stop compiling.
 
 **Why the state and journal targets seal their input (#78).** Both file formats
@@ -640,7 +641,7 @@ checksum-correct inputs themselves, with no bypass in production code:
 **The harnesses are shared with `cargo test`.** `fuzz/harness/*.rs` hold the
 target bodies as plain `fn run(&[u8])`; the `fuzz_target!` files are one-liners
 around them, and `crates/risepir-rpc/tests/fuzz_seeds.rs` includes the same
-files by path. So `cargo test --workspace` runs every committed seed through its
+files by path. So `cargo test --locked --workspace` runs every committed seed through its
 harness without nightly, checks that the state seeds get past the checksum and
 the journal seeds reach their records, and that the committed seeds are exactly
 what the generator produces.
@@ -652,7 +653,7 @@ test `regenerate_seeds`; regenerate after changing a file format, an encoder, or
 a harness's input layout:
 
 ```text
-cargo test -p risepir-rpc --test fuzz_seeds -- --ignored regenerate_seeds
+cargo test --locked -p risepir-rpc --test fuzz_seeds -- --ignored regenerate_seeds
 ```
 
 `committed_seeds_are_current` fails, naming the stale file, if they have drifted.

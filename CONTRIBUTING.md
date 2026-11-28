@@ -20,11 +20,15 @@ needs no PAT — the old `IKPIR_TOKEN`/`insteadOf` wiring is gone (ADR-0045).
 ## Gates, in escalating strength
 
 ```bash
-cargo clippy --workspace --all-targets -- -D warnings   # always; CI-enforced
-cargo test --workspace                                  # always; CI-enforced
-cargo run -p xtask --release -- conformance             # CI on PRs; byte-exact vs ground truth
-cargo test -p risepir-feed --release -- --ignored       # live feed gate; CI nightly (on the fork, ADR-0051)
+cargo clippy --locked --workspace --all-targets -- -D warnings   # always; CI-enforced
+cargo test --locked --workspace                                  # always; CI-enforced
+cargo run --locked -p xtask --release -- conformance             # CI on PRs; byte-exact vs ground truth
+cargo test --locked -p risepir-feed --release -- --ignored       # live feed gate; CI nightly (on the fork, ADR-0051)
 ```
+
+All of these run `--locked`, as CI and the deploy recipe do (ADR-0070). Drop
+`--locked` for the one command where you are deliberately changing a dependency,
+and commit the resulting `Cargo.lock` change in the same PR.
 
 Run the live gate and a `mainnet --partial` smoke run (deploy.md §1) after
 touching the feed or the apply path. Report real output — a gate that was

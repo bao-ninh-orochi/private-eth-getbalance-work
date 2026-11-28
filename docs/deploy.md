@@ -48,7 +48,7 @@ moment on.
 ```bash
 git clone https://github.com/orochi-network/private-eth-getbalance.git
 cd private-eth-getbalance
-cargo build --release -p risepir-rpc
+cargo build --locked --release -p risepir-rpc
 
 ./target/release/risepir-rpc mainnet --partial
 ```
@@ -57,11 +57,11 @@ cargo build --release -p risepir-rpc
 correct for a fixed-microarchitecture machine (a laptop, a C3D). **On a GCP
 E2 instance** — the live deployment's `e2-highmem-8` since 2026-09-24, §5.13
 — build with `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C
-target-cpu=x86-64-v3" cargo build --release -p risepir-rpc` instead: E2 can
+target-cpu=x86-64-v3" cargo build --locked --release -p risepir-rpc` instead: E2 can
 land on a different CPU generation at every restart, and a `native` build
 can `SIGILL` the moment it does. Use the target-scoped variable, not plain
 `RUSTFLAGS` — the latter also overrides the `wasm32` target's own
-rustflags and breaks the wasm build if you later run `cargo run -p xtask
+rustflags and breaks the wasm build if you later run `cargo run --locked -p xtask
 --release -- web` the same way (§5.13).
 
 Wait for the first finalization burst (up to ~7 min; bursts of ~32 blocks arrive
@@ -91,7 +91,7 @@ sees ciphertext of a fixed size and never learns which account was asked about.
 
 ```bash
 rustup target add wasm32-unknown-unknown      # once
-cargo run -p xtask --release -- web           # builds web/client.wasm (~157 KB)
+cargo run --locked -p xtask --release -- web           # builds web/client.wasm (~157 KB)
 
 # mock: complete synthetic set, every address answers, no network
 ./target/release/risepir-rpc mock --web web
@@ -187,7 +187,7 @@ valid against either deployment. Neither needs npm.
   changes nothing until it is restarted — deliberate (the bytes served cannot
   change under a live deployment, and a missing file is a startup error rather
   than a 404 a visitor discovers), but it will catch you while iterating.
-- **`web/client.wasm` is a build artifact**, not checked in. `cargo run -p xtask
+- **`web/client.wasm` is a build artifact**, not checked in. `cargo run --locked -p xtask
   --release -- web` after every pull that touches the client crates.
 - **No caching of the hint between visits** — deliberate (ADR-0019): a cached
   hint is only sound while the server still retains the deltas from its pinned
@@ -610,7 +610,7 @@ file's bit-identical `A`/hints).
    (zero flags needed — the default loopback bind then just works).
 3. **Build on the box** (cross-compiling from macOS to Linux is avoidable
    friction): install rustup + git, clone over HTTPS, and `cargo build
-   --release -p risepir-rpc` — both this repo and the pinned IKPIR dep are
+   --locked --release -p risepir-rpc` — both this repo and the pinned IKPIR dep are
    public now, so the box needs no GitHub credentials. On a 2 GB instance add
    swap first (`fallocate -l 4G /swapfile …`) or build once on a larger spot
    box and copy the binary (same arch).
@@ -723,10 +723,10 @@ gcloud compute firewall-rules create risepir-pir \
 **On the VM** — identical to §3.5's build-on-box recipe: `sudo apt-get update &&
 sudo apt-get install -y build-essential git curl pkg-config tmux`, install
 rustup, clone over HTTPS (no GitHub credentials needed — both this repo and
-the pinned IKPIR dep are public), `cargo build --release -p risepir-rpc`, run
+the pinned IKPIR dep are public), `cargo build --locked --release -p risepir-rpc`, run
 in `tmux` with `--state`. **On a GCP E2 instance, build with
 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=x86-64-v3"
-cargo build --release -p risepir-rpc` instead of plain `RUSTFLAGS`** — E2
+cargo build --locked --release -p risepir-rpc` instead of plain `RUSTFLAGS`** — E2
 can land on a different CPU generation at every restart, and a plain
 `native` build can `SIGILL` the moment it does; the target-scoped form
 also avoids breaking a later wasm build (§5.13; the live deployment has
@@ -1309,6 +1309,103 @@ lock, rather than a free-subdomain provider and a bearer token with neither,
 plus DNSSEC and CAA that a free subdomain could not carry. See threat model
 §4.2 and §8.
 
+## 3.8 Deploying a build: merged, signature-checked, `--locked` (ADR-0070, #65)
+
+**The rule: deploy only a commit that is on `main` of this repo — never a
+feature branch and never a fork branch.** A commit on `main` has been through a
+pull request and the CI gates (`clippy + tests`, conformance, browser, cargo-deny,
+PGR-004/ADR-0021); a commit on a personal branch has not, and nothing else
+stands between it and the public origin. (The first public deployment ran
+`71019b9` from an unmerged fork branch; it reached `main` afterwards through a
+sync PR, which is a review after the fact. #65.)
+
+Every production build is `--locked`: it builds exactly the dependency graph
+`Cargo.lock` records, including the commit of `bao-ninh-orochi/IKPIR` the lock
+pins, and fails instead of re-resolving if the lock is stale. Never run a deploy
+build without it.
+
+**Recipe** (on the build host, in the checkout; `<sha>` is a commit you chose
+from the merged history, normally the tip of `origin/main`):
+
+```bash
+git fetch origin
+git switch --detach <sha>                      # a detached HEAD: no branch to drift
+git merge-base --is-ancestor HEAD origin/main \
+  && echo "on main" || { echo "NOT on main: do not deploy"; exit 1; }
+git verify-commit HEAD || { echo "signature not verified: do not deploy"; exit 1; }
+cargo build --locked --release -p risepir-rpc
+cargo run --locked -p xtask --release -- web
+# the deploy record (paste into the deploy notes, see below):
+git rev-parse HEAD
+sha256sum Cargo.lock web/client.wasm target/release/risepir-rpc
+```
+
+The same recipe with the E2 flag from §1 (`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS`)
+on a GCP E2 host. On macOS use `shasum -a 256` for `sha256sum`. Never `git pull`
+on a deploy host: it merges whatever branch happens to be checked out.
+
+**The signature check has to be set up once per host.** `git verify-commit`
+exits non-zero for a commit whose key it does not know, so an unset-up host
+fails closed, which is the intent. Commits on `main` are squash-merged by
+GitHub's web interface and carry GitHub's web-flow GPG signature (git reports
+key `B5690EEEBB952194` at the time of writing). To make them verifiable:
+
+```bash
+curl -fsSL https://github.com/web-flow.gpg | gpg --import
+gpg --fingerprint B5690EEEBB952194     # compare with GitHub's published web-flow key
+```
+
+Commits signed over SSH (a maintainer's own) verify through an allowed-signers
+file instead: `git config gpg.ssh.allowedSignersFile ~/.ssh/allowed_signers`,
+with one line per maintainer, `<email> namespaces="git" <ssh-public-key>`.
+Fetch each public key from a channel you already trust (the maintainer in
+person, or `https://github.com/<login>.keys` for an account you have verified),
+not from the repository being deployed. If the host cannot be set up this way,
+run `git verify-commit <sha>` on a machine that can and record the result in the
+deploy notes; do not skip the step.
+
+**Deploy notes.** Record, per deployment: the date, the deployed commit SHA, the
+`sha256` of `Cargo.lock` (it moves with every dependency-advisory refresh, #64,
+and a running server only picks one up after a rebuild), the `sha256` of
+`target/release/risepir-rpc`, and the `sha256` of `web/client.wasm`. The last one
+is the browser-side code every visitor runs (#27/#28); anyone can check that the
+origin serves the build you recorded:
+
+```bash
+curl -fsS https://<origin>/client.wasm | sha256sum    # must equal the recorded web/client.wasm hash
+```
+
+**Operator checklist: items that cannot be done from this repo (#65).**
+
+- [ ] Protect `bao-ninh-orochi/IKPIR`'s release tags with a ruleset, so a tag
+  such as `v0.2.0-perf` cannot be moved or deleted. Run once as the repo owner
+  (IKPIR is public, so a free ruleset is available):
+
+  ```bash
+  gh api -X POST repos/bao-ninh-orochi/IKPIR/rulesets --input - <<'JSON'
+  {"name":"protect-release-tags","target":"tag","enforcement":"active",
+   "conditions":{"ref_name":{"include":["refs/tags/v*"],"exclude":[]}},
+   "rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"update"}]}
+  JSON
+  gh api repos/bao-ninh-orochi/IKPIR/rulesets --jq '.[].name'    # verify
+  ```
+
+  Optionally the same for the `perf/optimized` branch: `"target":"branch"`,
+  `"include":["refs/heads/perf/optimized"]`, rules `deletion` and `non_fast_forward`.
+- [ ] Know what you depend on. IKPIR, the cryptographic core, is a git
+  dependency in a **single personal account** (`Cargo.toml` pins the tag
+  `v0.2.0-perf`; `Cargo.lock` pins the exact commit). That is a custody risk: a
+  compromised account could publish a new commit and move the tag. `--locked`
+  means this repo's builds are unaffected until someone changes `Cargo.lock` in
+  a reviewed PR, and `deny.toml` `[sources]` already refuses any other git
+  source; the tag ruleset above and two-factor authentication on the account are
+  the remaining controls. Vendoring the dependency is the stronger option and is
+  not done.
+- [ ] If the host has a provisioning script of its own (none lives in this
+  repo), its `cargo build` / `cargo run` lines get `--locked` and its deploy step
+  follows the recipe above.
+- [ ] Set up commit-signature verification on each build host, as above.
+
 ## 4. Operational notes (the never-wrong-answer contract, operationally)
 
 - **`CRITICAL` in the log** (apply failure, reconcile mismatch or
@@ -1671,7 +1768,7 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   build on a new machine.
 - **A fresh clone has no `web/client.wasm`.** It is a build artifact
   `.gitignore` excludes, so `--web web` fails at startup
-  (`web/client.wasm: No such file`) until `cargo run -p xtask --release --
+  (`web/client.wasm: No such file`) until `cargo run --locked -p xtask --release --
   web` runs once (needs the `wasm32` target; the deployed VM's pinned
   toolchain already carries it).
 - **Before deploying a binary that tightens the state-file loader (#78), prove
@@ -1785,9 +1882,12 @@ clean and answered `0x0` for every account.
 
 ```bash
 gcloud compute instances start risepir
+# <sha> is a commit on origin/main, checked per §3.8 (never `git pull`):
 gcloud --quiet compute ssh risepir --command='cd ~/private-eth-getbalance && \
-  git pull && cargo build --release -p risepir-rpc && \
-  cargo run -p xtask --release -- web'
+  git fetch origin && git switch --detach <sha> && \
+  git merge-base --is-ancestor HEAD origin/main && git verify-commit HEAD && \
+  cargo build --locked --release -p risepir-rpc && \
+  cargo run --locked -p xtask --release -- web'
 # The state file must move aside, or --snapshot is silently ignored:
 gcloud --quiet compute ssh risepir \
   --command='mv ~/risepir-state.bin ~/risepir-state.bin.rpst2-20260731'
@@ -3063,7 +3163,7 @@ and the first start against the new checkout failed immediately —
 artifact `.gitignore` excludes, and nothing had produced one in `~/build-4`
 yet. Fixed live by copying the wasm from the original checkout; the
 durable fix, and the one to reach for on the next fresh clone, is
-`cargo run -p xtask --release -- web` (the VM's pinned toolchain already
+`cargo run --locked -p xtask --release -- web` (the VM's pinned toolchain already
 carries the `wasm32` target).
 
 **Timeline (UTC), this migration's own events** — the fuller
@@ -3381,17 +3481,17 @@ way:
 ```bash
 # server (no wasm involved — plain RUSTFLAGS also works here, see below):
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=x86-64-v3" \
-  cargo build --release -p risepir-rpc
+  cargo build --locked --release -p risepir-rpc
 # web/client.wasm + the host-side xtask binary — plain RUSTFLAGS breaks this one:
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=x86-64-v3" \
-  cargo run -p xtask --release -- web
+  cargo run --locked -p xtask --release -- web
 ```
 
 **Why not plain `RUSTFLAGS`.** Env `RUSTFLAGS` overrides *every* rustflags
 source, not just `.cargo/config.toml`'s `[build] rustflags` — including
 `[target.wasm32-unknown-unknown] rustflags`, which carries the mandatory
 `--cfg getrandom_backend="custom"`. Verified on the VM: plain
-`RUSTFLAGS="-C target-cpu=x86-64-v3" cargo run -p xtask --release -- web`
+`RUSTFLAGS="-C target-cpu=x86-64-v3" cargo run --locked -p xtask --release -- web`
 fails — rustc warns `'x86-64-v3' is not a recognized processor for this
 target` and the run ends with `xtask web: the wasm build failed`. The
 target-scoped `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` beats
@@ -3455,7 +3555,7 @@ machine type changed, nothing about how it is driven did.
 
 | step | who | needs |
 |---|---|---|
-| build (`cargo build --release`) | either of us | nothing — `bao-ninh-orochi/IKPIR` is public now |
+| build (`cargo build --locked --release`) | either of us | nothing — `bao-ninh-orochi/IKPIR` is public now |
 | §1 partial demo, end to end | either of us (already done, §5) | nothing |
 | §2.1 gate query + export | ~~**you**~~ — **done 2026-07-26**, driven from this environment after `gcloud services enable bigquery.googleapis.com` (the project already had billing, so no separate Google-account step was needed after all) | BigQuery + a GCS bucket on the same project |
 | §2.2 complete-mainnet run | **done 2026-07-26** — live on the 64 GB box (§5.3) | the shards + the two gate numbers |

@@ -59,13 +59,16 @@ timeout and a small concurrency cap on `/setup` bound the trivial cases;
 production-grade rate limiting, per-IP quotas, and a CDN for `/setup` (it is
 immutable per epoch pin) are documented follow-ups, not present.
 
-The same discipline runs in the *other* direction: the client transport
-(`risepir-http/src/client.rs`) caps every response body per endpoint before
-buffering and bounds connect/stall time, so a hostile or wedged **server**
-cannot OOM or hang a front end through `/setup` (the setup bundle's own
-dimensions are checked against the client policy before any is used to size
-an allocation, and the Rust and browser clients both cap its body at that
-policy's ceiling — ADR-0062; the `/sync` delta half is still open, §8). The
+The same discipline runs in the *other* direction: the Rust client transport
+(`risepir-http/src/client.rs`) and the browser client (`web/pir.js`) cap every
+response body per endpoint before buffering (a declared `Content-Length` over
+the cap is refused unread, and a running byte count cuts the stream) and bound
+connect/stall time, so a hostile or wedged **server** cannot OOM or hang a
+front end, through `/setup` or through `/sync`/`/answer` (the setup bundle's
+own dimensions are checked against the client policy before any is used to
+size an allocation, a delta is checked against the geometry and a cell cap
+before any of it is applied, and the caps are derived, not guessed; limits in
+ADR-0062). The
 state-file loader applies it to disk
 input too (`setup_len` bounded by the file's own size before allocation,
 `RPST2` whole-file checksum) — "validate every length before allocating"
@@ -551,7 +554,7 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | The reference is behind, or its block fetches fail | the cross-check is dark for that checkpoint — logged, `degraded=reference_behind` / `crosscheck_dark` on `/healthz`, never a halt (§6, ADR-0060) |
 | Feed + reconcile providers collude | undetected (§6) |
 | Volumetric DoS | partially mitigated (§3) |
-| Hostile server OOMs/hangs/panics a client | **`/setup`: closed** for the Rust and browser clients — body capped at the policy's resource ceiling (2 GiB + 4 KiB), every dimension checked against the geometry derived from the cuckoo parameters and a footprint ceiling before it sizes an allocation or an index (ADR-0062), `rewind_response` bounds-checks every delta coordinate. **`/sync`: still open** — delta row/offset/count and the browser's per-endpoint body caps are a separate change; until it lands the Rust client's 1 GiB `/sync` cap and a bounds-checked (error, not panic) rewind are the only bounds |
+| Hostile server OOMs/hangs/panics a client | **Closed for `/setup`, `/sync` and `/answer`, on the Rust and browser clients** (ADR-0062). `/setup`: body capped at the policy's resource ceiling (2 GiB + 4 KiB) and every dimension checked against the geometry derived from the cuckoo parameters. `/sync`: the delta's block must equal the requested `to`; every row must be `< segment_size` and every offset `< row_width` (an offset at the row width used to rewind a neighbouring bucket's column silently); the pending delta holds at most 9,830,400 cells, beyond which the host re-bootstraps; the whole delta is validated first, so a rejected one changes nothing; the body is capped at 78.7 MB. `/answer`: capped at its exact derived length. `/head`, `/mode`, `/recent`, `/quarantine`: 64 B, 64 B, 64 KiB, `4 + 32 * 1024` B. In the browser a cap hit is a `PirError`, never an out-of-memory crash. **Not closed:** a server can still make a client re-bootstrap (a 409, or a delta that would pass the cap) and can still stall or refuse, which is availability, not safety |
 | Disk corruption of the state file silently loads | detected at load: `RPST2` whole-file checksum |
 | Cuckoo false positive answers garbage for an absent account | ~2⁻⁶⁰ (ADR-0009), bounded by conformance sampling |
 | Adversary grinds colliding account keys to stop following (#54) | the cheap `Shadowed` pair (~2^28.5) is harmless (ADR-0055); an identity-collision pair (~2^44.5) or `TableFull` (≥2^49) is quarantined and following continues (ADR-0056, §7); past 1024 keys following stops (`QuarantineFull`, fail-closed, loud) |

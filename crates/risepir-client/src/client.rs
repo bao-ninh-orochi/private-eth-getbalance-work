@@ -6,7 +6,7 @@ use risepir_proto::{AddressHash, BlockDelta, Lookup, ValueCodec};
 use risepir_server::SetupBundle;
 use segmented_cuckoo::{unpack_slot_cells, CuckooParams};
 
-use crate::delta::PendingDelta;
+use crate::delta::{DeltaBounds, PendingDelta};
 use crate::error::ClientError;
 use crate::rewind::ResponseRewind;
 use crate::timing::{FinishObserver, FinishPhase, NoFinishObserver};
@@ -75,6 +75,9 @@ pub struct RisePirClient<B: IncrementalPirBackend> {
     pinned_block: u64,
     delta: PendingDelta,
     value_codec: ValueCodec,
+    /// Cap on distinct pending cells (`MAX_PENDING_DELTA_CELLS`; a field only
+    /// so a test can lower it).
+    max_pending_cells: usize,
 }
 
 impl<B: IncrementalPirBackend> RisePirClient<B> {
@@ -126,6 +129,7 @@ impl<B: IncrementalPirBackend> RisePirClient<B> {
             pinned_block,
             delta: PendingDelta::new(arity, pinned_block),
             value_codec,
+            max_pending_cells: risepir_proto::MAX_PENDING_DELTA_CELLS,
         }
     }
 
@@ -143,10 +147,26 @@ impl<B: IncrementalPirBackend> RisePirClient<B> {
     ///
     /// See [`ClientError::NonContiguousDelta`] /
     /// [`ClientError::SegmentCountMismatch`] /
-    /// [`ClientError::DeltaOverflow`] — `PendingDelta::ingest` performs
-    /// every check.
+    /// [`ClientError::DeltaRow`] / [`ClientError::DeltaOffset`] /
+    /// [`ClientError::DeltaCells`] / [`ClientError::DeltaOverflow`] —
+    /// `PendingDelta::ingest` performs every check, all of them before the
+    /// first write: a rejected delta leaves the accumulator exactly as it was.
+    /// [`ClientError::DeltaCells`] means the host must re-bootstrap.
     pub fn ingest_delta(&mut self, d: &BlockDelta) -> Result<(), ClientError> {
-        self.delta.ingest(d)
+        // The bounds come from this client's own geometry, never from the
+        // delta. `row_width` is `bucket_size * cells_per_slot` (the server's
+        // row layout); a product that does not fit `u32` is no row width
+        // any server has, so it falls back to 0 and rejects every offset.
+        let bounds = DeltaBounds {
+            segment_size: self.params.segment_size(),
+            row_width: self
+                .params
+                .bucket_size
+                .checked_mul(self.params.cells_per_slot())
+                .unwrap_or(0),
+            max_cells: self.max_pending_cells,
+        };
+        self.delta.ingest(d, &bounds)
     }
 
     /// Fold the *entire* currently-pending `ΔD` into every segment's
@@ -1138,12 +1158,22 @@ mod tests {
 
     // ── 6b. hostile delta coordinates ───────────────────────────────────
 
-    /// A delta whose `(row, offset)` lies outside the segment's geometry
-    /// (what a hostile server's `/sync` can send until delta ingestion
-    /// validates it) makes `finish` return an error. Before the rewind was
-    /// bounds-checked each of these indexed out of range and panicked — a
-    /// wasm trap in the browser — and an `offset >= row_width` silently
-    /// rewound a neighbouring bucket's column.
+    /// Bounds that admit any `(row, offset)`: lets a test put a hostile cell
+    /// into the accumulator the way a bug in `ingest_delta`'s own checks
+    /// would, to prove `finish` still refuses it.
+    fn unchecked_bounds() -> DeltaBounds {
+        DeltaBounds {
+            segment_size: u32::MAX,
+            row_width: u32::from(u16::MAX) + 1,
+            max_cells: usize::MAX,
+        }
+    }
+
+    /// Defence in depth: even if a hostile cell got past `ingest_delta`
+    /// (here it is injected past its checks), `finish` returns an error. Before
+    /// the rewind was bounds-checked each of these indexed out of range and
+    /// panicked (a wasm trap in the browser) and an `offset >= row_width`
+    /// silently rewound a neighbouring bucket's column.
     #[test]
     fn finish_rejects_out_of_range_delta_coordinates() {
         let geom = geometry::<SimplePirBackend>();
@@ -1159,7 +1189,7 @@ mod tests {
         let key = addr(1);
 
         let cases: [(&str, u32, u16); 3] = [
-            ("row past n_rows", u32::MAX, 0),
+            ("row past n_rows", u32::MAX - 1, 0),
             ("offset past row_width", 0, sizes.row_width as u16),
             ("offset far past row_width", 0, u16::MAX),
         ];
@@ -1170,7 +1200,7 @@ mod tests {
                 block: 2,
                 per_segment: vec![vec![(row, vec![(off, 1i64)])]; ARITY as usize],
             };
-            client.ingest_delta(&hostile).unwrap();
+            client.delta.ingest(&hostile, &unchecked_bounds()).unwrap();
             let (queries, ctx) = client.build_query(&key);
             let (resp, _) = srv.answer(&queries).unwrap();
             let err = client.finish(&key, &ctx, resp, 2).unwrap_err();
@@ -1179,6 +1209,154 @@ mod tests {
                 "{name}: got {err:?}"
             );
         }
+    }
+
+    // ── 6c. delta ingestion bounds (#59, ADR-0062) ──────────────────────
+
+    /// A fresh client over a one-block server, plus that deployment's
+    /// `(segment_size, row_width)` as the client derives them.
+    fn bounds_fixture() -> (RisePirClient<SimplePirBackend>, u32, u32) {
+        let geom = geometry::<SimplePirBackend>();
+        let sizes = geom.sizes(risepir_proto::Backend::Simple, 0);
+        let mut srv: RisePirServer<Segmented2aryScheme, SimplePirBackend> =
+            server::<SimplePirBackend>(&geom);
+        srv.apply_block(&BlockUpdate {
+            block: 1,
+            changes: vec![(addr(1), 5u128)],
+            credits: vec![],
+        })
+        .unwrap();
+        let client = RisePirClient::from_setup(srv.setup(), value_codec());
+        (client, sizes.segment_rows, sizes.row_width)
+    }
+
+    fn delta_at(block: u64, row: u32, off: u16) -> BlockDelta {
+        BlockDelta {
+            block,
+            per_segment: vec![vec![(row, vec![(off, 1i64)])]; ARITY as usize],
+        }
+    }
+
+    #[test]
+    fn ingest_delta_rejects_out_of_range_row() {
+        let (mut client, n_rows, _) = bounds_fixture();
+        for row in [n_rows, n_rows + 1, u32::MAX] {
+            let err = client.ingest_delta(&delta_at(2, row, 0)).unwrap_err();
+            assert!(
+                matches!(err, ClientError::DeltaRow { .. }),
+                "row {row}: {err:?}"
+            );
+        }
+        // The last in-range row is accepted, and nothing above changed state.
+        assert_eq!(client.delta_cells(), 0);
+        client.ingest_delta(&delta_at(2, n_rows - 1, 0)).unwrap();
+        assert_eq!(client.delta_cells(), ARITY as usize);
+    }
+
+    /// `off == row_width` used to be accepted and silently rewound the
+    /// neighbouring bucket's column: a wrong answer, not an error.
+    #[test]
+    fn ingest_delta_rejects_out_of_range_offset() {
+        let (mut client, _, row_width) = bounds_fixture();
+        for off in [row_width as u16, row_width as u16 + 1, u16::MAX] {
+            let err = client.ingest_delta(&delta_at(2, 0, off)).unwrap_err();
+            assert!(
+                matches!(err, ClientError::DeltaOffset { .. }),
+                "off {off}: {err:?}"
+            );
+        }
+        assert_eq!(client.delta_cells(), 0);
+        client
+            .ingest_delta(&delta_at(2, 0, row_width as u16 - 1))
+            .unwrap();
+    }
+
+    /// A bad cell anywhere in the delta leaves no trace of the good ones
+    /// before it, and the head does not move.
+    #[test]
+    fn ingest_delta_is_all_or_nothing() {
+        let (mut client, n_rows, row_width) = bounds_fixture();
+        client.ingest_delta(&delta_at(2, 3, 1)).unwrap();
+        let before = (client.delta_cells(), client.delta.head());
+
+        // Valid cells first, a bad one last (segment 1).
+        let mut bad = delta_at(3, 4, 2);
+        bad.per_segment[1].push((n_rows, vec![(0, 1)]));
+        assert!(matches!(
+            client.ingest_delta(&bad).unwrap_err(),
+            ClientError::DeltaRow { .. }
+        ));
+        assert_eq!((client.delta_cells(), client.delta.head()), before);
+
+        let mut bad = delta_at(3, 4, 2);
+        bad.per_segment[1][0].1.push((row_width as u16, 1));
+        assert!(matches!(
+            client.ingest_delta(&bad).unwrap_err(),
+            ClientError::DeltaOffset { .. }
+        ));
+        assert_eq!((client.delta_cells(), client.delta.head()), before);
+
+        // An i64 overflow midway: the first cell is new, the second overflows
+        // the existing (3, 1) cell.
+        client
+            .delta
+            .ingest(
+                &BlockDelta {
+                    block: 3,
+                    per_segment: vec![vec![(3, vec![(1, i64::MAX - 1)])]; ARITY as usize],
+                },
+                &unchecked_bounds(),
+            )
+            .unwrap();
+        let before = (client.delta_cells(), client.delta.head());
+        let overflow = BlockDelta {
+            block: 4,
+            per_segment: vec![
+                vec![
+                    (0, vec![(0, 7)]),   // new cell, applied first
+                    (3, vec![(1, 100)]), // overflows i64
+                ];
+                ARITY as usize
+            ],
+        };
+        assert_eq!(
+            client.ingest_delta(&overflow).unwrap_err(),
+            ClientError::DeltaOverflow
+        );
+        assert_eq!((client.delta_cells(), client.delta.head()), before);
+        // The surviving state is the pre-delta state, bit for bit.
+        assert_eq!(client.delta.segment(0).get(&(3, 1)), Some(&(i64::MAX)));
+        assert_eq!(client.delta.segment(0).get(&(0, 0)), None);
+    }
+
+    #[test]
+    fn ingest_delta_caps_cells() {
+        let (mut client, _, _) = bounds_fixture();
+        client.max_pending_cells = 5;
+        // Two cells per call across two segments: 4 cells, under the cap of 5.
+        client.ingest_delta(&delta_at(2, 0, 0)).unwrap();
+        client.ingest_delta(&delta_at(3, 1, 0)).unwrap();
+        assert_eq!(client.delta_cells(), 4);
+
+        // Two new cells would make 6 > 5: rejected and rolled back.
+        let err = client.ingest_delta(&delta_at(4, 2, 0)).unwrap_err();
+        assert_eq!(err, ClientError::DeltaCells { limit: 5 });
+        assert_eq!((client.delta_cells(), client.delta.head()), (4, 3));
+
+        // Updating existing cells does not grow the map, so it still works.
+        client.ingest_delta(&delta_at(4, 0, 0)).unwrap();
+        assert_eq!(client.delta_cells(), 4);
+
+        // A single delta listing more entries than the cap is refused whole.
+        let big = BlockDelta {
+            block: 5,
+            per_segment: vec![vec![(0, (0..6u16).map(|o| (o, 1i64)).collect())]; ARITY as usize],
+        };
+        assert_eq!(
+            client.ingest_delta(&big).unwrap_err(),
+            ClientError::DeltaCells { limit: 5 }
+        );
+        assert_eq!(client.delta.head(), 4);
     }
 
     // ── 7. send_sync ─────────────────────────────────────────────────────

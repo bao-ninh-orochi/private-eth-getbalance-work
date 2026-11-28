@@ -376,6 +376,34 @@ pub extern "C" fn risepir_ingest(len: usize) -> i64 {
     }
 }
 
+/// [`risepir_ingest`] for a body fetched with `to=<to>`: the delta's block
+/// must equal `to`, else `-1` (with the reason in the error buffer) and the
+/// pending head is unchanged. Returns the new pending head. Prefer this: a
+/// server otherwise picks the new head itself (ADR-0062).
+#[unsafe(no_mangle)]
+pub extern "C" fn risepir_ingest_to(len: usize, to: u64) -> i64 {
+    clear_err();
+    let result = IN.with(|i| {
+        let buf = i.borrow();
+        let n = len.min(buf.len());
+        let bytes = buf[..n].to_vec();
+        drop(buf);
+        with_session(|s| s.ingest_to(&bytes, to))
+    });
+    match result {
+        Ok(head) => head as i64,
+        Err(e) => i64::from(set_err(e)),
+    }
+}
+
+/// The exact byte length of a well-formed `/answer` response for this
+/// session's geometry; the host caps what it buffers at it. `0` if
+/// uninitialised.
+#[unsafe(no_mangle)]
+pub extern "C" fn risepir_answer_len() -> usize {
+    with_session(|s| Ok(s.answer_len())).unwrap_or(0)
+}
+
 /// Build the PIR query for the 20-byte address in the input buffer. On
 /// success the `POST /answer` body is in the output buffer and the return
 /// value is its length; on failure, [`STATUS_ERROR`] as an `i64`.

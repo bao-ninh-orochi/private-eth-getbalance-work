@@ -391,6 +391,84 @@ function isSaneByteLength(n) {
   return Number.isInteger(n) && n > 0 && n <= MAX_SANE_CACHE_BYTES;
 }
 
+// ── per-endpoint body caps (ADR-0062, "Delta and transport bounds") ─────────
+//
+// Every body is read through `readBodyCapped`: a declared `Content-Length`
+// above the cap is refused before a byte is read, and the stream is cancelled
+// the moment a running count passes it, so a hostile server can neither make
+// the page buffer gigabytes (OOM, tab crash) nor lie about its length. These
+// mirror the Rust client's (`crates/risepir-http/src/client.rs`); keep in step.
+
+/// `/head` (8 bytes) and `/mode` (1 byte).
+const MAX_TINY_BODY_BYTES = 64;
+/// `/recent`: `count:u32-le` plus at most 128 addresses of 20 bytes, with slack.
+const MAX_RECENT_BODY_BYTES = 64 * 1024;
+/// Error bodies are diagnostic text; anything longer is noise (truncated).
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+/// `/sync`: `risepir_proto::MAX_SYNC_BODY_BYTES` = `MAX_PENDING_DELTA_CELLS`
+/// (600 ring blocks x 16,384 cells a block = 9,830,400) x 8 wire bytes a cell
+/// + 4 KiB. The most a delta the client would accept can take; the honest
+/// maximum measured is 287.5 KB per fetch (`docs/deployment-numbers.md` §3.4).
+export const MAX_SYNC_BODY_BYTES = 600 * 16384 * 8 + 4096;
+/// `/answer` when the module cannot say its exact length (a module older than
+/// `risepir_answer_len`): the Rust client's former blanket cap.
+const MAX_ANSWER_FALLBACK_BYTES = 64 * 1024 * 1024;
+
+/// Read `resp`'s body into one `Uint8Array`, never more than `maxBytes`.
+///
+/// Throws a [`PirError`] when the declared `Content-Length` or the bytes
+/// actually received exceed the cap (cancelling the stream first). `what` is
+/// the request, for the message. `watch`, when given, is told about progress
+/// so a slow-but-moving transfer is not mistaken for a stall.
+async function readBodyCapped(resp, what, maxBytes, watch) {
+  const declared = resp.headers.get("content-length");
+  if (declared !== null) {
+    const n = Number(declared);
+    if (!Number.isFinite(n) || n > maxBytes) {
+      await resp.body?.cancel().catch(() => {});
+      throw new PirError(`${what}: declared length ${declared} exceeds the ${maxBytes}-byte cap`);
+    }
+  }
+  if (!resp.body || typeof resp.body.getReader !== "function") {
+    const all = new Uint8Array(await resp.arrayBuffer());
+    if (all.length > maxBytes) throw new PirError(`${what}: ${all.length} bytes exceeds the ${maxBytes}-byte cap`);
+    return all;
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (watch) watch.progress();
+    total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new PirError(`${what}: more than ${maxBytes} bytes, above the cap`);
+    }
+    chunks.push(value);
+  }
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return out;
+}
+
+/// An error response's text, bounded: a body over [`MAX_ERROR_BODY_BYTES`], or
+/// one that cannot be read, is "" (never buffered past the cap).
+async function readErrorText(resp) {
+  try {
+    const bytes = await readBodyCapped(resp, "error body", MAX_ERROR_BODY_BYTES);
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return "";
+  }
+}
+
 export class PirSession {
   #inst;
   #base;
@@ -435,6 +513,10 @@ export class PirSession {
   /// was given an override (which only the tests do — they need a stall
   /// to be observable in seconds rather than in 45 of them).
   stallTimeoutMs = STALL_TIMEOUT_MS;
+  /// Body caps this session enforces, per endpoint family. The defaults are
+  /// the derived limits above; like `stallTimeoutMs`, only the tests lower
+  /// them (a real 79 MB body is not needed to prove the cap).
+  bodyLimits = { sync: MAX_SYNC_BODY_BYTES };
 
   constructor(instance, base, fetchImpl, stallTimeoutMs = STALL_TIMEOUT_MS) {
     this.#inst = instance;
@@ -512,10 +594,10 @@ export class PirSession {
   /// `#attemptSetupDownload`/`#tryReadCacheIntoWasm` (ADR-0038), since none
   /// of those bodies are small enough — or safe enough to retry naively —
   /// to share this path.
-  async #get(path, { onResponse } = {}) {
+  async #get(path, { onResponse, maxBytes } = {}) {
     const watch = stallWatchdog(this.stallTimeoutMs);
     try {
-      return await this.#getWatched(path, watch, { onResponse });
+      return await this.#getWatched(path, watch, { onResponse, maxBytes });
     } catch (e) {
       throw watch.fired ? new TimeoutError(`GET ${path}: no response for ${this.stallTimeoutMs / 1000}s`) : e;
     } finally {
@@ -523,28 +605,31 @@ export class PirSession {
     }
   }
 
-  async #getWatched(path, watch, { onResponse } = {}) {
+  async #getWatched(path, watch, { onResponse, maxBytes } = {}) {
+    // Every body is capped (ADR-0062); a caller that forgot to say how much is
+    // a bug here, not a reason to read without a bound.
+    if (!Number.isFinite(maxBytes)) throw new Error(`internal: GET ${path} without a body cap`);
     const resp = await this.#fetch(`${this.#base}${path}`, { signal: watch.signal });
     watch.progress();
     if (resp.status === 409) {
-      const text = await resp.text();
+      const text = await readErrorText(resp);
       await this.#evictCacheOnStale();
       throw new StaleSetupError(text);
     }
     if (!resp.ok) {
-      throw new PirError(`GET ${path}: ${resp.status} ${await resp.text()}`);
+      throw new PirError(`GET ${path}: ${resp.status} ${await readErrorText(resp)}`);
     }
     // After the status checks, before any body byte: the one caller that
     // uses this (`#probeHead`) reads response *headers* whose meaning is
     // defined only for a 200.
     if (onResponse) onResponse(resp);
-    return new Uint8Array(await resp.arrayBuffer());
+    return readBodyCapped(resp, `GET ${path}`, maxBytes, watch);
   }
 
-  async #post(path, body, { onResponse } = {}) {
+  async #post(path, body, { onResponse, maxBytes } = {}) {
     const watch = stallWatchdog(this.stallTimeoutMs);
     try {
-      return await this.#postWatched(path, body, watch, { onResponse });
+      return await this.#postWatched(path, body, watch, { onResponse, maxBytes });
     } catch (e) {
       throw watch.fired ? new TimeoutError(`POST ${path}: no response for ${this.stallTimeoutMs / 1000}s`) : e;
     } finally {
@@ -552,7 +637,8 @@ export class PirSession {
     }
   }
 
-  async #postWatched(path, body, watch, { onResponse } = {}) {
+  async #postWatched(path, body, watch, { onResponse, maxBytes } = {}) {
+    if (!Number.isFinite(maxBytes)) throw new Error(`internal: POST ${path} without a body cap`);
     const resp = await this.#fetch(`${this.#base}${path}`, {
       method: "POST",
       headers: { "content-type": "application/octet-stream" },
@@ -564,17 +650,17 @@ export class PirSession {
       // /answer's lineage gate (ADR-0033) — same recovery as a stale
       // /sync: only a fresh /setup is sound, so this epoch's cache entry
       // (if any) is evicted right alongside the error (ADR-0038).
-      const text = await resp.text();
+      const text = await readErrorText(resp);
       await this.#evictCacheOnStale();
       throw new StaleSetupError(text);
     }
     if (!resp.ok) {
-      throw new PirError(`POST ${path}: ${resp.status} ${await resp.text()}`);
+      throw new PirError(`POST ${path}: ${resp.status} ${await readErrorText(resp)}`);
     }
     // Same contract as `#getWatched`: only after the status checks, so a
     // header is read only from a response whose meaning is defined.
     if (onResponse) onResponse(resp);
-    return new Uint8Array(await resp.arrayBuffer());
+    return readBodyCapped(resp, `POST ${path}`, maxBytes, watch);
   }
 
   // ── lifecycle ────────────────────────────────────────────────────────
@@ -591,6 +677,7 @@ export class PirSession {
     let epoch = null;
     let mode = null;
     const bytes = await this.#get("/head", {
+      maxBytes: MAX_TINY_BODY_BYTES,
       onResponse: (resp) => {
         epoch = resp.headers.get("x-risepir-epoch");
         const m = resp.headers.get("x-risepir-mode");
@@ -733,10 +820,10 @@ export class PirSession {
         // today — handled anyway, defensively, the same way every other
         // endpoint here is.
         if (resp.status === 409) {
-          throw new StaleSetupError(await resp.text());
+          throw new StaleSetupError(await readErrorText(resp));
         }
         if (resp.status !== 200 && resp.status !== 206) {
-          throw new PirError(`GET /setup: ${resp.status} ${await resp.text()}`);
+          throw new PirError(`GET /setup: ${resp.status} ${await readErrorText(resp)}`);
         }
 
         if (off > 0 && resp.status === 200) {
@@ -781,11 +868,10 @@ export class PirSession {
             // simply skipped for this one response rather than adding a
             // third bookkeeping path for a case that should not occur
             // against this project's own server.
-            const buf = new Uint8Array(await resp.arrayBuffer());
+            // Read with the ceiling enforced while streaming, so a body with no
+            // (or a lying) length cannot be buffered past it.
+            const buf = await readBodyCapped(resp, "GET /setup", MAX_SETUP_BYTES, watch);
             total = buf.length;
-            if (total > MAX_SETUP_BYTES) {
-              throw new PirError(`GET /setup: body of ${total} bytes exceeds the ${MAX_SETUP_BYTES}-byte ceiling`);
-            }
             dest = this.#reserveInput(total);
             dest.set(buf, 0);
             off = buf.length;
@@ -886,7 +972,7 @@ export class PirSession {
   /// already staged there (from cache or from the network) stays intact.
   async #resolveMode({ len, mode, fromCache, resumed }) {
     if (mode === null) {
-      const body = await this.#get("/mode");
+      const body = await this.#get("/mode", { maxBytes: MAX_TINY_BODY_BYTES });
       if (!(body.length === 1 && (body[0] === 0 || body[0] === 1))) {
         throw new PirError(`GET /mode returned ${body.length} bytes; expected exactly one byte, 0 or 1`);
       }
@@ -998,7 +1084,7 @@ export class PirSession {
         this.quarantineSupported = false;
         return new Uint8Array(4); // count 0
       }
-      if (!resp.ok) throw new PirError(`GET /quarantine: ${resp.status} ${await resp.text()}`);
+      if (!resp.ok) throw new PirError(`GET /quarantine: ${resp.status} ${await readErrorText(resp)}`);
       const declared = Number(resp.headers.get("content-length") ?? 0);
       if (declared > QUARANTINE_MAX_BYTES) {
         throw new PirError(`GET /quarantine: declared ${declared} bytes, above the ${QUARANTINE_MAX_BYTES}-byte cap`);
@@ -1085,13 +1171,13 @@ export class PirSession {
 
   /// The server's current block. Public, address-free.
   async head() {
-    return readU64LE(await this.#get("/head"));
+    return readU64LE(await this.#get("/head", { maxBytes: MAX_TINY_BODY_BYTES }));
   }
 
   /// Recently-touched addresses the deployment tracks (public chain data;
   /// see NodeState's `recent` field). `[]` if the server serves none.
   async recent() {
-    const bytes = await this.#get("/recent");
+    const bytes = await this.#get("/recent", { maxBytes: MAX_RECENT_BODY_BYTES });
     if (bytes.length < 4) return [];
     const count = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
     const out = [];
@@ -1107,11 +1193,29 @@ export class PirSession {
   async #syncTo(to) {
     const from = this.pendingHead;
     if (to <= from) return;
-    const bytes = await this.#get(`/sync?from=${from}&to=${to}&epoch=${this.epoch}`);
+    const bytes = await this.#get(`/sync?from=${from}&to=${to}&epoch=${this.epoch}`, {
+      maxBytes: this.bodyLimits.sync,
+    });
     this.traffic.deltaBytes += bytes.length;
-    const head = this.exports.risepir_ingest(this.#writeIn(bytes));
+    // The module checks the delta's block against `to` (ADR-0062, D1). There is
+    // no safe fallback to the unchecked `risepir_ingest`: a server could then
+    // choose the new head, and a module that old cannot be trusted to bound
+    // the rows either. The web assets are served `no-store`, so a mismatch
+    // is only a deploy racing a page load; a reload fixes it.
+    const ingestTo = this.exports.risepir_ingest_to;
+    if (typeof ingestTo !== "function") {
+      throw new PirError("client.wasm predates the delta bounds check (ADR-0062); reload the page");
+    }
+    const head = ingestTo(this.#writeIn(bytes), BigInt(to));
     if (head < 0n) {
-      throw new PirError(`sync (${from}, ${to}]: ${this.#lastError()}`);
+      const why = this.#lastError();
+      // The pending delta would pass its cell cap (D4): not a fault to retry
+      // but the same only-sound-recovery as a stale hint, a fresh /setup.
+      if (why.includes("re-bootstrap")) {
+        await this.#evictCacheOnStale();
+        throw new StaleSetupError(`sync (${from}, ${to}]: ${why}`);
+      }
+      throw new PirError(`sync (${from}, ${to}]: ${why}`);
     }
   }
 
@@ -1163,6 +1267,16 @@ export class PirSession {
     }
   }
 
+  /// The most an `/answer` body can be: the module's exact response length for
+  /// this session's geometry (`arity * (varint + reshape_row_width * 4) + 13`,
+  /// the only length `decode_response_bundle` accepts), so nothing honest is
+  /// ever cut and nothing larger is ever buffered (ADR-0062, D5).
+  #answerCap() {
+    const f = this.exports.risepir_answer_len;
+    const n = typeof f === "function" ? Number(f()) : 0;
+    return n > 0 ? n : MAX_ANSWER_FALLBACK_BYTES;
+  }
+
   /// Steps after `risepir_query` succeeded: POST the query, accept the
   /// answer, reconcile the quarantine list, sync, finish. `getBalance` cancels
   /// the in-flight query if this throws.
@@ -1177,6 +1291,7 @@ export class PirSession {
     let serverComputeNs = null;
     let quarantineHeader = null;
     const response = await this.#post(`/answer?epoch=${this.epoch}`, query, {
+      maxBytes: this.#answerCap(),
       onResponse: (resp) => {
         const h = resp.headers.get("x-risepir-answer-compute-ns");
         if (h !== null && /^\d{1,15}$/.test(h)) serverComputeNs = Number(h);

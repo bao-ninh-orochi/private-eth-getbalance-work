@@ -41,6 +41,7 @@ import {
   assessCapacity,
   CAPACITY_VERDICT,
   HINT_SOURCE,
+  MAX_SYNC_BODY_BYTES,
 } from "../pir.js";
 
 const base = process.argv[2] ?? "http://127.0.0.1:8645";
@@ -810,6 +811,162 @@ check(
   check(
     "...without ever opening a reader on its body",
     setupResponse !== null && setupResponse.body.locked === false && setupResponse.bodyUsed === false,
+  );
+}
+
+// ── 11. delta and transport bounds (#59, ADR-0062) ────────────────────
+//
+// A hostile `/sync` or `/answer` must produce a PirError, never an
+// out-of-memory crash, a wasm trap, or a session left on a head the server
+// chose. Each stub below replaces only the endpoint under test; the rest of
+// the conversation goes to the real server, and after every failure the same
+// session must still answer a real lookup (the in-flight query is cancelled,
+// #81, and nothing was half-applied).
+{
+  const realFetch = globalThis.fetch;
+  const u64le = (n) => {
+    const b = new Uint8Array(8);
+    new DataView(b.buffer).setBigUint64(0, BigInt(n), true);
+    return b;
+  };
+  const uvarint = (n) => {
+    const out = [];
+    let v = BigInt(n);
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n));
+      v >>= 7n;
+    }
+    out.push(Number(v));
+    return out;
+  };
+  /// A wire delta ("RPD1" | block | arity | per segment rows) with `rows` =
+  /// [[rowGap, [[offGap, zigzagDelta], ...]], ...] repeated for every segment.
+  const deltaBody = (block, rows) => {
+    const out = [0x52, 0x50, 0x44, 0x31, ...u64le(block), session.arity];
+    for (let seg = 0; seg < session.arity; seg++) {
+      out.push(...uvarint(rows.length));
+      for (const [rowGap, cells] of rows) {
+        out.push(...uvarint(rowGap), ...uvarint(cells.length));
+        for (const [offGap, zz] of cells) out.push(...uvarint(offGap), ...uvarint(zz));
+      }
+    }
+    return new Uint8Array(out);
+  };
+  /// Make the next `getBalance` sync: `/head` says the server is one block
+  /// ahead, and `/sync` is whatever the test supplies.
+  const stub = (syncResponse, answerResponse = null) => {
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("/head") && !answerResponse) {
+        return new Response(u64le(session.pendingHead + 1n), { status: 200 });
+      }
+      if (url.includes("/sync") && syncResponse) return syncResponse(url);
+      if (url.includes("/answer") && answerResponse) return answerResponse(url);
+      return realFetch(input, init);
+    };
+  };
+  const attempt = async () => {
+    try {
+      await session.getBalance(target);
+      return null;
+    } catch (e) {
+      return e;
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  };
+  const isCapError = (e) => e instanceof PirError && !(e instanceof TimeoutError) && /cap/.test(e.message);
+
+  // Bodies over the cap, with no Content-Length (a running count must catch
+  // it) and with a declared one (refused before a byte is read).
+  const savedLimit = session.bodyLimits.sync;
+  session.bodyLimits.sync = 4096;
+  {
+    const head0 = session.pendingHead;
+    let chunksRead = 0;
+    stub(
+      () =>
+        new Response(
+          new ReadableStream({
+            pull(c) {
+              chunksRead += 1;
+              if (chunksRead > 1000) c.close();
+              else c.enqueue(new Uint8Array(1024));
+            },
+          }),
+          { status: 200 },
+        ),
+    );
+    const e = await attempt();
+    check("an oversize /sync body (no Content-Length) is a PirError, not an OOM", isCapError(e), `${e?.constructor?.name}: ${e?.message}`);
+    check("...and the stream was cut at the cap, not drained", chunksRead < 100, `${chunksRead} chunks pulled`);
+    check("...and the pending head did not move", session.pendingHead === head0);
+
+    let touched = false;
+    stub(() => {
+      const body = new ReadableStream({});
+      const r = new Response(body, { status: 200, headers: { "content-length": String(10 * 1024 ** 3) } });
+      touched = () => body.locked;
+      return r;
+    });
+    const e2 = await attempt();
+    check("a /sync declaring 10 GiB is refused on its Content-Length", isCapError(e2), `${e2?.constructor?.name}: ${e2?.message}`);
+    check("...without a reader ever reading it", typeof touched === "function" && touched() === false);
+  }
+  session.bodyLimits.sync = savedLimit;
+
+  // The real cap is the derived one, not the test's.
+  check("the production /sync cap is the derived 78.7 MB, far below the former 1 GiB", MAX_SYNC_BODY_BYTES === 78_647_296);
+
+  // /answer: capped at the module's own exact response length.
+  {
+    const cap = Number(session.exports.risepir_answer_len());
+    check("the module reports an exact /answer length for this geometry", cap > 13 && cap < 64 * 1024 * 1024, `${cap}`);
+    stub(null, () => new Response(new Uint8Array(cap + 1), { status: 200 }));
+    const e = await attempt();
+    check("an /answer one byte over its derived length is a PirError", isCapError(e), `${e?.constructor?.name}: ${e?.message}`);
+
+    stub(null, () => new Response(new ReadableStream({}), { status: 200, headers: { "content-length": String(8 * 1024 ** 3) } }));
+    const e2 = await attempt();
+    check("an /answer declaring 8 GiB is refused on its Content-Length", isCapError(e2), `${e2?.constructor?.name}: ${e2?.message}`);
+  }
+
+  // D1: a delta for a block other than the one asked for.
+  for (const [name, block] of [["a different block", session.pendingHead + 5n], ["u64::MAX", 2n ** 64n - 1n]]) {
+    const head0 = session.pendingHead;
+    stub(() => new Response(deltaBody(block, []), { status: 200 }));
+    const e = await attempt();
+    check(
+      `a /sync delta for ${name} is refused and the head does not move`,
+      e instanceof PirError && /requested/.test(e.message) && session.pendingHead === head0,
+      `${e?.constructor?.name}: ${e?.message}; head ${head0} -> ${session.pendingHead}`,
+    );
+  }
+
+  // D2/D3: a delta for the right block whose row or offset is outside the
+  // geometry. An error through the wasm path (no trap), nothing applied.
+  {
+    const cells0 = session.deltaCells;
+    const head0 = session.pendingHead;
+    const rowOut = (to) => deltaBody(to, [[0xffff_ffff, [[0, 2]]]]); // row 2^32-1
+    const offOut = (to) => deltaBody(to, [[0, [[0xffff, 2]]]]); // offset 65535
+    for (const [name, make] of [["row", rowOut], ["offset", offOut]]) {
+      stub((url) => new Response(make(BigInt(/to=(\d+)/.exec(url)[1])), { status: 200 }));
+      const e = await attempt();
+      check(
+        `an out-of-range delta ${name} is a PirError (no trap), and nothing is applied`,
+        e instanceof PirError && /outside/.test(e.message) && session.pendingHead === head0 && session.deltaCells === cells0,
+        `${e?.constructor?.name}: ${e?.message}`,
+      );
+    }
+  }
+
+  // After all of that the session still answers.
+  const again = await session.getBalance(target);
+  check(
+    "the same session still answers a real lookup after every rejected response",
+    again.status === result.status && again.balanceWei === result.balanceWei,
+    `status ${again.status}/${String(again.balanceWei)} vs ${result.status}/${String(result.balanceWei)}`,
   );
 }
 

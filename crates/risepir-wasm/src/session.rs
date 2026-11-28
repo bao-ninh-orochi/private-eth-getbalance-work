@@ -127,6 +127,14 @@ pub enum SessionError {
     Codec(CodecError),
     /// The rewind client rejected the operation.
     Client(ClientError),
+    /// A `/sync` body carried a delta for a block other than the one the host
+    /// asked for (ADR-0062, D1). Nothing was applied.
+    DeltaBlock {
+        /// The block the host requested (`to`).
+        expected: u64,
+        /// The block the delta carried.
+        found: u64,
+    },
     /// A `GET /quarantine` body the host supplied was malformed or over the
     /// cap (ADR-0056).
     Quarantine(QuarantineError),
@@ -166,6 +174,10 @@ impl core::fmt::Display for SessionError {
             Self::Wire(e) => write!(f, "wire: {e}"),
             Self::Codec(e) => write!(f, "delta codec: {e}"),
             Self::Client(e) => write!(f, "client: {e}"),
+            Self::DeltaBlock { expected, found } => write!(
+                f,
+                "sync returned a delta for block {found}, but block {expected} was requested"
+            ),
             Self::Quarantine(e) => write!(f, "quarantine list: {e}"),
             Self::QuarantineStale { advertised, held } => write!(
                 f,
@@ -392,23 +404,66 @@ impl Session {
     /// Fold a `GET /sync` body (a coalesced `(from, to]` delta) into the
     /// client's rolling `ΔD`. Returns the new pending head.
     ///
+    /// Does **not** check the delta's block against the one the host asked
+    /// for; [`Self::ingest_to`] does, and is what the host should call. Kept
+    /// for a host that predates it.
+    ///
     /// # Errors
     ///
     /// [`SessionError::Codec`] if the bytes do not decode (every length is
     /// validated before allocation by `risepir_proto::codec`), or
     /// [`SessionError::Client`] if the delta does not extend the
-    /// accumulator strictly forward — a stale, duplicated, or
-    /// out-of-order delta is rejected rather than applied twice.
+    /// accumulator strictly forward (a stale, duplicated, or out-of-order
+    /// delta is rejected rather than applied twice), carries a row or offset
+    /// outside the segment geometry, or would take the pending delta past its
+    /// cell cap. A rejected delta changes nothing.
     pub fn ingest(&mut self, delta_bytes: &[u8]) -> Result<u64, SessionError> {
+        self.ingest_checked(delta_bytes, None)
+    }
+
+    /// [`Self::ingest`] for a body fetched with `GET /sync?...&to=<to>`: the
+    /// delta's block must equal `to` exactly, else
+    /// [`SessionError::DeltaBlock`] and nothing is applied. A hostile server
+    /// otherwise chooses the new head (a huge one makes every later sync
+    /// "non-contiguous"; ADR-0062, D1).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::ingest`], plus [`SessionError::DeltaBlock`].
+    pub fn ingest_to(&mut self, delta_bytes: &[u8], to: u64) -> Result<u64, SessionError> {
+        self.ingest_checked(delta_bytes, Some(to))
+    }
+
+    fn ingest_checked(
+        &mut self,
+        delta_bytes: &[u8],
+        expected_block: Option<u64>,
+    ) -> Result<u64, SessionError> {
         let delta = risepir_proto::codec::decode_block_delta(
             delta_bytes,
             self.plaintext_bits,
             self.arity as u32,
         )?;
+        if let Some(expected) = expected_block {
+            if delta.block != expected {
+                return Err(SessionError::DeltaBlock {
+                    expected,
+                    found: delta.block,
+                });
+            }
+        }
         let head = delta.block;
         self.client.ingest_delta(&delta)?;
         self.pending_head = head;
         Ok(head)
+    }
+
+    /// The exact byte length of a well-formed `POST /answer` response for
+    /// this session's geometry. The host caps the body it buffers at this
+    /// (ADR-0062, D5): [`wire::decode_response_bundle`] accepts no other
+    /// length.
+    pub fn answer_len(&self) -> usize {
+        wire::response_bundle_len(&self.reshape_row_width_per_seg)
     }
 
     /// Build the per-segment LWE query for a 20-byte address, returning

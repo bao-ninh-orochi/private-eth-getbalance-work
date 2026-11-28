@@ -404,3 +404,56 @@ async fn setup_refuses_a_weak_bundle_before_reading_the_hint() {
         other => panic!("expected ClientError::Wire, got {other:?}"),
     }
 }
+
+/// `/sync` must answer for the block that was asked for: a delta for another
+/// block would become the client's new head (a huge one would brick the
+/// session), so `PirHttpClient::sync` rejects it (ADR-0062, D1).
+#[tokio::test]
+async fn sync_rejects_delta_for_wrong_block() {
+    use axum::routing::get;
+    use risepir_http::ClientError;
+    use risepir_proto::{codec as delta_codec, BlockDelta};
+
+    const PB: u32 = 8;
+    // The stub ignores the query string and always serves a delta for block 9.
+    let delta = BlockDelta {
+        block: 9,
+        per_segment: vec![vec![(1, vec![(2, 3i64)])]; ARITY as usize],
+    };
+    let body = delta_codec::encode_block_delta(&delta, PB);
+    let router = axum::Router::new().route(
+        "/sync",
+        get(move || {
+            let body = body.clone();
+            async move { body }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local_addr");
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("axum::serve");
+    });
+    let client = PirHttpClient::new(format!("http://{addr}"));
+
+    for to in [5u64, 10, u64::MAX] {
+        let err = client
+            .sync(0, to, "0000000000000000", PB, ARITY)
+            .await
+            .map(|_| ())
+            .expect_err("a delta for the wrong block must be refused");
+        assert!(
+            matches!(&err, ClientError::Wire(m) if m.contains("block 9") && m.contains("was requested")),
+            "to={to}: {err:?}"
+        );
+    }
+
+    // Asked for exactly what it served, it is accepted.
+    let got = client
+        .sync(0, 9, "0000000000000000", PB, ARITY)
+        .await
+        .expect("sync")
+        .expect("200, not 409");
+    assert_eq!(got.block, 9);
+}

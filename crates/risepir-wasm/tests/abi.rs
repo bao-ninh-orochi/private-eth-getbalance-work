@@ -945,3 +945,104 @@ fn finish_refuses_while_the_quarantine_list_is_stale() {
         STATUS_ERROR
     );
 }
+
+// ─── delta bounds (#59, ADR-0062) ──────────────────────────────────────
+
+/// One block's real delta from `server`, plus its wire bytes.
+fn one_block_delta(server: &mut Server) -> (risepir_proto::BlockDelta, Vec<u8>) {
+    let (addr, _) = account(3);
+    let delta = server
+        .apply_block(&BlockUpdate {
+            block: 1,
+            changes: vec![(keccak256(&addr), 123_456_789u128)],
+            credits: Vec::new(),
+        })
+        .expect("apply_block");
+    let bytes = codec::encode_block_delta(&delta, server.params().plaintext_bits);
+    (delta, bytes)
+}
+
+/// A delta for a block other than the one requested is refused and leaves the
+/// pending head alone; the right `to` then succeeds.
+#[test]
+fn ingest_to_rejects_a_delta_for_the_wrong_block() {
+    let mut server = build_server();
+    init(&server, true);
+    let before = risepir_pending_head();
+    let (_, bytes) = one_block_delta(&mut server);
+
+    for wrong in [0u64, 2, u64::MAX] {
+        let n = put_input(&bytes);
+        assert_eq!(risepir_ingest_to(n, wrong), i64::from(STATUS_ERROR));
+        let err = last_error();
+        assert!(
+            err.contains("block 1") && err.contains("requested"),
+            "{err}"
+        );
+        assert_eq!(
+            risepir_pending_head(),
+            before,
+            "head moved on a rejected delta"
+        );
+    }
+
+    let n = put_input(&bytes);
+    assert_eq!(risepir_ingest_to(n, 1), 1, "ingest_to: {}", last_error());
+    assert_eq!(risepir_pending_head(), 1);
+}
+
+/// Out-of-range rows and offsets through the wasm path are errors, not
+/// panics (a panic is a wasm trap that kills the page), and change nothing.
+#[test]
+fn ingest_rejects_out_of_range_delta_cells() {
+    let mut server = build_server();
+    init(&server, true);
+    let params = server.params();
+    let segment_size = params.segment_size();
+    let row_width = params.bucket_size * params.cells_per_slot();
+    let before = (risepir_pending_head(), risepir_delta_cells());
+    let arity = ARITY as usize;
+
+    let cases: [(&str, u32, u16); 4] = [
+        ("row == segment_size", segment_size, 0),
+        ("row u32::MAX", u32::MAX, 0),
+        ("offset == row_width", 0, row_width as u16),
+        ("offset u16::MAX", 0, u16::MAX),
+    ];
+    for (name, row, off) in cases {
+        let delta = risepir_proto::BlockDelta {
+            block: 1,
+            per_segment: vec![vec![(row, vec![(off, 1i64)])]; arity],
+        };
+        let bytes = codec::encode_block_delta(&delta, params.plaintext_bits);
+        // Both entry points: the old one and the checked one.
+        let n = put_input(&bytes);
+        assert_eq!(risepir_ingest(n), i64::from(STATUS_ERROR), "{name}");
+        assert!(!last_error().is_empty(), "{name}");
+        let n = put_input(&bytes);
+        assert_eq!(risepir_ingest_to(n, 1), i64::from(STATUS_ERROR), "{name}");
+        assert_eq!(
+            (risepir_pending_head(), risepir_delta_cells()),
+            before,
+            "{name}: state changed"
+        );
+    }
+
+    // The same session still ingests an honest delta afterwards.
+    let (_, bytes) = one_block_delta(&mut server);
+    let n = put_input(&bytes);
+    assert_eq!(risepir_ingest_to(n, 1), 1, "{}", last_error());
+}
+
+/// `risepir_answer_len` is exactly the length of a real `/answer` body, so a
+/// host that caps its read there never truncates an honest response.
+#[test]
+fn answer_len_is_the_exact_response_length() {
+    let server = build_server();
+    init(&server, true);
+    let (addr, _) = account(5);
+    let n = put_input(&addr);
+    assert!(risepir_query(n) > 0);
+    let response = answer_over_wire(&server, &output());
+    assert_eq!(risepir_answer_len(), response.len());
+}

@@ -1123,6 +1123,21 @@ pub fn encode_response_bundle(responses: &[SimpleResponse], head: u64) -> Vec<u8
     out
 }
 
+/// The exact byte length of a `POST /answer` response whose per-segment
+/// vectors have lengths `len_per_seg` (each segment's `reshape_row_width`):
+/// `4 + 1 + 8` header bytes plus, per segment, the LEB128 length prefix and
+/// `4 * len` payload bytes. [`decode_response_bundle`] accepts only this
+/// length, so it is also the tightest body cap a transport can apply (ADR-0062).
+/// Saturates rather than overflowing.
+pub fn response_bundle_len(len_per_seg: &[u32]) -> usize {
+    len_per_seg.iter().fold(4 + 1 + 8, |acc, &len| {
+        let prefix_bits = (u32::BITS - len.leading_zeros()).max(1);
+        let prefix = prefix_bits.div_ceil(7) as usize;
+        acc.saturating_add(prefix)
+            .saturating_add((len as usize).saturating_mul(4))
+    })
+}
+
 /// Inverse of [`encode_response_bundle`] — what a client decodes from
 /// `POST /answer`'s response.
 ///
@@ -1316,6 +1331,28 @@ mod tests {
         for (d, o) in decoded.iter().zip(&queries) {
             assert_eq!(d.b, o.b);
         }
+    }
+
+    /// `response_bundle_len` is the exact encoded length, across every LEB128
+    /// prefix width (the transport caps `/answer` at it).
+    #[test]
+    fn response_bundle_len_matches_the_encoding() {
+        for len in [0usize, 1, 127, 128, 16_383, 16_384, 54_296] {
+            let responses = vec![
+                SimpleResponse { a: vec![7; len] },
+                SimpleResponse { a: vec![9; 3] },
+            ];
+            let lens = [len as u32, 3];
+            assert_eq!(
+                response_bundle_len(&lens),
+                encode_response_bundle(&responses, 1).len(),
+                "len {len}"
+            );
+        }
+        assert_eq!(
+            response_bundle_len(&[u32::MAX]),
+            13 + 5 + 4 * u32::MAX as usize
+        );
     }
 
     #[test]

@@ -18,8 +18,13 @@ vulnerabilities**:
   (§5). The public deployment, <https://demo.risepir.org>, is HTTPS with
   HSTS (ADR-0066); only a plaintext-HTTP deployment would widen the trust
   assumption to an on-path attacker (§4.2);
-- feed poisoning is detected by sampled reconciliation with bounded lag, not
-  prevented (§6);
+- query privacy is against an honest-but-curious operator only: one that
+  deliberately corrupts answers and watches how clients react can learn
+  something about which account was queried (§4.3, selective failure);
+- feed poisoning is not prevented. It is detected probabilistically, by
+  unpredictably sampled reconciliation plus a block cross-check against an
+  independent provider at each checkpoint; a systematic error is likely to be
+  caught eventually, a single targeted lie usually is not (§6);
 - volumetric denial of service is only partially mitigated (§3).
 
 Reports that *break a stated guarantee* are the valuable ones — above all

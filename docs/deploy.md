@@ -21,7 +21,7 @@ recorded evidence).
 │  └── follow loop       ──────► feed RPC (dRPC, keyless):  traces + blocks         │
 │                        ──────► confirm RPC (publicnode, keyless): reconciliation  │
 └───────────────────────────────────────────────────────────────────────────────────┘
-   wallet / cast ──► :8545      (the server never learns which account you query)
+   wallet / cast ──► :8545      (an honest-but-curious server does not learn which account you query)
 ```
 
 - **Feed** (default `https://eth.drpc.org`, keyless, free): serves
@@ -87,7 +87,10 @@ cast balance <that-address> --rpc-url http://127.0.0.1:8545
 The same rewind client, compiled to WebAssembly and running **in the page**, so a
 visitor with a browser gets the same privacy property the CLI client has: the
 address is hashed, turned into an LWE query, and rewound locally — the server
-sees ciphertext of a fixed size and never learns which account was asked about.
+sees ciphertext of a fixed size and, if it answers as written (honest-but-curious),
+does not learn which account was asked about. A server that deliberately corrupts
+answers and watches the reaction is not covered (threat model §4.3), nor is a
+page served by a party you do not trust (the code-delivery caveat below, ADR-0019).
 
 ```bash
 rustup target add wasm32-unknown-unknown      # once
@@ -586,8 +589,10 @@ different machines, different owners possible:
 └─────────────────────────────────────────┘        └─────────────────────────────────┘
 ```
 
-The queried address **never leaves the laptop in any form** — the wire carries LWE
-query vectors, responses, and the (public, identical-for-everyone) delta stream.
+The queried address is **never sent in the clear, hashed or truncated** — the wire
+carries LWE query vectors (which encode it under a key only the laptop holds),
+responses, and the (public, identical-for-everyone) delta stream. That hides it
+from an honest-but-curious server only (threat model §4.1, §4.3).
 The client learns whether the server is complete or partial from `GET /mode` (its
 `NotFound` policy is fetched, never guessed) and downloads the setup bundle once
 (~100 MB per 1 M accounts; a few GB at the complete set — the inherent
@@ -620,9 +625,11 @@ file's bit-identical `A`/hints).
    `./risepir-rpc client --pir-url http://<server-ip>:8645` and point
    `cast`/MetaMask at `http://127.0.0.1:8545`.
 5. **Caveats to accept knowingly** (PoC): the PIR transport is plain HTTP —
-   contents are protected by the crypto, but transport metadata (your IP, query
-   *timing*) is visible on the wire; front it with a TLS proxy (caddy) if that
-   matters. One `answer` round trip costs ~queries+responses of a few hundred
+   the query's *content* is protected by the crypto, but transport metadata (your
+   IP, query *timing*) is visible on the wire, and an on-path attacker can *be*
+   the operator: swap `/setup` and serve answers of their own, including wrong
+   balances the client cannot detect (threat model §4.2). Front it with a TLS
+   proxy (caddy) for anything beyond a local test. One `answer` round trip costs ~queries+responses of a few hundred
    KB at large scale (`docs/numbers.md` §4), so latency is network-dominated.
 
 **Verified 2026-07-19** (two processes on this machine, same topology as above):
@@ -2697,7 +2704,8 @@ feed, real LWE parameters — the whole lookup performed **inside a browser page
   25,580,844, likewise byte-exact against `rpc.flashbots.net` (`1rpc.io` had
   already pruned that state — unavailable, not disagreeing).
 - What crossed the wire for that lookup: **39,335 bytes** of LWE query, 38,419
-  bytes of response, 22,525 bytes of public delta. Zero addresses, in any form.
+  bytes of response, 22,525 bytes of public delta. No address was sent in the clear
+(the query is an LWE ciphertext).
 - An untracked address rendered as an **error** explaining why it will not answer
   `0`, never a zero balance.
 - Gates, both green against this deployment: `node web/test/e2e.mjs` (18 checks,
@@ -3614,7 +3622,7 @@ PASS: 0 failing checks          (51 checks, exit 0)
 
 **The CLI client, driven from the Mac against the public origin** — the shape
 `CLAUDE.md` calls "front end + rewind client on THIS machine against a remote
-PIR server", where the queried address never leaves the laptop:
+PIR server", where the queried address is never sent to the server in the clear:
 
 ```
 2026-08-17T10:06:05Z risepir-rpc client: downloading setup bundle from https://demo.risepir.org ...
@@ -4291,7 +4299,7 @@ machine type changed, nothing about how it is driven did.
 
 | step | who | needs |
 |---|---|---|
-| build (`cargo build --locked --release`) | either of us | nothing — `bao-ninh-orochi/IKPIR` is public now |
+| build (`cargo build --locked --release`; a *deployed* build is a merged, signature-checked commit of `main`, §3.8) | either of us | nothing — `bao-ninh-orochi/IKPIR` is public now |
 | §1 partial demo, end to end | either of us (already done, §5) | nothing |
 | §2.1 gate query + export | ~~**you**~~ — **done 2026-07-26**, driven from this environment after `gcloud services enable bigquery.googleapis.com` (the project already had billing, so no separate Google-account step was needed after all) | BigQuery + a GCS bucket on the same project |
 | §2.2 complete-mainnet run | **done 2026-07-26** — live on the 64 GB box (§5.3) | the shards + the two gate numbers |

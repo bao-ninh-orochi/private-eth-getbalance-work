@@ -12,8 +12,9 @@
 //! out), and this process — on the wallet's own machine — holds the hint,
 //! builds the queries, rewinds the responses, and serves plain Ethereum
 //! JSON-RPC on localhost for `cast`/MetaMask. What crosses the network is
-//! exactly what the PIR privacy claim covers; the address never leaves
-//! this machine in any form.
+//! exactly what the PIR privacy claim covers; the address is never sent in
+//! the clear (it exists, on the wire, only inside an LWE query, and that
+//! hides it from an honest-but-curious server, threat model §4.1/§4.3).
 //!
 //! # Bootstrap cost
 //!

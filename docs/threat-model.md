@@ -27,11 +27,11 @@ PIR messages cross the network.
 | actor | trust assumption |
 |---|---|
 | PIR operator | **honest-but-curious** (runs the protocol as written, may inspect everything it sees) — the load-bearing assumption; see §4 |
-| Feed provider (dRPC) | untrusted-but-audited: errors are *detected* with bounded lag, not prevented |
-| Reconcile provider (publicnode) | trusted to be independent of the feed provider; only makes the feed audit meaningful |
+| Feed provider (dRPC) | untrusted, and only partly audited: a systematic error is *likely* to be caught, a targeted one usually is not (§6: unpredictable sampling plus a reference-block cross-check at each checkpoint, ~0.1% per targeted single-account lie from sampling alone); nothing is prevented |
+| Reconcile provider (publicnode) | trusted to be independent of the feed provider; only makes the feed audit meaningful, and a feed and reference that collude go undetected (§6) |
 | Network observer | untrusted for content; **conceded the metadata of §5** |
 | Anyone who can send bytes to the listeners | fully untrusted (§3) |
-| The Rust dependency graph | pinned and audited in CI (`Cargo.lock`, pinned git rev for IKPIR, `cargo-deny`) |
+| The Rust dependency graph | **locked and gated, not audited.** `Cargo.lock` is committed and every build and deploy is `--locked` (ADR-0070); `cargo deny` (advisories, licenses, sources) is the gate, run locally before a merge and, once GitHub Actions is re-enabled, by CI and the nightly (Actions is currently **disabled** on this repository for the minutes quota, deploy.md §3.9, so nothing runs it automatically today). The IKPIR primitive, which holds the cryptography, is **unaudited** by anyone; it is pinned to the tag `v0.2.0-perf` of a public personal fork (ADR-0045/0046), which `Cargo.lock` resolves to one exact commit. Registry crates are trusted as published, with advisories as the only check |
 
 ## 3. Adversary: anyone who can reach the listeners
 
@@ -94,8 +94,11 @@ The same discipline runs in the *other* direction: the Rust client transport
 (`risepir-http/src/client.rs`) and the browser client (`web/pir.js`) cap every
 response body per endpoint before buffering (a declared `Content-Length` over
 the cap is refused unread, and a running byte count cuts the stream) and bound
-connect/stall time, so a hostile or wedged **server** cannot OOM or hang a
-front end, through `/setup` or through `/sync`/`/answer` (the setup bundle's
+connect/stall time, so a hostile or wedged **server** cannot make a front end
+buffer an unbounded body or wait forever on silence (a stalled stream is cut
+after 30 s natively and 45 s in the browser; the server can still delay or
+refuse service, which is availability, §8), through `/setup` or through
+`/sync`/`/answer` (the setup bundle's
 own dimensions are checked against the client policy before any is used to
 size an allocation, a delta is checked against the geometry and a cell cap
 before any of it is applied, and the caps are derived, not guessed; limits in
@@ -198,12 +201,18 @@ follow-up.
 
 ### 4.1 Honest-but-curious (assumed)
 
-**Guaranteed, against an operator that runs the protocol as written:** the
-operator does not learn which account a query targets.
+**Guaranteed, against an operator that runs the protocol as written (an
+honest-but-curious operator, and only that):** the operator does not learn which
+account a query targets.
 The query is an LWE encryption of a unit selector; distinguishing targets
 reduces to decision-LWE at the deployed parameters. This holds
 per-query with no bound on query count, and the single-server setting means
-there is no non-collusion assumption to violate.
+there is no non-collusion assumption to violate. It also assumes the client is
+the unmodified build, delivered over HTTPS by a party you trust (§4.2: whoever
+serves the page chooses the client). It does **not** cover an operator that
+deviates from the protocol: one that supplies weak LWE parameters (closed by the
+client floor, ADR-0062) or corrupts chosen parts of an answer and watches for a
+reaction (§4.3, **not defended**).
 
 **The operator still sees:** that a query happened, from which IP, when, how
 often; the client's pinned epoch (a `/sync?from=…` or `/delta/{block}` fetch
@@ -227,8 +236,8 @@ ADR-0017's verified store scan) defends against *accident* — bugs,
 corruption, collisions — not against the operator lying.
 
 Posture (ADR-0020): this is a **documented trust assumption plus
-operator-side detection**, stated here and to be stated anywhere a user can
-read (`/mode`-style, in the web UI when it lands). Detection rungs, in
+operator-side detection**, stated here, in the README, and in the web UI's
+section "What this does not protect" (which links here). Detection rungs, in
 increasing strength, are future work: a signed per-block store digest (makes
 *global* tampering attributable), public anchoring of that digest (stops
 serving different histories to different clients), full verifiable PIR
@@ -292,8 +301,12 @@ edge sends `Strict-Transport-Security: max-age=63072000; includeSubDomains`
 for `demo.risepir.org`, which closes that hole for any browser that has
 **seen the header once**; a browser that has never visited is still exposed,
 because `demo.` is not on the HSTS preload list (preload is keyed on the
-apex and is an operator decision, ADR-0066). The apex page sends a shorter
-HSTS pin without `includeSubDomains` or `preload`. *Who* is now trusted is
+apex and is an operator decision, ADR-0066). The apex page's `site/_headers`
+asks for a shorter HSTS pin (`max-age=31536000`, no `includeSubDomains` or
+`preload`), but that file takes effect only when the operator deploys `site/`,
+and whether Pages honours HSTS from `_headers` is unverified (check with
+`curl -sI https://risepir.org | grep -i strict`; ADR-0066); until then the apex
+has no HSTS. *Who* is now trusted is
 worth being explicit about, because it is more than "the operator":
 
 - **Whoever controls the DNS record.** Anyone who can repoint the hostname at
@@ -305,6 +318,16 @@ worth being explicit about, because it is more than "the operator":
   the page's crypto is delivered by the party serving the page — just widened
   from one party to three. TLS does not remove that trust; it makes it
   attributable to named parties rather than to anyone on the path.
+
+**The provider legs.** The same TLS reasoning applies to the server's own
+connections to the feed and reference providers (§6). Until PR #85 the locked
+TLS stack (`webpki-roots`, `rustls-webpki`) trusted emSign intermediates whose
+keys had leaked (RUSTSEC-2026-0381/0382), so an on-path attacker able to forge
+such a certificate could impersonate a provider and feed the server poisoned
+data. The lockfile now carries the patched versions, and `cargo deny` is the
+gate that keeps an advisory like that from sitting unseen; a deployed binary
+only has the fix once it is rebuilt from that lockfile (operator step,
+deploy.md §3.8).
 
 **As of 2026-08-17 the name is `demo.risepir.org`, a registered domain**
 (deploy.md §3.7), which is the "buys a domain it controls" mitigation this
@@ -473,10 +496,13 @@ Caddy edge answers `404` for `/metrics`, `/status`, `/status.js` and
 reads them on the host (`curl -s http://127.0.0.1:8645/metrics`) or through
 an SSH tunnel. Left public, both would expose only aggregates — request rate and outcome by route, error counts
 by class, block lag, store occupancy, an answer-latency histogram — never
-which account any single request named. The answer-latency histogram in
-particular cannot leak the queried bucket: `RisePirServer::answer` folds
+which account any single request named. The answer-latency histogram is
+designed not to leak the queried bucket: `RisePirServer::answer` folds
 over its *entire* segment for every query regardless of content (ADR-0039
-has the full argument, and what would falsify it). What genuinely
+has the full argument, and what would falsify it). That is a design
+property of the server code, not something measured end to end, and the timing
+of a request still includes queue wait under load (§3), so the timing exposed
+here is real metadata about *when* and *how often* people ask. What genuinely
 changed, while they were public (to 2026-11), was reach: the query-rate/timing
 metadata this section already treats as conceded previously required a
 position on the network path to observe; anyone could obtain the same order of
@@ -497,7 +523,7 @@ withdrawals). A poisoned or subtly wrong feed writes well-formed wrong
 balances that every client-side check accepts — the ingest path is where
 *never-wrong-answer* currently stops.
 
-**Present defense — detection with bounded lag:** on average once every
+**Present defense — probabilistic detection, a deterministic block check at each checkpoint, and fail-closed on a hit:** on average once every
 `reconcile_every` blocks (each applied block independently runs a checkpoint
 with probability `1/reconcile_every`, from a process-private CSPRNG, so which
 blocks are checked is unpredictable to the feed provider; ADR-0059) the server
@@ -519,8 +545,11 @@ already ingested the deltas), and stopping is what keeps a wrong balance from
 being served (`risepir-rpc/src/mainnet.rs`, `risepir-http/src/node.rs`). The live feed gate
 (`cargo test -p risepir-feed --release -- --ignored`) independently
 cross-validates trace parsing. Assumes feed and reconcile providers do not
-collude. The sample is random, so it bounds **systematic** corruption (a feed
-that gets a fraction of accounts wrong) but not a **targeted** lie: a
+collude. There is no bound on the lag: a checkpoint is a per-block coin flip, so a
+corrupted account can sit in the store for any number of blocks before a
+checkpoint happens to touch it. The sample is random, so it bounds
+**systematic** corruption (a feed that gets a fraction of accounts wrong) but
+not a **targeted** lie: a
 single-account, single-block falsification is caught with probability about
 `(1/8) x (2/300)` = 0.1% per lie at the defaults (~0.8% for a withdrawal
 recipient on a complete set). The deterministic checks do not depend on
@@ -704,11 +733,11 @@ the address and undoes the system. It is an operator audit tool, full stop.
 |---|---|
 | Operator forges a balance | **undefended** (§4.2) — trust assumption, stated |
 | Active operator narrows the queried account by corrupting chosen response regions and watching for a reaction | **undefended** (§4.3, ADR-0063) — the browser sends no outcome-dependent request after `/answer`; user and JSON-RPC consumer retries are outside the client's control; real fix is verifiable PIR |
-| On-path attacker replaces the session | closed for the public deployment by TLS (§4.2); still open for any plaintext-HTTP or SSH-tunnel-less use |
+| On-path attacker replaces the session | closed for the public deployment by TLS once the browser is on HTTPS (§4.2); a browser that has never seen the HSTS header (and `demo.` is not preloaded) is exposed on its first plain-HTTP visit; still open for any plaintext-HTTP or SSH-tunnel-less use |
 | DNS/CA holder serves a modified client under the deployment's name | **undefended, narrowed** (§4.2) — inherent: DNS control implies certificate control. Since 2026-08-17 the chain is a registered domain on a 2FA'd, transfer-locked registrar account rather than a free subdomain and its bearer token, with DNSSEC on the zone and CAA narrowing the issuer set from ~50 CAs to five (not one — the DNS provider injects records for its own CAs; §4.2). The `demo.` record stays **unproxied** so no TLS-terminating CDN rejoins the chain |
 | Apex-page host (`risepir.org`, Cloudflare Pages) sends a reader to the wrong demo, or shows false screenshots | **undefended** (§4.2, ADR-0043) — but it delivers no client and holds no key, and a wrong destination is visible in the address bar where a tampered wasm client is visible to nobody. Adds no party: Cloudflare is already this zone's registrar and DNS, so the same account could already repoint `demo.` |
 | Traffic analysis / timing correlation | **undefended** (§5) |
-| `GET /metrics`/`GET /status` would publish aggregate request-rate, error-rate, block-lag, and answer-latency metadata to anyone | **closed at the edge** (§5, ADR-0066 amending ADR-0039): Caddy answers `404`, the operator reads them over SSH. Depends on the Caddy rule staying in place; no in-process guard yet (a bare `:8645` exposed some other way would serve them). Every field is an aggregate, never per-query, and the latency histogram is timing-side-channel-safe by construction |
+| `GET /metrics`/`GET /status` would publish aggregate request-rate, error-rate, block-lag, and answer-latency metadata to anyone | **closed at the edge** (§5, ADR-0066 amending ADR-0039): Caddy answers `404`, the operator reads them over SSH. Depends on the Caddy rule staying in place; no in-process guard yet (a bare `:8645` exposed some other way would serve them). Every field is an aggregate, never per-query, and the latency histogram is designed to be independent of the queried bucket (ADR-0039; a design property, not an end-to-end measurement). Request timing and rate remain visible to the operator and to anyone on the path |
 | Slow-reader / oversized-body / connection-flood denial of service on the PIR port | **bounded work and memory, not closed** (ADR-0066 edge, ADR-0068 server): header/body/write timeouts, a 2 MB request-body cap, per-route upstream pools and caps at the edge; in-process, `/answer` scans run off the runtime under a cap of 2 with a queue of 16 (`503` past it), `/sync` coalesces off the lock under a cap of 2 with a 4-entry memo, live `/setup` buffers are capped at 3, and `/answer`'s body is capped at its exact derived length + 4 KiB. **Open:** no per-client rate limit or quota (standard Caddy has none; a plugin or trusted-proxy source address is an operator/design decision), so a sender can still fill the shared `/answer` queue or pin three `/setup` generations to deny those routes, and egress cost is unbounded without an AWS Budget alarm (operator) |
 | Local process reconfigures the TLS proxy via Caddy's admin API | **closed** (ADR-0066): `admin off`; config changes are `caddy validate` + `systemctl restart caddy` |
 | Feed poisoning between reconcile checkpoints | systematic corruption detected with lag by unpredictable uniform sampling (§6, ADR-0059); a **targeted** single-account lie is caught with ~0.1% probability per lie — only the deterministic checks (block binding, reference-block cross-check for senders and withdrawals, ADR-0058/0060) and A3 bound that |
@@ -726,7 +755,7 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | Disk corruption of the state file silently loads | detected at load: `RPST3` whole-file checksum |
 | A substituted, tampered or fabricated state file, journal or quarantine sidecar (a compromised transfer, a shared bucket, a local process) loads and persists forged balances (#78) | **closed when a state key is configured** (§3, ADR-0069): HMAC-SHA256 over the state file (`<state>.mac`), per-record tags in `RPJL2`, a tagged quarantine sidecar; a key with a missing or mismatched tag is a hard error. **Open without a key** (the default): the unkeyed xxh3 authenticates nothing against a forger. Not covered even with a key: a process that reads the key, a malicious operator, rollback to an older genuine set |
 | `<state>.halted` is deleted to make the next start resume a store that failed an integrity check | **undefended** (§3, ADR-0069): the marker is not authenticated, and deleting it needs the file access that could replace the state file anyway. Detection is the operator's: the halt is logged and `/healthz` was `503` |
-| Cuckoo false positive answers garbage for an absent account | ~2⁻⁶⁰ (ADR-0009), bounded by conformance sampling |
+| Cuckoo false positive answers garbage for an absent account | ~2⁻⁶⁰ **for non-adversarial keys** (ADR-0009), bounded by conformance sampling. Account keys are attacker-chosen (§7), so this estimate does not bound a grinding adversary; what grinding reaches is handled by ADR-0055/0056 (next rows) |
 | Adversary grinds colliding account keys to stop following (#54) | the cheap `Shadowed` pair (~2^28.5) is harmless (ADR-0055); an identity-collision pair (~2^44.5) or `TableFull` (≥2^49) is quarantined and following continues (ADR-0056, §7); past 1024 keys following stops (`QuarantineFull`, fail-closed, loud) |
 | Two attacker-chosen alias keys split across blocks read each other's balance | **undefended, narrowed** (§7, ADR-0056) — detecting it needs a map of every key; only the two colliding attacker keys are affected; a victim collision is 2^89 |
 | An old client ignores `x-risepir-quarantine` | unsafe only for a quarantined (attacker-created) key — ship the new wasm promptly (§7) |

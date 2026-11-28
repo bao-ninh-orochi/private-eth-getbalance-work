@@ -29,12 +29,13 @@ not-found errors (never `0x0`) in partial mode; Ctrl-C state save + instant relo
 
 **There is now a browser front end** (ADR-0019): `crates/risepir-wasm` compiles the
 *same* `risepir-client` rewind client to wasm32, and `risepir-rpc mock|mainnet --web
-web` serves `web/` from the PIR port's own origin, so a visitor's address never
-leaves the page. Live-verified 2026-07-21 (`docs/deploy.md` §5.1): a real mainnet
+web` serves `web/` from the PIR port's own origin, so a visitor's address is not
+sent to the server in the clear (the query is an LWE ciphertext). Live-verified 2026-07-21 (`docs/deploy.md` §5.1): a real mainnet
 balance fetched in a browser, byte-exact against `rpc.flashbots.net` at the same
 height. First load is 49 MB of hint at `--partial-capacity 1000000`; client compute
-is ~10 ms/lookup. Its residual trust (you trust whoever serves the page; the network
-still sees who is asking) is stated on the page itself.
+is ~10 ms/lookup. Its residual trust (you trust whoever serves the page; the server is
+assumed to answer honestly, threat model §4.3; the network still sees who is asking) is
+stated on the page itself.
 
 513 tests green (as of 2026-09-03); `xtask conformance` PASS (1201×120, 15117 checks, 0 mismatches); the
 live feed gate (`cargo test -p risepir-feed --release -- --ignored`) validates the

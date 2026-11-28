@@ -370,6 +370,17 @@ and a sender's value, which only sampling reaches; blocks between checkpoints,
 whose contents are covered only by the hash chain; and a feed and reference that
 collude.
 
+**Zero inferred from absence (ADR-0061):** the one balance the feed derives from
+an omission (an account in the trace's `pre`, absent from `post`, so `0`) is
+confirmed against the reference **before** the block is applied. A contradicted
+zero holds the block back, and a third contradiction at one height stops
+following (`dead`: nothing wrong was applied). A reference that is unavailable or
+too far behind does not stall following: the block applies and the address is
+confirmed first at the next checkpoint, halting on a mismatch, so the unconfirmed
+window is *a buggy tracer and a dark reference at the same time*. **Still not
+bound:** the mirror rule (a post account without a `balance` field is untouched)
+trusts an omission too and is covered only by the sender check and sampling.
+
 **Planned strengthening (A3):** an N-provider quorum on each block's effects
 before apply — prevention rather than detection — extends the
 never-wrong-answer contract to ingest. Blocked today on the shortage of

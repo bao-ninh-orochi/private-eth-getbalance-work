@@ -40,7 +40,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use crate::node::ReconcileHealth;
+use crate::node::{ReconcileHealth, ZeroedTally};
 
 /// Answer-latency histogram bucket upper bounds, in seconds (Prometheus
 /// `le`, "less than or equal"), strictly ascending — the implicit `+Inf`
@@ -225,6 +225,11 @@ pub(crate) struct Counters {
     /// Cumulative `BlockDelta::encoded_len()` bytes across every applied
     /// block — B9's running total.
     pub block_delta_bytes_total: u64,
+    /// The `risepir_feed_zeroed_*` counters (ADR-0061): aggregate counts of
+    /// balances the feed zeroed by omission, never an address.
+    pub zeroed: ZeroedTally,
+    /// The `risepir_feed_zeroed_priority_queue_len` gauge.
+    pub zeroed_priority_len: u64,
 }
 
 impl Counters {
@@ -237,6 +242,8 @@ impl Counters {
             block_apply_seconds_total: 0.0,
             block_apply_total: 0,
             block_delta_bytes_total: 0,
+            zeroed: ZeroedTally::default(),
+            zeroed_priority_len: 0,
         }
     }
 }
@@ -317,6 +324,10 @@ pub(crate) struct Snapshot {
     pub block_apply_total: u64,
     /// See [`Counters::block_delta_bytes_total`].
     pub block_delta_bytes_total: u64,
+    /// See [`Counters::zeroed`].
+    pub zeroed: ZeroedTally,
+    /// See [`Counters::zeroed_priority_len`].
+    pub zeroed_priority_len: u64,
 }
 
 /// The follow loop's liveness as `GET /metrics` reports it (ADR-0053) — a
@@ -581,6 +592,48 @@ pub(crate) fn render(s: &Snapshot) -> String {
         s.block_delta_bytes_total,
     );
 
+    // ── feed balances zeroed by omission (ADR-0061) ──────────────────────
+    write_metric(
+        &mut out,
+        "risepir_feed_zeroed_by_absence_total",
+        "Balances in applied blocks that the feed set to 0 only because the trace listed the account in pre and omitted it from post (ADR-0061). The measured frequency of the rule.",
+        "counter",
+        &[],
+        s.zeroed.seen,
+    );
+    write_metric(
+        &mut out,
+        "risepir_feed_zeroed_confirmed_total",
+        "Of those, confirmed by the independent reference, before the apply or later from the priority queue.",
+        "counter",
+        &[],
+        s.zeroed.confirmed,
+    );
+    write_metric(
+        &mut out,
+        "risepir_feed_zeroed_contradicted_total",
+        "Times the reference contradicted a zero-by-absence and the block was held back unapplied (per attempt).",
+        "counter",
+        &[],
+        s.zeroed.contradicted,
+    );
+    write_metric(
+        &mut out,
+        "risepir_feed_zeroed_unconfirmed_total",
+        "Zeros-by-absence applied without a confirmation (reference unavailable, too far behind, or past the per-block cap) and queued for the next checkpoint.",
+        "counter",
+        &[],
+        s.zeroed.unconfirmed,
+    );
+    write_metric(
+        &mut out,
+        "risepir_feed_zeroed_priority_queue_len",
+        "Unconfirmed zeros-by-absence still waiting for a checkpoint to confirm them (bounded, ADR-0061).",
+        "gauge",
+        &[],
+        s.zeroed_priority_len,
+    );
+
     // ── requests / errors ─────────────────────────────────────────────────
     let _ = writeln!(
         out,
@@ -833,6 +886,8 @@ mod tests {
             block_apply_seconds_total: 0.0,
             block_apply_total: 0,
             block_delta_bytes_total: 0,
+            zeroed: ZeroedTally::default(),
+            zeroed_priority_len: 0,
         }
     }
 
@@ -1002,6 +1057,30 @@ mod tests {
         // default) — an absent field would read as "healthy"/unmonitored
         // rather than honestly "unavailable here".
         assert!(text.contains("risepir_process_rss_bytes 0"));
+    }
+
+    /// ADR-0061: the zero-by-absence counters render with the values given
+    /// and (always) when zero, so an absent series is never mistaken for "not
+    /// measured".
+    #[test]
+    fn render_includes_the_zeroed_by_absence_series() {
+        let text = render(&base_snapshot());
+        assert!(text.contains("risepir_feed_zeroed_by_absence_total 0\n"));
+        assert!(text.contains("risepir_feed_zeroed_priority_queue_len 0\n"));
+        let mut snap = base_snapshot();
+        snap.zeroed = ZeroedTally {
+            seen: 7,
+            confirmed: 4,
+            contradicted: 2,
+            unconfirmed: 3,
+        };
+        snap.zeroed_priority_len = 5;
+        let text = render(&snap);
+        assert!(text.contains("risepir_feed_zeroed_by_absence_total 7\n"));
+        assert!(text.contains("risepir_feed_zeroed_confirmed_total 4\n"));
+        assert!(text.contains("risepir_feed_zeroed_contradicted_total 2\n"));
+        assert!(text.contains("risepir_feed_zeroed_unconfirmed_total 3\n"));
+        assert!(text.contains("risepir_feed_zeroed_priority_queue_len 5\n"));
     }
 
     /// ADR-0053's follow-loop gauges, including `risepir_healthy` (1/0 =

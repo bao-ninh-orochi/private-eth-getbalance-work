@@ -17,7 +17,11 @@
 //!     storage changed) → balance untouched by this tx — leave whatever an
 //!     earlier tx (or nothing) established;
 //!   - account in `pre` but **absent from `post` entirely** → destroyed
-//!     (self-destruct) → balance `0`;
+//!     (self-destruct) → balance `0`. This rule trusts the tracer's omission,
+//!     so such addresses are reported separately
+//!     ([`TraceChanges::zeroed_by_absence`]) and the follow loop confirms
+//!     each against an independent reference before applying the block
+//!     (ADR-0061);
 //!   - later transactions override earlier ones (last-write-wins per
 //!     address across the block).
 //! - **Beacon withdrawals (EIP-4895)** — *not* visible to any tracer;
@@ -43,7 +47,7 @@
 //! values are periodically diffed against an independent provider's
 //! `eth_getBalance` at the same height, and any mismatch halts serving.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use risepir_proto::{keccak256, Balance, BlockUpdate};
 use serde_json::{json, Value};
@@ -646,7 +650,10 @@ impl RpcFeed {
         // failure, so the endpoint chain moves on to the next provider.
         let binding = validate_block_binding(n, &block, &trace)?;
         let credited = credits_from_block(n, &block)?;
-        let changed = changes_from_trace(&trace)?;
+        let TraceChanges {
+            changes: changed,
+            zeroed_by_absence: zeroed,
+        } = changes_from_trace(&trace)?;
 
         let changes = changed.iter().map(|(a, b)| (keccak256(a), *b)).collect();
         let credits = credited.iter().map(|(a, b)| (keccak256(a), *b)).collect();
@@ -657,6 +664,7 @@ impl RpcFeed {
                 credits,
             },
             changed,
+            zeroed,
             credited,
             hash: binding.hash,
             parent_hash: binding.parent_hash,
@@ -675,6 +683,12 @@ pub struct FetchedBlock {
     pub update: BlockUpdate,
     /// Raw `(address, post-block balance)` per tx-changed account.
     pub changed: Vec<(Address, Balance)>,
+    /// The addresses in `changed` whose final value is `0` **only because**
+    /// the trace listed them in `pre` and omitted them from `post` (the
+    /// absence rule, see [`TraceChanges::zeroed_by_absence`]). The follow
+    /// loop confirms each against an independent reference before applying
+    /// the block (ADR-0061).
+    pub zeroed: Vec<Address>,
     /// Raw `(address, amount_wei)` per withdrawal, block order, duplicates
     /// kept.
     pub credited: Vec<(Address, Balance)>,
@@ -900,16 +914,37 @@ fn require_withdrawals(n: u64, block: &Value) -> Result<(), FeedError> {
 
 // ─── Pure parsers (unit-tested on canned fixtures; no I/O) ──────────────
 
+/// What [`changes_from_trace`] extracts from a block's trace.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TraceChanges {
+    /// `(address, post-block balance)` per address whose balance any
+    /// transaction changed, deterministic order, one entry per address (last
+    /// transaction wins).
+    pub changes: Vec<(Address, Balance)>,
+    /// The subset of [`Self::changes`] whose **final** value for the block
+    /// came from the absence rule (in `pre`, absent from `post` ⇒ destroyed ⇒
+    /// `0`) rather than from an explicit post balance. Decided after the
+    /// last-write-wins merge: an explicit post balance in a later transaction
+    /// removes the address. These are the zeros that trust the tracer's
+    /// omission, which the follow loop confirms against an independent
+    /// reference before applying (ADR-0061).
+    pub zeroed_by_absence: Vec<Address>,
+}
+
 /// Applies the diffMode rules (module docs) to a
-/// `debug_traceBlockByNumber` result: `(address, post-block balance)`
-/// per address whose balance any transaction changed, deterministic
-/// order, one entry per address (last transaction wins).
-pub fn changes_from_trace(trace: &Value) -> Result<Vec<(Address, Balance)>, FeedError> {
+/// `debug_traceBlockByNumber` result: the changed `(address, post-block
+/// balance)` pairs (deterministic order, one entry per address, last
+/// transaction wins) and which of them were zeroed by the absence rule
+/// ([`TraceChanges`]).
+pub fn changes_from_trace(trace: &Value) -> Result<TraceChanges, FeedError> {
     let txs = trace
         .as_array()
         .ok_or_else(|| parse_err("debug_traceBlockByNumber", "result is not an array"))?;
 
     let mut map: BTreeMap<Address, Balance> = BTreeMap::new();
+    // Addresses whose current `map` value was set by the absence rule; an
+    // explicit later balance takes the address back out (last write wins).
+    let mut zeroed: BTreeSet<Address> = BTreeSet::new();
     for (i, tx) in txs.iter().enumerate() {
         let ctx = |what: &str| format!("tx[{i}]: {what}");
         let result = tx
@@ -946,6 +981,7 @@ pub fn changes_from_trace(trace: &Value) -> Result<Vec<(Address, Balance)>, Feed
                     let wei = parse_hex_u128(b)
                         .map_err(|e| parse_err("debug_traceBlockByNumber", &ctx(&e)))?;
                     map.insert(addr, wei);
+                    zeroed.remove(&addr);
                 }
                 None => { /* balance untouched by this tx */ }
             }
@@ -957,10 +993,14 @@ pub fn changes_from_trace(trace: &Value) -> Result<Vec<(Address, Balance)>, Feed
                     parse_err("debug_traceBlockByNumber", &ctx("bad pre address"))
                 })?;
                 map.insert(addr, 0);
+                zeroed.insert(addr);
             }
         }
     }
-    Ok(map.into_iter().collect())
+    Ok(TraceChanges {
+        changes: map.into_iter().collect(),
+        zeroed_by_absence: zeroed.into_iter().collect(),
+    })
 }
 
 /// Extracts EIP-4895 withdrawal credits from a block body:
@@ -1228,7 +1268,7 @@ mod tests {
                 }
             }}
         ]);
-        let changes = changes_from_trace(&trace).unwrap();
+        let changes = changes_from_trace(&trace).unwrap().changes;
         assert_eq!(
             changes,
             vec![(a(0x11), 0xc8), (a(0x22), 0), (a(0x44), 1)],
@@ -1242,7 +1282,10 @@ mod tests {
             {"result": {"pre": {a_hex(0x11): {"balance": "0x64"}}, "post": {a_hex(0x11): {"balance": "0x65"}}}},
             {"result": {"pre": {a_hex(0x11): {"balance": "0x65"}}, "post": {a_hex(0x11): {"balance": "0x70"}}}},
         ]);
-        assert_eq!(changes_from_trace(&trace).unwrap(), vec![(a(0x11), 0x70)]);
+        assert_eq!(
+            changes_from_trace(&trace).unwrap().changes,
+            vec![(a(0x11), 0x70)]
+        );
     }
 
     #[test]
@@ -1253,7 +1296,94 @@ mod tests {
             // tx1 recreates it with 5 wei
             {"result": {"pre": {}, "post": {a_hex(0x11): {"balance": "0x05"}}}},
         ]);
-        assert_eq!(changes_from_trace(&trace).unwrap(), vec![(a(0x11), 5)]);
+        assert_eq!(
+            changes_from_trace(&trace).unwrap().changes,
+            vec![(a(0x11), 5)]
+        );
+    }
+
+    /// ADR-0061: only the absence rule puts an address in `zeroed_by_absence`.
+    /// An explicit `post.balance == "0x0"` is a zero the tracer *stated*, so
+    /// it is not in the set; an address absent from `post` is.
+    #[test]
+    fn zeroed_set_contains_only_absence_zeros() {
+        let trace = serde_json::json!([
+            {"result": {
+                "pre": {
+                    a_hex(0x11): {"balance": "0x64"},   // emptied, stated explicitly
+                    a_hex(0x22): {"balance": "0x0a"},   // absent from post
+                    a_hex(0x33): {"balance": "0x07"},   // unchanged balance, nonce only
+                },
+                "post": {
+                    a_hex(0x11): {"balance": "0x0"},
+                    a_hex(0x33): {"nonce": 2},
+                }
+            }}
+        ]);
+        let t = changes_from_trace(&trace).unwrap();
+        assert_eq!(t.changes, vec![(a(0x11), 0), (a(0x22), 0)]);
+        assert_eq!(t.zeroed_by_absence, vec![a(0x22)]);
+    }
+
+    /// The set is decided after the last-write-wins merge: an address zeroed
+    /// by absence in one transaction and given an explicit balance in a later
+    /// one is no longer a zero-by-absence (the explicit value is the final
+    /// one), and the reverse order puts it back.
+    #[test]
+    fn zeroed_then_recreated_later_tx_is_removed_from_zeroed() {
+        let destroyed =
+            serde_json::json!({"result": {"pre": {a_hex(0x11): {"balance": "0x64"}}, "post": {}}});
+        let recreated =
+            serde_json::json!({"result": {"pre": {}, "post": {a_hex(0x11): {"balance": "0x05"}}}});
+        let t = changes_from_trace(&serde_json::json!([destroyed, recreated])).unwrap();
+        assert_eq!(t.changes, vec![(a(0x11), 5)]);
+        assert!(t.zeroed_by_absence.is_empty(), "{:?}", t.zeroed_by_absence);
+
+        // Reverse order: the absence zero is the last write.
+        let t = changes_from_trace(&serde_json::json!([recreated, destroyed])).unwrap();
+        assert_eq!(t.changes, vec![(a(0x11), 0)]);
+        assert_eq!(t.zeroed_by_absence, vec![a(0x11)]);
+
+        // An explicit zero after the absence zero is also "stated".
+        let explicit_zero =
+            serde_json::json!({"result": {"pre": {}, "post": {a_hex(0x11): {"balance": "0x0"}}}});
+        let t = changes_from_trace(&serde_json::json!([destroyed, explicit_zero])).unwrap();
+        assert_eq!(t.changes, vec![(a(0x11), 0)]);
+        assert!(t.zeroed_by_absence.is_empty());
+    }
+
+    /// The real post-Cancun (EIP-6780) shape: a CREATE2 deploys to an address
+    /// that already held 100 wei, the init code `SELFDESTRUCT`s in the same
+    /// transaction (the only case in which it still deletes the account) and
+    /// sends the funds to a beneficiary. The sender pays gas and the
+    /// beneficiary is credited, both with explicit post balances; the deleted
+    /// contract is in `pre` and absent from `post`.
+    #[test]
+    fn post_cancun_same_tx_create_and_destroy_at_a_prefunded_address() {
+        let (sender, contract, beneficiary) = (0x11, 0x22, 0x33);
+        let trace = serde_json::json!([
+            {"txHash": "0x01", "result": {
+                "pre": {
+                    a_hex(sender): {"balance": "0x2710", "nonce": 7},
+                    a_hex(contract): {"balance": "0x64"},
+                    a_hex(beneficiary): {"balance": "0x01"},
+                },
+                "post": {
+                    a_hex(sender): {"balance": "0x2000", "nonce": 8},
+                    a_hex(beneficiary): {"balance": "0x65"},
+                }
+            }}
+        ]);
+        let t = changes_from_trace(&trace).unwrap();
+        assert_eq!(
+            t.changes,
+            vec![
+                (a(sender), 0x2000),
+                (a(contract), 0),
+                (a(beneficiary), 0x65)
+            ]
+        );
+        assert_eq!(t.zeroed_by_absence, vec![a(contract)]);
     }
 
     #[test]
@@ -1263,12 +1393,18 @@ mod tests {
             // later tx touches 0x11's nonce only — balance stays 0x99
             {"result": {"pre": {a_hex(0x11): {"nonce": 5}}, "post": {a_hex(0x11): {"nonce": 6}}}},
         ]);
-        assert_eq!(changes_from_trace(&trace).unwrap(), vec![(a(0x11), 0x99)]);
+        assert_eq!(
+            changes_from_trace(&trace).unwrap().changes,
+            vec![(a(0x11), 0x99)]
+        );
     }
 
     #[test]
     fn empty_block_yields_no_changes() {
-        assert_eq!(changes_from_trace(&serde_json::json!([])).unwrap(), vec![]);
+        assert_eq!(
+            changes_from_trace(&serde_json::json!([])).unwrap(),
+            TraceChanges::default()
+        );
     }
 
     #[test]

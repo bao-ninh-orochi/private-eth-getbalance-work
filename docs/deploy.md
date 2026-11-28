@@ -1239,6 +1239,21 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
     once the data routes answer `503`, whatever raised the halt, while
     `risepir_reconcile_halted` stays 1 only for a reconcile-raised one;
     `risepir_quarantined_keys` (ADR-0056) is the quarantine set's size.
+  - **Zero-by-absence confirmation (ADR-0061).** An account the feed's trace
+    lists in `pre` and omits from `post` is set to `0`; the follow loop confirms
+    it against the reference before applying the block. `GET /metrics` counts
+    them: `risepir_feed_zeroed_by_absence_total` (the real frequency of the rule,
+    measured at roughly 5 per 100 blocks on 2026-11-22, all pre-funded same-transaction create-and-destroy addresses),
+    `risepir_feed_zeroed_confirmed_total`, `risepir_feed_zeroed_contradicted_total`
+    (the block was held back; rising while `risepir_follow_last_apply_unix` stands
+    still means a backend traces differently from the reference),
+    `risepir_feed_zeroed_unconfirmed_total` and the gauge
+    `risepir_feed_zeroed_priority_queue_len` (zeros applied while the reference
+    was dark or too far behind, waiting for the next checkpoint). Each zeroed
+    address also logs one `INFO: feed: block N: 0x.. zeroed by absence, <verdict>`
+    line. Three contradictions at one height stop following as `dead` (the store is
+    consistent; reorder the feed endpoints and restart, no re-bootstrap); a queued
+    zero the reference later contradicts is a reconcile mismatch and halts.
 - **`GET /metrics` and `GET /status` (ADR-0039)** answer "is the follow loop
   behind, and by how much" without SSH-ing in and tailing a log — the gap
   that took 35 minutes to close by hand on 2026-07-28. `/metrics` is

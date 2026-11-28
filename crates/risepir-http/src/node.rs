@@ -194,6 +194,28 @@ pub struct ReconcileHealth {
     pub reference_behind: u64,
 }
 
+/// What the follow loop tells [`NodeState::record_zeroed`] about balances the
+/// feed set to `0` only by omission (ADR-0061). Every field is a count to add
+/// to the matching `GET /metrics` counter; nothing here names an address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZeroedTally {
+    /// Zeroed-by-absence addresses in blocks the loop applied
+    /// (`risepir_feed_zeroed_by_absence_total`): the real frequency of the
+    /// rule.
+    pub seen: u64,
+    /// Of those, confirmed `0` (or the credit-only value) by the reference,
+    /// before the apply or later from the priority queue
+    /// (`risepir_feed_zeroed_confirmed_total`).
+    pub confirmed: u64,
+    /// Blocks held back because the reference contradicted the feed's zero,
+    /// counted per attempt (`risepir_feed_zeroed_contradicted_total`).
+    pub contradicted: u64,
+    /// Applied without a confirmation (reference unavailable, too far behind,
+    /// or past the per-block cap) and queued for the next checkpoint
+    /// (`risepir_feed_zeroed_unconfirmed_total`).
+    pub unconfirmed: u64,
+}
+
 /// How one checkpoint's reference-block cross-check ended, short of a
 /// mismatch (a mismatch halts and is never recorded here) — what
 /// [`NodeState::record_block_check`] takes.
@@ -859,6 +881,22 @@ impl NodeState {
         self.reconcile_lock().reservoir_checks_total += 1;
     }
 
+    /// Adds `t` to the `risepir_feed_zeroed_*` counters (ADR-0061).
+    pub fn record_zeroed(&self, t: ZeroedTally) {
+        let mut c = self.counters_lock();
+        c.zeroed.seen += t.seen;
+        c.zeroed.confirmed += t.confirmed;
+        c.zeroed.contradicted += t.contradicted;
+        c.zeroed.unconfirmed += t.unconfirmed;
+    }
+
+    /// Sets the `risepir_feed_zeroed_priority_queue_len` gauge: addresses
+    /// applied as zero without a confirmation that still await the next
+    /// checkpoint (ADR-0061).
+    pub fn set_zeroed_priority_len(&self, len: u64) {
+        self.counters_lock().zeroed_priority_len = len;
+    }
+
     /// Update the deferred-reservoir size gauge
     /// ([`ReconcileHealth::reservoir_len`]) — called by the follow loop in
     /// `risepir-rpc` whenever it changes (a blind checkpoint enqueues
@@ -1339,6 +1377,8 @@ impl NodeState {
             block_apply_seconds_total: counters.block_apply_seconds_total,
             block_apply_total: counters.block_apply_total,
             block_delta_bytes_total: counters.block_delta_bytes_total,
+            zeroed: counters.zeroed,
+            zeroed_priority_len: counters.zeroed_priority_len,
         };
         crate::metrics::render(&snapshot)
     }

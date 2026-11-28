@@ -94,6 +94,14 @@
 //!   equal the feed's and whose every sender must be in the feed's `changed`
 //!   set. A mismatch is re-fetched once and then halts like a value mismatch;
 //!   a `null` or failed reference answer is dark, never a halt.
+//! - A balance the feed sets to `0` only because the trace omitted the
+//!   account from `post` (ADR-0061, #77) is confirmed against the reference
+//!   **before** the block is applied (`confirm_zeroed`). A contradicted zero
+//!   holds the block back (re-fetched; the third contradiction at one height
+//!   stops following as *dead*, since nothing wrong was applied). A reference
+//!   that is unavailable or too far behind does not stall following: the block
+//!   is applied and the address is queued for the next checkpoint, which
+//!   confirms it before its ordinary candidates and halts on a mismatch.
 
 use std::collections::{HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -110,7 +118,7 @@ use risepir_feed::snapshot;
 use risepir_feed::FeedError;
 use risepir_http::{
     BlockApplyOutcome, BlockCheckResult, HaltKind, NodeState, PirHttpClient, ReconcileHealth,
-    StopKind, REFERENCE_BEHIND_THRESHOLD,
+    StopKind, ZeroedTally, REFERENCE_BEHIND_THRESHOLD,
 };
 use risepir_proto::{keccak256, Backend, Balance, BlockDelta, Geometry, ValueCodec};
 use risepir_server::{
@@ -249,6 +257,39 @@ const DEFERRED_RESERVOIR_CAP: usize = 256;
 /// once the provider is reachable again, not a burst that would recreate
 /// the very request storm ADR-0036 exists to stop.
 const RESERVOIR_DRAIN_PER_CHECKPOINT: usize = 2;
+
+/// How many zeroed-by-absence addresses one block's pre-apply gate confirms
+/// against the reference (ADR-0061). The set is tiny (a few per day on
+/// mainnet, EIP-6780), so this is a safety bound against a feed that lists
+/// thousands, not a working limit. Beyond it, this many are chosen uniformly
+/// and the rest go to the priority queue.
+const ZEROED_CONFIRM_CAP: usize = 32;
+
+/// Attempts (first try included) to fetch one zeroed address's reference
+/// balance before the reference counts as unavailable for it (ADR-0061).
+const ZEROED_CONFIRM_ATTEMPTS: u32 = 3;
+
+/// How many times in a row block `n` may be held back because the reference
+/// contradicts the feed's zero before following stops ([`StopKind::Dead`],
+/// ADR-0061) — the same patience as [`LINK_MAX_STRIKES`].
+const ZEROED_MAX_STRIKES: u32 = 3;
+
+/// Wall-clock budget for one block's pre-apply confirmations (ADR-0061),
+/// checked between addresses, so a slow reference cannot stall following for
+/// `ZEROED_CONFIRM_CAP` full request timeouts. Addresses not reached in time
+/// are applied and queued like any other unconfirmed zero.
+const ZEROED_GATE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Capacity of the priority queue of zeros applied without a confirmation
+/// (ADR-0061). When full, the **oldest** entry is dropped (with a `DEGRADED`
+/// log): unlike the deferred reservoir, a newer unconfirmed zero is no less
+/// worth checking than an older one, and a store that has since moved on from
+/// an old zero is no longer wrong by it.
+const PRIORITY_QUEUE_CAP: usize = 1024;
+
+/// How many priority-queue addresses one (non-deferred) checkpoint confirms,
+/// before its ordinary candidates (ADR-0061).
+const PRIORITY_DRAIN_PER_CHECKPOINT: usize = ZEROED_CONFIRM_CAP;
 
 /// Wall-clock budget for one reconcile checkpoint's reference fetches
 /// (ADR-0057). Reconcile runs inline on the follow loop, so a slow or
@@ -1791,6 +1832,9 @@ async fn follow_loop(
     // mismatches at that height)`.
     let mut last_hash: Option<[u8; 32]> = None;
     let mut link_strikes: (u64, u32) = (0, 0);
+    // `(height, consecutive times the reference contradicted the feed's
+    // zero-by-absence at that height)`, like `link_strikes` (ADR-0061).
+    let mut zeroed_strikes: (u64, u32) = (0, 0);
     loop {
         // Heartbeat (ADR-0053), first thing in every iteration — retries
         // included — so `GET /healthz` can tell a loop that is waiting on a
@@ -1907,6 +1951,7 @@ async fn follow_loop(
             let FetchedBlock {
                 mut update,
                 changed,
+                zeroed,
                 credited,
                 hash: fetched_hash,
                 parent_hash: fetched_parent_hash,
@@ -1936,6 +1981,74 @@ async fn follow_loop(
                 )
                 .await;
                 return;
+            }
+
+            // A zero the feed inferred from absence is confirmed against the
+            // independent reference *before* the block is applied (ADR-0061):
+            // a wrong zero served even briefly is the forbidden outcome. A
+            // contradicted block is never applied; it is re-fetched (a
+            // different backend may trace it correctly), and the third
+            // contradiction at the same height stops following. The store is
+            // untouched by a held-back block, so that stop is `Dead`, not
+            // `Integrity`.
+            if !zeroed.is_empty() {
+                let lag = finalized.saturating_sub(n);
+                match confirm_zeroed(
+                    &confirm,
+                    n,
+                    lag,
+                    &zeroed,
+                    &credited,
+                    &mut rng,
+                    &mut reservoir,
+                )
+                .await
+                {
+                    ZeroedGate::Apply(tally) => {
+                        node.record_zeroed(tally);
+                        node.set_zeroed_priority_len(reservoir.priority_len() as u64);
+                    }
+                    ZeroedGate::Contradicted {
+                        addr,
+                        expected,
+                        reference,
+                    } => {
+                        node.record_zeroed(ZeroedTally {
+                            contradicted: 1,
+                            ..ZeroedTally::default()
+                        });
+                        node.set_zeroed_priority_len(reservoir.priority_len() as u64);
+                        let strike = zeroed_strike(&mut zeroed_strikes, n);
+                        let what = format!(
+                            "block {n}: the feed zeroed 0x{} by omission (in the trace's pre, absent from \
+                             post) but the independent reference says {reference} wei there, expected \
+                             {expected} wei",
+                            hex20(&addr)
+                        );
+                        match strike {
+                            ZeroedStrike::Dead(k) => {
+                                stop_following(
+                                    &node,
+                                    cfg.saver.as_deref(),
+                                    StopKind::Dead,
+                                    &format!(
+                                        "{what} ({k} times in a row); block {n} was not applied, so the \
+                                         store holds no wrong value, but no endpoint in the feed chain \
+                                         traces it consistently with the reference"
+                                    ),
+                                )
+                                .await;
+                                return;
+                            }
+                            ZeroedStrike::Retry(k) => logln!(
+                                "risepir-rpc mainnet: follow: {what} (contradiction {k} of \
+                                 {ZEROED_MAX_STRIKES}); block not applied, refetching"
+                            ),
+                        }
+                        tokio::time::sleep(RETRY_INTERVAL).await;
+                        continue; // same n, fresh fetch
+                    }
+                }
             }
 
             // Partial mode cannot honestly resolve a credit for an
@@ -2049,6 +2162,7 @@ async fn follow_loop(
             last = n;
             last_hash = Some(fetched_hash);
             link_strikes = (0, 0);
+            zeroed_strikes = (0, 0);
             // Keys the apply could not place or identify (ADR-0056): the
             // block applied without them. Every insertion is an
             // operator-visible attack/capacity signal.
@@ -2649,6 +2763,11 @@ enum ReconcileOutcome {
 #[derive(Debug, Default)]
 struct DeferredReservoir {
     addrs: VecDeque<Address>,
+    /// Zeros applied without a confirmation (ADR-0061), oldest first. Kept
+    /// apart from `addrs` because it is consumed *before* ordinary
+    /// candidates, is bounded by its own cap, and evicts the oldest entry
+    /// when full where `addrs` keeps its oldest.
+    priority: VecDeque<Address>,
 }
 
 impl DeferredReservoir {
@@ -2697,6 +2816,46 @@ impl DeferredReservoir {
         }
     }
 
+    /// Queue zeros the feed inferred from absence that were applied without a
+    /// reference confirmation (ADR-0061), for the next non-deferred
+    /// checkpoint to confirm before its ordinary candidates. Already-queued
+    /// addresses are not queued twice. At [`PRIORITY_QUEUE_CAP`] the oldest
+    /// entry is dropped to make room; returns how many were dropped so the
+    /// caller can log it.
+    fn push_priority(&mut self, addrs: impl IntoIterator<Item = Address>) -> usize {
+        let mut dropped = 0;
+        for addr in addrs {
+            if self.priority.contains(&addr) {
+                continue;
+            }
+            if self.priority.len() >= PRIORITY_QUEUE_CAP {
+                self.priority.pop_front();
+                dropped += 1;
+            }
+            self.priority.push_back(addr);
+        }
+        dropped
+    }
+
+    /// Pop the oldest priority address, if any.
+    fn pop_priority(&mut self) -> Option<Address> {
+        self.priority.pop_front()
+    }
+
+    /// Put a priority address whose confirmation could not be fetched back at
+    /// the **end** (nothing popped is lost). Bounded like
+    /// [`Self::push_priority`].
+    fn requeue_priority(&mut self, addr: Address) {
+        if self.priority.len() < PRIORITY_QUEUE_CAP {
+            self.priority.push_back(addr);
+        }
+    }
+
+    /// Priority-queue size — `risepir_feed_zeroed_priority_queue_len`.
+    fn priority_len(&self) -> usize {
+        self.priority.len()
+    }
+
     /// Current reservoir size — surfaced via `GET /healthz`
     /// (`reconcile_reservoir_len`, ADR-0036 §4).
     fn len(&self) -> usize {
@@ -2706,6 +2865,189 @@ impl DeferredReservoir {
     fn is_empty(&self) -> bool {
         self.addrs.is_empty()
     }
+}
+
+/// What the pre-apply gate decided for one block's zeros-by-absence
+/// (ADR-0061).
+#[derive(Debug, PartialEq, Eq)]
+enum ZeroedGate {
+    /// Apply the block. Every zeroed address was confirmed or has been pushed
+    /// onto the priority queue; the tally says which.
+    Apply(ZeroedTally),
+    /// Do not apply: the reference contradicts the feed's zero for `addr`
+    /// (it says `reference` wei where the block's own withdrawals imply
+    /// `expected`).
+    Contradicted {
+        addr: Address,
+        expected: Balance,
+        reference: Balance,
+    },
+}
+
+/// What the follow loop does after the reference contradicted block `n`'s
+/// zero (ADR-0061).
+#[derive(Debug, PartialEq, Eq)]
+enum ZeroedStrike {
+    /// Re-fetch `n` (a different backend may trace it correctly); carries the
+    /// consecutive-contradiction count including this one.
+    Retry(u32),
+    /// Stop following as [`StopKind::Dead`]: `n` was contradicted
+    /// [`ZEROED_MAX_STRIKES`] times in a row, and nothing was applied.
+    Dead(u32),
+}
+
+/// Counts a contradiction of block `n` in `strikes` (`(height, consecutive
+/// contradictions at that height)`; a different height starts over).
+fn zeroed_strike(strikes: &mut (u64, u32), n: u64) -> ZeroedStrike {
+    let k = if strikes.0 == n { strikes.1 + 1 } else { 1 };
+    *strikes = (n, k);
+    if k >= ZEROED_MAX_STRIKES {
+        ZeroedStrike::Dead(k)
+    } else {
+        ZeroedStrike::Retry(k)
+    }
+}
+
+/// One reference balance, up to [`ZEROED_CONFIRM_ATTEMPTS`] tries with the
+/// hard-refresh jittered backoff between them; a depth refusal is not retried.
+async fn reference_balance_with_retry<C: ConfirmSource>(
+    confirm: &C,
+    addr: &Address,
+    n: u64,
+) -> Result<Balance, FeedError> {
+    let mut attempt = 1;
+    loop {
+        match confirm.balance_at(addr, n).await {
+            Ok(b) => return Ok(b),
+            Err(e) if e.is_depth_refusal() || attempt >= ZEROED_CONFIRM_ATTEMPTS => return Err(e),
+            Err(_) => {
+                tokio::time::sleep(hard_refresh::backoff_delay(attempt, addr)).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// The pre-apply gate for a block's zeros-by-absence (ADR-0061), run before
+/// `apply_block`: a trace that lists an account in `pre` and omits it from
+/// `post` yields a balance of `0` only on the tracer's say-so.
+///
+/// Up to [`ZEROED_CONFIRM_CAP`] of `zeroed` (chosen uniformly with `rng` when
+/// there are more) are confirmed against the reference at block `n`, within
+/// [`ZEROED_GATE_DEADLINE`]. The expected value is `0` plus the account's
+/// withdrawals in this block (`credited`), which the trace cannot see and the
+/// reference's post-state includes.
+///
+/// - A reference value equal to the expectation confirms the address.
+/// - **A different value contradicts the feed: [`ZeroedGate::Contradicted`]**,
+///   nothing queued, the block must not be applied.
+/// - A reference that cannot answer (error, still failing after
+///   [`ZEROED_CONFIRM_ATTEMPTS`], past the deadline) or is too far behind
+///   (`lag` > [`RECENT_DEPTH_BLOCKS`], where the keyless reference refuses
+///   archive reads, ADR-0036) does **not** stall following (ADR-0027): the
+///   rest of the chosen addresses skip straight to unconfirmed, and every
+///   unconfirmed address (those, plus any beyond the cap) is pushed onto the
+///   reservoir's priority queue for the next non-deferred checkpoint
+///   ([`reconcile`]). The queue is pushed only when the block is applied.
+async fn confirm_zeroed<C: ConfirmSource>(
+    confirm: &C,
+    n: u64,
+    lag: u64,
+    zeroed: &[Address],
+    credited: &[(Address, Balance)],
+    rng: &mut (impl Rng + Send),
+    reservoir: &mut DeferredReservoir,
+) -> ZeroedGate {
+    let mut tally = ZeroedTally {
+        seen: zeroed.len() as u64,
+        ..ZeroedTally::default()
+    };
+    // Which addresses to confirm now; the rest are queued.
+    let mut chosen: Vec<Address> = Vec::new();
+    let mut unconfirmed: Vec<(Address, String)> = Vec::new();
+    if zeroed.len() > ZEROED_CONFIRM_CAP {
+        let mut idx = index::sample(rng, zeroed.len(), ZEROED_CONFIRM_CAP).into_vec();
+        idx.sort_unstable();
+        let picked: HashSet<usize> = idx.iter().copied().collect();
+        for (i, a) in zeroed.iter().enumerate() {
+            if picked.contains(&i) {
+                chosen.push(*a);
+            } else {
+                unconfirmed.push((
+                    *a,
+                    format!("beyond the per-block cap of {ZEROED_CONFIRM_CAP}"),
+                ));
+            }
+        }
+    } else {
+        chosen.extend_from_slice(zeroed);
+    }
+
+    let deadline = tokio::time::Instant::now() + ZEROED_GATE_DEADLINE;
+    let mut unavailable: Option<String> = (lag > RECENT_DEPTH_BLOCKS).then(|| {
+        format!(
+            "{lag} block(s) behind the finalized head, deeper than the reference serves without a token"
+        )
+    });
+    for addr in chosen {
+        if unavailable.is_none() && tokio::time::Instant::now() >= deadline {
+            unavailable = Some(format!(
+                "the {}s confirmation budget ran out",
+                ZEROED_GATE_DEADLINE.as_secs()
+            ));
+        }
+        if let Some(why) = &unavailable {
+            unconfirmed.push((addr, format!("reference unavailable: {why}")));
+            continue;
+        }
+        let expected = credited
+            .iter()
+            .filter(|(a, _)| *a == addr)
+            .fold(Balance::default(), |acc, (_, w)| acc.saturating_add(*w));
+        match reference_balance_with_retry(confirm, &addr, n).await {
+            Ok(reference) if reference == expected => {
+                tally.confirmed += 1;
+                logln!(
+                    "risepir-rpc mainnet: INFO: feed: block {n}: 0x{} zeroed by absence, confirmed \
+                     {expected} wei by the reference",
+                    hex20(&addr)
+                );
+            }
+            Ok(reference) => {
+                logln!(
+                    "risepir-rpc mainnet: INFO: feed: block {n}: 0x{} zeroed by absence, CONTRADICTED \
+                     (reference says {reference} wei, expected {expected})",
+                    hex20(&addr)
+                );
+                return ZeroedGate::Contradicted {
+                    addr,
+                    expected,
+                    reference,
+                };
+            }
+            Err(e) => {
+                unavailable = Some(format!("fetch failed ({e})"));
+                unconfirmed.push((addr, format!("reference unavailable: fetch failed ({e})")));
+            }
+        }
+    }
+
+    for (addr, why) in &unconfirmed {
+        logln!(
+            "risepir-rpc mainnet: INFO: feed: block {n}: 0x{} zeroed by absence, UNCONFIRMED ({why}); \
+             applied, queued for the next checkpoint",
+            hex20(addr)
+        );
+    }
+    tally.unconfirmed = unconfirmed.len() as u64;
+    let dropped = reservoir.push_priority(unconfirmed.into_iter().map(|(a, _)| a));
+    if dropped > 0 {
+        degraded(&format!(
+            "the zero-by-absence priority queue is full ({PRIORITY_QUEUE_CAP}): dropped the {dropped} \
+             oldest unconfirmed address(es) at block {n}; they will not be checked"
+        ));
+    }
+    ZeroedGate::Apply(tally)
 }
 
 /// Attempt reference-balance fetches for `candidates` in order, stopping
@@ -2815,9 +3157,23 @@ enum CompareOutcome {
     Halted(String),
 }
 
-/// Runs one [`CompareOutcome`] comparison. `reservoir_entry` only changes
+/// Where a compared address came from; changes only the halt message's
+/// wording — the halt behaviour is identical for all three.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompareOrigin {
+    /// A normal candidate of this checkpoint.
+    Sample,
+    /// An entry of the deferred reservoir (ADR-0036 §4).
+    Reservoir,
+    /// A zero the feed inferred from absence that was applied unconfirmed
+    /// (ADR-0061).
+    Zeroed,
+}
+
+/// Runs one [`CompareOutcome`] comparison. `origin` only changes
 /// the halt message's wording (naming that the address came from the
-/// deferred reservoir, ADR-0036 §4) — the halt behavior and the message's
+/// deferred reservoir, ADR-0036 §4, or the zero-by-absence priority queue,
+/// ADR-0061) — the halt behavior and the message's
 /// shape are otherwise identical to a normal candidate's.
 ///
 /// **A mismatch is re-confirmed before it halts** (ADR-0054). A confirmed
@@ -2836,7 +3192,7 @@ async fn compare_one<C: ConfirmSource>(
     addr: &Address,
     n: u64,
     reference: Balance,
-    reservoir_entry: bool,
+    origin: CompareOrigin,
 ) -> CompareOutcome {
     let key = keccak256(addr);
     // Quarantined after it was queued (a deferred-reservoir entry): never
@@ -2847,10 +3203,14 @@ async fn compare_one<C: ConfirmSource>(
     let ours = match node.balance_of(&key).await {
         Ok(v) => v.unwrap_or(0),
         Err(e) => {
-            let suffix = if reservoir_entry {
-                " (this address was a deferred-reservoir entry, ADR-0036 §4)"
-            } else {
-                ""
+            let suffix = match origin {
+                CompareOrigin::Sample => "",
+                CompareOrigin::Reservoir => {
+                    " (this address was a deferred-reservoir entry, ADR-0036 §4)"
+                }
+                CompareOrigin::Zeroed => {
+                    " (this address was a zero-by-absence awaiting confirmation, ADR-0061)"
+                }
             };
             let msg = format!("verified read during reconcile failed: {e}{suffix}");
             node.halt(HaltKind::Reconcile, &msg);
@@ -2879,10 +3239,14 @@ async fn compare_one<C: ConfirmSource>(
             }
             (_, Err(e)) => format!("the re-check read of our own store failed ({e})"),
         };
-        let suffix = if reservoir_entry {
-            " — this address was a deferred-reservoir entry (ADR-0036 §4), verified at the current checkpoint's block"
-        } else {
-            ""
+        let suffix = match origin {
+            CompareOrigin::Sample => "",
+            CompareOrigin::Reservoir => {
+                " — this address was a deferred-reservoir entry (ADR-0036 §4), verified at the current checkpoint's block"
+            }
+            CompareOrigin::Zeroed => {
+                " — this address was zeroed by omission in the feed's trace and applied without a confirmation (ADR-0061), verified at the current checkpoint's block"
+            }
         };
         let msg = format!(
             "reconcile MISMATCH at block {n} for 0x{}: store says {ours} wei, independent provider says {reference} wei{suffix}; {detail}",
@@ -3075,6 +3439,54 @@ async fn reconcile<C: ConfirmSource>(
         }
     }
 
+    // Zeros applied without a reference confirmation come first (ADR-0061):
+    // they are the likeliest wrong values in the store, and each is compared
+    // at *this* block, which is as sound as at the block that zeroed it (a
+    // later correct value simply matches). One unreachable reference ends
+    // the drain rather than burning a timeout per address.
+    for _ in 0..PRIORITY_DRAIN_PER_CHECKPOINT {
+        let Some(addr) = reservoir.pop_priority() else {
+            break;
+        };
+        if tokio::time::Instant::now() >= deadline {
+            logln!(
+                "risepir-rpc mainnet: reconcile: block {n}: checkpoint deadline ({}s) reached; \
+                 deferring the rest of the zero-by-absence confirmations",
+                RECONCILE_CHECKPOINT_DEADLINE.as_secs()
+            );
+            reservoir.requeue_priority(addr);
+            break;
+        }
+        match confirm.balance_at(&addr, n).await {
+            Err(e) => {
+                logln!(
+                    "risepir-rpc mainnet: reconcile: zero-by-absence confirmation for 0x{} at {n} \
+                     failed ({e}); requeued",
+                    hex20(&addr)
+                );
+                reservoir.requeue_priority(addr);
+                break;
+            }
+            Ok(reference) => {
+                match compare_one(confirm, node, &addr, n, reference, CompareOrigin::Zeroed).await {
+                    CompareOutcome::Matched => node.record_zeroed(ZeroedTally {
+                        confirmed: 1,
+                        ..ZeroedTally::default()
+                    }),
+                    CompareOutcome::Halted(msg) => {
+                        node.record_zeroed(ZeroedTally {
+                            contradicted: 1,
+                            ..ZeroedTally::default()
+                        });
+                        node.set_zeroed_priority_len(reservoir.priority_len() as u64);
+                        return ReconcileOutcome::Halted(msg);
+                    }
+                }
+            }
+        }
+    }
+    node.set_zeroed_priority_len(reservoir.priority_len() as u64);
+
     let (picked, want) = pick_samples(rng, &candidates, &credited_pool, samples);
     let budget = want.saturating_mul(2);
     let outcomes = sample_reference(confirm, n, &picked, want, budget, deadline).await;
@@ -3087,13 +3499,15 @@ async fn reconcile<C: ConfirmSource>(
                 failures.log(addr, n, e);
                 results.push(SampleResult::FetchFailed);
             }
-            Ok(reference) => match compare_one(confirm, node, addr, n, *reference, false).await {
-                CompareOutcome::Matched => results.push(SampleResult::Matched),
-                CompareOutcome::Halted(msg) => {
-                    failures.finish();
-                    return ReconcileOutcome::Halted(msg);
+            Ok(reference) => {
+                match compare_one(confirm, node, addr, n, *reference, CompareOrigin::Sample).await {
+                    CompareOutcome::Matched => results.push(SampleResult::Matched),
+                    CompareOutcome::Halted(msg) => {
+                        failures.finish();
+                        return ReconcileOutcome::Halted(msg);
+                    }
                 }
-            },
+            }
         }
     }
     failures.finish();
@@ -3158,13 +3572,17 @@ async fn reconcile<C: ConfirmSource>(
                 );
                 reservoir.requeue(addr);
             }
-            Ok(reference) => match compare_one(confirm, node, &addr, n, reference, true).await {
-                CompareOutcome::Matched => node.record_reservoir_check(),
-                CompareOutcome::Halted(msg) => {
-                    node.set_reservoir_len(reservoir.len() as u64);
-                    return ReconcileOutcome::Halted(msg);
+            Ok(reference) => {
+                match compare_one(confirm, node, &addr, n, reference, CompareOrigin::Reservoir)
+                    .await
+                {
+                    CompareOutcome::Matched => node.record_reservoir_check(),
+                    CompareOutcome::Halted(msg) => {
+                        node.set_reservoir_len(reservoir.len() as u64);
+                        return ReconcileOutcome::Halted(msg);
+                    }
                 }
-            },
+            }
         }
     }
     node.set_reservoir_len(reservoir.len() as u64);
@@ -3811,6 +4229,7 @@ mod tests {
                 credits: Vec::new(),
             },
             changed: Vec::new(),
+            zeroed: Vec::new(),
             credited: Vec::new(),
             hash: [0xee; 32],
             parent_hash: [parent; 32],
@@ -5016,5 +5435,442 @@ mod tests {
              {credited} withdrawals) up to finalized {finalized}"
         );
         assert!(failures.is_empty(), "FALSE POSITIVES: {failures:#?}");
+    }
+
+    // ── ADR-0061 (#77): a zero inferred from absence needs confirmation ─
+
+    /// A reference whose `eth_getBalance` answers `default` for every
+    /// address except those in `overrides`, counting calls (`Err(())` = a
+    /// failed fetch). `block_full` is always `null`.
+    struct ZeroRef {
+        default: Result<Balance, ()>,
+        overrides: std::collections::HashMap<Address, Balance>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl ZeroRef {
+        fn answering(default: Result<Balance, ()>) -> Self {
+            Self {
+                default,
+                overrides: std::collections::HashMap::new(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn with(mut self, addr: Address, balance: Balance) -> Self {
+            self.overrides.insert(addr, balance);
+            self
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl ConfirmSource for ZeroRef {
+        async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+            Ok(None)
+        }
+        async fn balance_at(&self, a: &Address, _b: u64) -> Result<Balance, FeedError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match (self.overrides.get(a), &self.default) {
+                (Some(v), _) => Ok(*v),
+                (None, Ok(v)) => Ok(*v),
+                (None, Err(())) => Err(FeedError::Rpc {
+                    method: "eth_getBalance".to_string(),
+                    detail: "stub: reference unavailable".to_string(),
+                }),
+            }
+        }
+    }
+
+    fn tally(seen: u64, confirmed: u64, contradicted: u64, unconfirmed: u64) -> ZeroedTally {
+        ZeroedTally {
+            seen,
+            confirmed,
+            contradicted,
+            unconfirmed,
+        }
+    }
+
+    async fn gate(
+        confirm: &ZeroRef,
+        lag: u64,
+        zeroed: &[Address],
+        credited: &[(Address, Balance)],
+        reservoir: &mut DeferredReservoir,
+    ) -> ZeroedGate {
+        confirm_zeroed(
+            confirm,
+            7,
+            lag,
+            zeroed,
+            credited,
+            &mut StdRng::seed_from_u64(1),
+            reservoir,
+        )
+        .await
+    }
+
+    /// Reference says `0`: the block is applied, nothing is queued.
+    #[tokio::test(start_paused = true)]
+    async fn zeroed_gate_applies_when_the_reference_confirms_zero() {
+        let confirm = ZeroRef::answering(Ok(0));
+        let mut r = DeferredReservoir::default();
+        let out = gate(&confirm, 0, &[addr_for(1), addr_for(2)], &[], &mut r).await;
+        assert_eq!(out, ZeroedGate::Apply(tally(2, 2, 0, 0)));
+        assert_eq!(confirm.calls(), 2);
+        assert_eq!(r.priority_len(), 0);
+    }
+
+    /// Reference says non-zero: the feed's zero is contradicted, the block
+    /// must not be applied, and nothing is queued (the block never applies).
+    /// This is the wrong-zero-served-even-briefly case.
+    #[tokio::test(start_paused = true)]
+    async fn zeroed_gate_does_not_apply_when_the_reference_contradicts() {
+        let confirm = ZeroRef::answering(Ok(0)).with(addr_for(2), 777);
+        let mut r = DeferredReservoir::default();
+        let out = gate(&confirm, 0, &[addr_for(1), addr_for(2)], &[], &mut r).await;
+        assert_eq!(
+            out,
+            ZeroedGate::Contradicted {
+                addr: addr_for(2),
+                expected: 0,
+                reference: 777
+            }
+        );
+        assert_eq!(r.priority_len(), 0, "a held-back block queues nothing");
+    }
+
+    /// The trace cannot see withdrawals, but the reference's post-state
+    /// includes them: a zeroed address that also received a withdrawal is
+    /// expected to hold exactly the credited amount, not `0`.
+    #[tokio::test(start_paused = true)]
+    async fn zeroed_gate_expects_the_blocks_withdrawals_on_top_of_zero() {
+        let a = addr_for(1);
+        let credited = [(a, 5), (addr_for(9), 1), (a, 6)];
+        let mut r = DeferredReservoir::default();
+        let ok = ZeroRef::answering(Ok(0)).with(a, 11);
+        assert_eq!(
+            gate(&ok, 0, &[a], &credited, &mut r).await,
+            ZeroedGate::Apply(tally(1, 1, 0, 0))
+        );
+        let bad = ZeroRef::answering(Ok(0));
+        assert_eq!(
+            gate(&bad, 0, &[a], &credited, &mut r).await,
+            ZeroedGate::Contradicted {
+                addr: a,
+                expected: 11,
+                reference: 0
+            }
+        );
+    }
+
+    /// Reference unavailable: following is not stalled (ADR-0027) — the block
+    /// applies, the address is queued, and a dark reference is asked once
+    /// per block (3 attempts for the first address), not once per address.
+    #[tokio::test(start_paused = true)]
+    async fn zeroed_gate_applies_and_queues_when_the_reference_errors() {
+        let confirm = ZeroRef::answering(Err(()));
+        let mut r = DeferredReservoir::default();
+        let out = gate(&confirm, 0, &[addr_for(1), addr_for(2)], &[], &mut r).await;
+        assert_eq!(out, ZeroedGate::Apply(tally(2, 0, 0, 2)));
+        assert_eq!(confirm.calls() as u32, ZEROED_CONFIRM_ATTEMPTS);
+        assert_eq!(r.priority_len(), 2);
+        assert_eq!(r.pop_priority(), Some(addr_for(1)), "oldest first");
+    }
+
+    /// Catch-up (lag beyond the recent-depth bound): the keyless reference
+    /// refuses archive reads, so no request is made; apply and queue.
+    #[tokio::test(start_paused = true)]
+    async fn zeroed_gate_does_not_ask_the_reference_during_catch_up() {
+        let confirm = ZeroRef::answering(Ok(999));
+        let mut r = DeferredReservoir::default();
+        let out = gate(
+            &confirm,
+            RECENT_DEPTH_BLOCKS + 1,
+            &[addr_for(1)],
+            &[],
+            &mut r,
+        )
+        .await;
+        assert_eq!(out, ZeroedGate::Apply(tally(1, 0, 0, 1)));
+        assert_eq!(confirm.calls(), 0);
+        assert_eq!(r.priority_len(), 1);
+        // At the bound itself the reference is still asked.
+        let confirm = ZeroRef::answering(Ok(0));
+        let out = gate(&confirm, RECENT_DEPTH_BLOCKS, &[addr_for(1)], &[], &mut r).await;
+        assert_eq!(out, ZeroedGate::Apply(tally(1, 1, 0, 0)));
+    }
+
+    /// More than the cap: exactly `ZEROED_CONFIRM_CAP` distinct addresses are
+    /// confirmed, every other one is queued, none is lost or doubled.
+    #[tokio::test(start_paused = true)]
+    async fn zeroed_gate_confirms_the_cap_and_queues_the_rest() {
+        let zeroed: Vec<Address> = (1..=40).map(addr_for).collect();
+        let confirm = ZeroRef::answering(Ok(0));
+        let mut r = DeferredReservoir::default();
+        let out = gate(&confirm, 0, &zeroed, &[], &mut r).await;
+        assert_eq!(
+            out,
+            ZeroedGate::Apply(tally(40, ZEROED_CONFIRM_CAP as u64, 0, 8))
+        );
+        assert_eq!(confirm.calls(), ZEROED_CONFIRM_CAP);
+        assert_eq!(r.priority_len(), 8);
+        let queued: HashSet<Address> = std::iter::from_fn(|| r.pop_priority()).collect();
+        assert_eq!(queued.len(), 8);
+        assert!(queued.iter().all(|a| zeroed.contains(a)));
+    }
+
+    /// A contradiction among the capped addresses still holds the block back.
+    #[tokio::test(start_paused = true)]
+    async fn zeroed_gate_contradiction_wins_over_an_unavailable_tail() {
+        let confirm = ZeroRef::answering(Ok(0)).with(addr_for(1), 3);
+        let mut r = DeferredReservoir::default();
+        let out = gate(&confirm, 0, &[addr_for(1), addr_for(2)], &[], &mut r).await;
+        assert!(matches!(out, ZeroedGate::Contradicted { .. }), "{out:?}");
+    }
+
+    /// The priority queue is bounded: past the cap the OLDEST entry goes, the
+    /// count is reported, and a duplicate is not queued twice.
+    #[test]
+    fn priority_queue_is_bounded_and_drops_the_oldest() {
+        let mut r = DeferredReservoir::default();
+        let all: Vec<Address> = (0..PRIORITY_QUEUE_CAP as u32 + 6).map(addr_for).collect();
+        assert_eq!(r.push_priority(all.iter().copied()), 6);
+        assert_eq!(r.priority_len(), PRIORITY_QUEUE_CAP);
+        assert_eq!(r.pop_priority(), Some(all[6]), "the 6 oldest were dropped");
+        // A queued address is not queued twice; room was made by the pop.
+        assert_eq!(r.push_priority([all[7]]), 0);
+        assert_eq!(r.priority_len(), PRIORITY_QUEUE_CAP - 1);
+        // Independent of the deferred reservoir's own queue.
+        assert_eq!(r.len(), 0);
+    }
+
+    /// Three contradictions of the same height stop following; another
+    /// height starts the count over.
+    #[test]
+    fn zeroed_strikes_count_per_height_and_the_third_is_dead() {
+        let mut s = (0, 0);
+        assert_eq!(zeroed_strike(&mut s, 10), ZeroedStrike::Retry(1));
+        assert_eq!(zeroed_strike(&mut s, 10), ZeroedStrike::Retry(2));
+        assert_eq!(zeroed_strike(&mut s, 11), ZeroedStrike::Retry(1));
+        assert_eq!(zeroed_strike(&mut s, 11), ZeroedStrike::Retry(2));
+        assert_eq!(zeroed_strike(&mut s, 11), ZeroedStrike::Dead(3));
+    }
+
+    /// The Dead classification itself: three contradictions, then the stop
+    /// funnel, leave the store untouched and unhalted — a `Dead` stop, not an
+    /// `Integrity` one (nothing wrong was applied).
+    #[tokio::test(start_paused = true)]
+    async fn three_contradictions_stop_following_as_dead_with_the_store_untouched() {
+        let held = addr_for(7);
+        let node = tiny_node(6, held, 100).await;
+        let confirm = ZeroRef::answering(Ok(0)).with(addr_for(1), 5);
+        let mut r = DeferredReservoir::default();
+        let mut strikes = (0, 0);
+        let mut last = None;
+        for _ in 0..ZEROED_MAX_STRIKES {
+            let out = gate(&confirm, 0, &[addr_for(1)], &[], &mut r).await;
+            assert!(matches!(out, ZeroedGate::Contradicted { .. }));
+            last = Some(zeroed_strike(&mut strikes, 7));
+        }
+        assert_eq!(last, Some(ZeroedStrike::Dead(ZEROED_MAX_STRIKES)));
+        stop_following(&node, None, StopKind::Dead, "block 7: contradicted").await;
+        assert_eq!(node.follow_exit().unwrap().0, StopKind::Dead);
+        assert!(!node.is_halted(), "nothing wrong was applied");
+        assert_eq!(
+            node.with_server(|s| s.block()).await,
+            6,
+            "block 7 not applied"
+        );
+        assert_eq!(node.balance_of(&keccak256(&held)).await.unwrap(), Some(100));
+    }
+
+    /// One checkpoint at block 3 of a block that touched only `held`
+    /// (balance 100), with `priority` already queued.
+    async fn checkpoint_with_priority(
+        confirm: &ZeroRef,
+        node: &Arc<NodeState>,
+        held: Address,
+        priority: &[Address],
+        lag: u64,
+        reservoir: &mut DeferredReservoir,
+    ) -> ReconcileOutcome {
+        reservoir.push_priority(priority.iter().copied());
+        reconcile(
+            confirm,
+            node,
+            3,
+            lag,
+            &plain_block(&[(held, 100u128)], &[]),
+            true,
+            8,
+            1,
+            &mut StdRng::seed_from_u64(1),
+            reservoir,
+        )
+        .await
+    }
+
+    /// The next non-deferred checkpoint confirms queued zeros BEFORE its
+    /// ordinary candidates: here the reference contradicts the queued zero, so
+    /// the checkpoint halts (after the usual one re-check) without ever
+    /// fetching the ordinary candidate.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_zero_contradicted_at_the_checkpoint_halts_before_ordinary_samples() {
+        let (held, zeroed) = (addr_for(7), addr_for(1));
+        let node = tiny_node(3, held, 100).await;
+        let confirm = ZeroRef::answering(Ok(100)).with(zeroed, 999);
+        let mut r = DeferredReservoir::default();
+        match checkpoint_with_priority(&confirm, &node, held, &[zeroed], 0, &mut r).await {
+            ReconcileOutcome::Halted(msg) => {
+                assert!(msg.contains("persisted on re-check"), "{msg}");
+                assert!(msg.contains("zeroed by omission"), "{msg}");
+                assert!(msg.contains("provider says 999 wei"), "{msg}");
+            }
+            ReconcileOutcome::Continued => panic!("a contradicted queued zero must halt"),
+        }
+        assert_eq!(
+            confirm.calls(),
+            2,
+            "the queued address, then its re-check; nothing else"
+        );
+        assert!(node.is_halted());
+        assert_eq!(node.halt_info().unwrap().kind, HaltKind::Reconcile);
+    }
+
+    /// A queued zero the reference confirms leaves the queue and is counted;
+    /// the ordinary sample still runs afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_zero_confirmed_at_the_checkpoint_is_drained_and_counted() {
+        let (held, zeroed) = (addr_for(7), addr_for(1));
+        let node = tiny_node(3, held, 100).await;
+        let confirm = ZeroRef::answering(Ok(100)).with(zeroed, 0);
+        let mut r = DeferredReservoir::default();
+        let out = checkpoint_with_priority(&confirm, &node, held, &[zeroed], 0, &mut r).await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(r.priority_len(), 0);
+        assert_eq!(
+            confirm.calls(),
+            2,
+            "the queued zero, then the ordinary sample"
+        );
+        let metrics = node.render_metrics().await;
+        assert!(
+            metrics.contains("risepir_feed_zeroed_confirmed_total 1\n"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("risepir_feed_zeroed_priority_queue_len 0\n"),
+            "{metrics}"
+        );
+    }
+
+    /// An unreachable reference keeps the zero queued (nothing popped is
+    /// lost) and does not halt; a deferred (catch-up) checkpoint does not
+    /// consume the queue at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_zero_survives_an_unavailable_reference_and_a_deferred_checkpoint() {
+        let (held, zeroed) = (addr_for(7), addr_for(1));
+        let node = tiny_node(3, held, 100).await;
+        let mut r = DeferredReservoir::default();
+
+        let dark = ZeroRef::answering(Err(()));
+        let out = checkpoint_with_priority(&dark, &node, held, &[zeroed], 0, &mut r).await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(r.priority_len(), 1, "requeued, not lost");
+        assert!(!node.is_halted());
+
+        let live = ZeroRef::answering(Ok(999));
+        let out =
+            checkpoint_with_priority(&live, &node, held, &[], RECENT_DEPTH_BLOCKS + 1, &mut r)
+                .await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(live.calls(), 0, "a deferred checkpoint asks nothing");
+        assert_eq!(r.priority_len(), 1);
+    }
+
+    /// One checkpoint drains at most `PRIORITY_DRAIN_PER_CHECKPOINT`.
+    #[tokio::test(start_paused = true)]
+    async fn a_checkpoint_drains_at_most_its_priority_budget() {
+        let held = addr_for(7);
+        let node = tiny_node(3, held, 100).await;
+        let queued: Vec<Address> = (100..140).map(addr_for).collect();
+        let confirm = ZeroRef::answering(Ok(0)).with(held, 100);
+        let mut r = DeferredReservoir::default();
+        let out = checkpoint_with_priority(&confirm, &node, held, &queued, 0, &mut r).await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(r.priority_len(), 40 - PRIORITY_DRAIN_PER_CHECKPOINT);
+    }
+
+    /// **The frequency measurement and false-positive gate for ADR-0061.**
+    /// Over the most recent finalized mainnet blocks, counts how many
+    /// accounts the feed's trace zeroes by absence, and requires that the
+    /// independent reference (publicnode) contradicts none of them (a
+    /// contradiction here would be either a real tracer bug or a false
+    /// positive that holds a block back in production). A zero the reference
+    /// is too far behind its head to serve is reported as unconfirmed. Read-only,
+    /// sequential: `cargo test -p risepir-rpc --release -- --ignored
+    /// live_zeroed_by_absence_scan --nocapture`. The window defaults to 50
+    /// blocks; `ZEROED_SCAN_BLOCKS` overrides it.
+    #[tokio::test]
+    #[ignore = "live network: dRPC + publicnode"]
+    async fn live_zeroed_by_absence_scan() {
+        let blocks: u64 = std::env::var("ZEROED_SCAN_BLOCKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(50);
+        let feed = RpcFeed::new("https://eth.drpc.org", 1)
+            .await
+            .expect("connect + chain id 1");
+        let reference = RpcClient::new("https://ethereum-rpc.publicnode.com");
+        let finalized = feed.finalized().await.expect("finalized");
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut reservoir = DeferredReservoir::default();
+        // Phase 1 (slow: one trace per block): collect every block's zeroed
+        // set. Phase 2 confirms newest first, because the keyless reference
+        // serves state only ~100 blocks behind its head; older blocks come
+        // back as depth refusals, i.e. `unconfirmed`, never a contradiction.
+        let mut found = Vec::new();
+        for n in (finalized - blocks + 1)..=finalized {
+            let fetched = feed.block_update(n).await.expect("feed block_update");
+            if !fetched.zeroed.is_empty() {
+                found.push((n, fetched.zeroed, fetched.credited));
+            }
+        }
+        let blocks_with = found.len();
+        let zeroed_total: usize = found.iter().map(|(_, z, _)| z.len()).sum();
+        let (mut confirmed, mut unconfirmed) = (0, 0);
+        let mut contradicted = Vec::new();
+        for (n, zeroed, credited) in found.iter().rev() {
+            match confirm_zeroed(
+                &reference,
+                *n,
+                0,
+                zeroed,
+                credited,
+                &mut rng,
+                &mut reservoir,
+            )
+            .await
+            {
+                ZeroedGate::Apply(t) => {
+                    confirmed += t.confirmed;
+                    unconfirmed += t.unconfirmed;
+                }
+                ZeroedGate::Contradicted {
+                    addr,
+                    expected,
+                    reference,
+                } => contradicted.push(format!(
+                    "block {n}: 0x{} expected {expected}, reference {reference}",
+                    hex20(&addr)
+                )),
+            }
+        }
+        println!(
+            "live zeroed-by-absence scan: {zeroed_total} zeroed address(es) in {blocks_with} of {blocks} \
+             block(s) ({}..={finalized}); {confirmed} confirmed, {unconfirmed} unconfirmed, {} contradicted",
+            finalized - blocks + 1,
+            contradicted.len()
+        );
+        assert!(contradicted.is_empty(), "CONTRADICTED: {contradicted:#?}");
     }
 }

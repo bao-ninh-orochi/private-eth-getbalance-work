@@ -187,7 +187,7 @@ const RETRY_BASE_DELAY: std::time::Duration = std::time::Duration::from_millis(5
 /// actually breaks the lockstep. Deriving it from the address keeps this
 /// function pure and its behaviour reproducible in a test, which an
 /// `OsRng` or a `SystemTime` read would not.
-fn backoff_delay(attempt: u32, addr: &[u8; 20]) -> std::time::Duration {
+pub(crate) fn backoff_delay(attempt: u32, addr: &[u8; 20]) -> std::time::Duration {
     // Saturating, so an (unreachable) large `attempt` cannot overflow into
     // a tiny or absurd delay.
     let factor = 1u32

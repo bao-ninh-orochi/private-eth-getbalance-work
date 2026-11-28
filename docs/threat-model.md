@@ -313,6 +313,21 @@ a provider costs freshness for the attempt and not the process. The caps are
 deliberately far above any observed response (a too-low cap would wedge
 following on a legitimate block); the memory bound is cap times `--prefetch`.
 
+**Block binding (ADR-0058):** each block is bound to the height asked for and
+its body to its trace before either is used. The body's `number` must equal
+`n`; the trace must have exactly one entry per body transaction (so "no
+changes" for a non-empty block is refused), with `txHash` matched at each index
+when present; `withdrawals` must be present from block 17,034,870 (Shanghai); and
+`hash`/`parentHash` must be well-formed. The follow loop also refuses to apply a
+block whose `parentHash` is not the hash of the block it applied just before
+(retry, then an integrity stop after three consecutive mismatches at one height).
+**What is not bound:** a feed that lies *consistently* in body and trace, since
+nothing here checks a hash against an independent operator; and the first block
+after a restart, which has no previous hash in memory to link to. Both are left to
+the reference cross-check and the sampled reconcile above. This closes
+inconsistency and omission (a buggy, mixed-endpoint or partially-answering feed),
+not a single lying provider.
+
 **Planned strengthening (A3):** an N-provider quorum on each block's effects
 before apply — prevention rather than detection — extends the
 never-wrong-answer contract to ingest. Blocked today on the shortage of

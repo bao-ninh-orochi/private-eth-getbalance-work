@@ -132,6 +132,48 @@ const POLL_INTERVAL: Duration = Duration::from_secs(6);
 /// Pause between retries after a transient feed error.
 const RETRY_INTERVAL: Duration = Duration::from_secs(3);
 
+/// How many consecutive times block `n` may fail to link to the block
+/// applied before it (ADR-0058) before following stops as an integrity
+/// failure. Fewer would let one flaky provider that answered a stale or
+/// forked body halt a healthy deployment; more would only repeat the
+/// same disagreement.
+const LINK_MAX_STRIKES: u32 = 3;
+
+/// What the follow loop does with a fetched block, given the hash of the
+/// block it applied last (ADR-0058).
+#[derive(Debug, PartialEq, Eq)]
+enum LinkResult {
+    /// Apply it: it names the last applied block as its parent, or there
+    /// is no previous hash in memory to compare against.
+    Link,
+    /// Do not apply it; fetch the same height again. Carries the
+    /// consecutive-mismatch count including this one.
+    Retry(u32),
+    /// Do not apply it, and stop: the same height has failed to link
+    /// [`LINK_MAX_STRIKES`] times, so either it or the block already
+    /// applied is not canonical and only the reference could say which.
+    Integrity(u32),
+}
+
+/// The pure decision behind the parent-hash link check. `last_hash` is the
+/// `hash` of the last block this loop applied — `None` for the first block
+/// after a (re)start, which is therefore **unchecked** here (the
+/// checkpoint's reference cross-check is what authenticates it). `strikes`
+/// is how many times this same height has already failed to link.
+fn check_link(last_hash: Option<[u8; 32]>, fetched: &FetchedBlock, strikes: u32) -> LinkResult {
+    match last_hash {
+        Some(h) if fetched.parent_hash != h => {
+            let strikes = strikes + 1;
+            if strikes >= LINK_MAX_STRIKES {
+                LinkResult::Integrity(strikes)
+            } else {
+                LinkResult::Retry(strikes)
+            }
+        }
+        _ => LinkResult::Link,
+    }
+}
+
 /// After how many **consecutive dark** reconcile checkpoints (`reconcile`
 /// attempted ≥1 comparison and every attempt failed) to escalate to a
 /// `DEGRADED` log line (ADR-0053; formerly `CRITICAL`) — without halting
@@ -1712,6 +1754,12 @@ async fn follow_loop(
     // see `NodeState::answer_compute_totals`'s own docs) regardless of
     // whether `--block-metrics-csv` is set.
     let mut prev_answer_totals: Option<(u64, f64)> = None;
+    // Hash of the last block this run applied (ADR-0058). Starts `None`
+    // and is lost on restart, so the first block after a (re)start is not
+    // linked to anything. `link_strikes` is `(height, consecutive
+    // mismatches at that height)`.
+    let mut last_hash: Option<[u8; 32]> = None;
+    let mut link_strikes: (u64, u32) = (0, 0);
     loop {
         // Heartbeat (ADR-0053), first thing in every iteration — retries
         // included — so `GET /healthz` can tell a loop that is waiting on a
@@ -1784,10 +1832,53 @@ async fn follow_loop(
                 }
             };
             let feed_fetch_ms = fetch_t0.elapsed().as_secs_f64() * 1000.0;
+            // Never apply a block that does not link to the one before it
+            // (ADR-0058). `prefetch.fetch(n)` has already cleared block
+            // `n`'s slot, so the `continue` re-issues `block_update(n)`
+            // from the top of the endpoint chain: a mixed-endpoint or
+            // reorged-view mismatch heals on the retry.
+            let strikes = if link_strikes.0 == n {
+                link_strikes.1
+            } else {
+                0
+            };
+            match check_link(last_hash, &fetched, strikes) {
+                LinkResult::Link => {}
+                LinkResult::Retry(k) => {
+                    link_strikes = (n, k);
+                    logln!(
+                        "risepir-rpc mainnet: follow: block {n} does not link to block {last}: \
+                         parentHash 0x{} != applied hash 0x{} (mismatch {k} of {LINK_MAX_STRIKES}); \
+                         refetching",
+                        hex32(&fetched.parent_hash),
+                        hex32(&last_hash.unwrap_or_default()),
+                    );
+                    tokio::time::sleep(RETRY_INTERVAL).await;
+                    continue; // same n, fresh fetch
+                }
+                LinkResult::Integrity(k) => {
+                    stop_following(
+                        &node,
+                        cfg.saver.as_deref(),
+                        StopKind::Integrity,
+                        &format!(
+                            "block {n} failed to link to the applied block {last} {k} times in a row \
+                             (parentHash 0x{} != applied hash 0x{}): block {last} or block {n} is not \
+                             canonical and the follow loop cannot tell which",
+                            hex32(&fetched.parent_hash),
+                            hex32(&last_hash.unwrap_or_default()),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            }
             let FetchedBlock {
                 mut update,
                 changed,
                 credited,
+                hash: fetched_hash,
+                parent_hash: _,
             } = fetched;
             // Defence in depth, not a fix: `BlockPrefetch::fetch(n)`
             // returns block `n`'s own task or nothing, so this cannot
@@ -1924,6 +2015,8 @@ async fn follow_loop(
                 quarantine_added,
             } = outcome;
             last = n;
+            last_hash = Some(fetched_hash);
+            link_strikes = (0, 0);
             // Keys the apply could not place or identify (ADR-0056): the
             // block applied without them. Every insertion is an
             // operator-visible attack/capacity signal.
@@ -3334,6 +3427,77 @@ mod tests {
         ] {
             assert_eq!(classify_apply_error(&e), StopKind::Dead, "{e}");
         }
+    }
+
+    // ── parent-hash linkage (ADR-0058) ──────────────────────────────────
+
+    fn fetched_with_parent(parent: u8) -> FetchedBlock {
+        FetchedBlock {
+            update: risepir_proto::BlockUpdate {
+                block: 2,
+                changes: Vec::new(),
+                credits: Vec::new(),
+            },
+            changed: Vec::new(),
+            credited: Vec::new(),
+            hash: [0xee; 32],
+            parent_hash: [parent; 32],
+        }
+    }
+
+    #[test]
+    fn first_block_after_start_is_not_linked_to_anything() {
+        assert_eq!(
+            check_link(None, &fetched_with_parent(0x99), 0),
+            LinkResult::Link
+        );
+    }
+
+    #[test]
+    fn matching_parent_hash_links() {
+        assert_eq!(
+            check_link(Some([0x11; 32]), &fetched_with_parent(0x11), 0),
+            LinkResult::Link
+        );
+        // Strikes from an earlier attempt do not matter once it links.
+        assert_eq!(
+            check_link(Some([0x11; 32]), &fetched_with_parent(0x11), 2),
+            LinkResult::Link
+        );
+    }
+
+    #[test]
+    fn mismatching_parent_hash_is_retried_and_counted() {
+        assert_eq!(
+            check_link(Some([0x11; 32]), &fetched_with_parent(0x22), 0),
+            LinkResult::Retry(1)
+        );
+        assert_eq!(
+            check_link(Some([0x11; 32]), &fetched_with_parent(0x22), 1),
+            LinkResult::Retry(2)
+        );
+    }
+
+    #[test]
+    fn three_consecutive_mismatches_end_in_an_integrity_stop() {
+        let f = fetched_with_parent(0x22);
+        let mut strikes = 0;
+        let mut results = Vec::new();
+        for _ in 0..LINK_MAX_STRIKES {
+            let r = check_link(Some([0x11; 32]), &f, strikes);
+            if let LinkResult::Retry(k) = r {
+                strikes = k;
+            }
+            results.push(r);
+        }
+        assert_eq!(
+            results,
+            vec![
+                LinkResult::Retry(1),
+                LinkResult::Retry(2),
+                LinkResult::Integrity(3)
+            ]
+        );
     }
 
     #[tokio::test]

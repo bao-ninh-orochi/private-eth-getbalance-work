@@ -4376,3 +4376,26 @@ The hard constraint: PIR hides which key a client asks about, so the server cann
 **Not covered:** the `--proxy-upstream` client in `private_eth.rs` has the same gap and is hardened separately (#73).
 
 **Status:** implemented for #62.
+
+
+### ADR-0058 — Bind feed responses to the block they describe **[NEW]**
+
+**Context:** issue #61. For each block the feed made two calls to one endpoint, `eth_getBlockByNumber(n, false)` and `debug_traceBlockByNumber(n)`, and read almost nothing of the first: only `withdrawals`. The body's `number`, `hash`, `parentHash` and `transactions` were fetched and thrown away. Nothing tied the trace to the body or to height `n`. A provider that answered `[]` for a non-empty block, answered with another block's trace or body, or (through the endpoint fallback chain) served the body from one endpoint's view and the trace from another's, produced a well-formed wrong update that was applied. A missing `withdrawals` field was read as "no withdrawals", so a feed could drop every credit of a block by omitting one field. Consecutive blocks were never checked to chain. The only defence was the sampled reconcile (ADR-0027, 8 accounts per 30 blocks).
+
+**Chosen:** all of it inside the feed except the linkage, with no new request (the data is already in the body).
+- **`validate_block_binding(n, &body, &trace)`**, pure and unit-tested on canned JSON, run in `RpcFeed::block_update_on` before body or trace is used:
+  1. the body's `number` equals `n`;
+  2. the trace has exactly one entry per transaction in the body (`trace.len() == transactions.len()`, a hard error otherwise: this is the "no changes for a non-empty block" attack), and where an entry carries `txHash` it equals the body's hash at that index (case-insensitive). An absent `txHash` is tolerated because not every tracer emits it; the length check always applies;
+  3. `withdrawals` must be present from `SHANGHAI_BLOCK = 17_034_870` (mainnet Shanghai/Capella activation, EIP-4895). Before it the old "absent means none" reading stays. `credits_from_block` now takes `n` for this. The feed supports mainnet only (`expected_chain_id` is 1), so one constant suffices;
+  4. `hash` and `parentHash` are `0x` + exactly 64 hex digits (length checked before decoding), returned as `[u8; 32]` in the new `FetchedBlock::hash` / `parent_hash`.
+  Any failure is an ordinary feed error, so the endpoint chain moves to the next provider and the loop retries; nothing is applied.
+- **Parent-hash linkage in the follow loop** (`check_link` in `mainnet.rs`), not in the feed, because the prefetcher fetches ahead and cannot know block `n-1`'s hash. The loop keeps `last_hash`, set to the applied block's `hash` after each successful apply. Before applying block `n` with `Some(h)`, it requires `fetched.parent_hash == h`. A mismatch is logged, sleeps `RETRY_INTERVAL` and refetches `n` (the prefetch slot is cleared when `fetch(n)` returns, so the retry starts again from the top of the endpoint chain); the block is never applied. **Three consecutive mismatches for the same `n`** stop following as `StopKind::Integrity` (ADR-0054): either `n` or the already-applied `n-1` is not canonical, and the loop cannot tell which without an independent reference. The first block after a (re)start has no previous hash in memory and is **unchecked**; the reference cross-check (a later change) authenticates it at the next checkpoint.
+
+**What this buys, and what it does not.** It catches buggy, inconsistent and mixed-endpoint feeds, and empty or partial traces, deterministically on every block, at the cost of nothing extra on the wire. It does **not** stop a feed that lies consistently in the body and the trace: such a feed can invent `hash`, `parentHash`, transaction hashes and a trace of matching length, and its blocks chain to each other. Nothing in this ADR authenticates a hash against anyone independent. Only the reference cross-check (comparing the feed's `hash`, `parentHash`, transaction list and withdrawals with an independent operator's at checkpoints) and the sampled reconcile (ADR-0027) bound that, probabilistically per checkpoint. Checking that every transaction sender appears in the change set is likewise left to that later reference-side change.
+
+**Rejected:**
+- **Recomputing the block hash from the JSON header** (RLP-encode, keccak): it needs fork-dependent field sets (London base fee, Shanghai `withdrawalsRoot`, Cancun blob fields and `parentBeaconBlockRoot`, Prague `requestsHash`, ...) that change every fork, and still does not bind the trace to the header. High upkeep for no more security than comparing with an independent operator.
+- **Halting on the first linkage mismatch:** a single mixed-endpoint or stale answer is routine on a fallback chain and heals on the refetch; a halt costs a re-bootstrap (hours at complete-set scale).
+- **Tolerating a missing `withdrawals` field after Shanghai:** the field is mandatory in every post-Shanghai block, so its absence is the feed being wrong, not the block being empty.
+
+**Status:** implemented for #61 (feed side). The `--ignored` live gate (`cargo test -p risepir-feed --release -- --ignored`) now also asserts that the reported `hash` and `parent_hash` equal an independent provider's for the same block.

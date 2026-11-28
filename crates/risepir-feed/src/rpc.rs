@@ -26,6 +26,13 @@
 //!   [`BlockUpdate::credits`] that `apply_block` resolves against the
 //!   store's own verified prior (ADR-0018).
 //!
+//! # Block binding (ADR-0058)
+//!
+//! Body and trace are bound to height `n` and to each other before either
+//! is used — see [`validate_block_binding`]. That catches an inconsistent
+//! or partial feed; it cannot catch one that lies consistently in both,
+//! which only an independent operator can (the reconcile loop).
+//!
 //! # Trust posture
 //!
 //! The feed endpoint is trusted for *data* (it is the balance oracle by
@@ -45,6 +52,13 @@ use crate::FeedError;
 
 /// Wei per gwei — withdrawal `amount`s are gwei on the wire (EIP-4895).
 const WEI_PER_GWEI: u128 = 1_000_000_000;
+
+/// First Ethereum mainnet block that carries a `withdrawals` list: the
+/// Shanghai/Capella activation (EIP-4895), block 17,034,870 (2023-04-12).
+/// From here on a block body without `withdrawals` is malformed, not
+/// "pre-Shanghai" — the feed supports mainnet only (`expected_chain_id`
+/// is 1), so one constant is enough.
+pub const SHANGHAI_BLOCK: u64 = 17_034_870;
 
 /// A 20-byte Ethereum address (pre-keccak — [`BlockUpdate`] carries the
 /// hashed form; reconciliation needs the raw address to ask a reference
@@ -603,7 +617,6 @@ impl RpcFeed {
                 detail: format!("block {n} not available on this endpoint"),
             });
         }
-        let credited = credits_from_block(&block)?;
 
         let trace = rpc
             .call(
@@ -611,6 +624,11 @@ impl RpcFeed {
                 json!([hex_n, {"tracer": "prestateTracer", "tracerConfig": {"diffMode": true}}]),
             )
             .await?;
+        // Bind body and trace to block `n` and to each other before
+        // either is used (ADR-0058): a failure here is an ordinary feed
+        // failure, so the endpoint chain moves on to the next provider.
+        let binding = validate_block_binding(n, &block, &trace)?;
+        let credited = credits_from_block(n, &block)?;
         let changed = changes_from_trace(&trace)?;
 
         let changes = changed.iter().map(|(a, b)| (keccak256(a), *b)).collect();
@@ -623,6 +641,8 @@ impl RpcFeed {
             },
             changed,
             credited,
+            hash: binding.hash,
+            parent_hash: binding.parent_hash,
         })
     }
 }
@@ -640,6 +660,121 @@ pub struct FetchedBlock {
     /// Raw `(address, amount_wei)` per withdrawal, block order, duplicates
     /// kept.
     pub credited: Vec<(Address, Balance)>,
+    /// The block's own hash, as the feed's block body claims it. Checked
+    /// only for shape here; the follow loop links it to the next block's
+    /// `parent_hash` (ADR-0058).
+    pub hash: [u8; 32],
+    /// The parent hash the block body claims (shape-checked, as `hash`).
+    pub parent_hash: [u8; 32],
+}
+
+/// What [`validate_block_binding`] extracts from a body it accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockBinding {
+    /// The block's own `hash`.
+    pub hash: [u8; 32],
+    /// The block's `parentHash`.
+    pub parent_hash: [u8; 32],
+}
+
+/// Checks that the `eth_getBlockByNumber(n, false)` body and the
+/// `debug_traceBlockByNumber(n)` result both describe block `n` and agree
+/// with each other (ADR-0058), without any I/O:
+///
+/// 1. the body's `number` is `n` (not another block's body);
+/// 2. the trace has exactly one entry per transaction in the body, and
+///    where an entry carries `txHash` it equals the body's hash at that
+///    index (case-insensitive; an absent `txHash` is tolerated, the length
+///    check is not) — this is what rejects "no changes" for a non-empty
+///    block;
+/// 3. `withdrawals` is present from [`SHANGHAI_BLOCK`] on;
+/// 4. `hash` and `parentHash` are well-formed 32-byte hex.
+///
+/// It does **not** prove the body is the canonical block `n` — a feed
+/// that lies consistently in body and trace passes; see ADR-0058.
+pub fn validate_block_binding(
+    n: u64,
+    block: &Value,
+    trace: &Value,
+) -> Result<BlockBinding, FeedError> {
+    const M: &str = "eth_getBlockByNumber";
+    let rpc_err = |detail: String| FeedError::Rpc {
+        method: M.to_string(),
+        detail,
+    };
+
+    let number = block
+        .get("number")
+        .and_then(Value::as_str)
+        .ok_or_else(|| parse_err(M, "missing number"))?;
+    let number = parse_hex_u128(number).map_err(|e| parse_err(M, &e))?;
+    if number != u128::from(n) {
+        return Err(rpc_err(format!(
+            "block body is for height {number}, asked for {n}"
+        )));
+    }
+
+    let txs = block
+        .get("transactions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| parse_err(M, "missing transactions array"))?;
+    let traced = trace
+        .as_array()
+        .ok_or_else(|| parse_err("debug_traceBlockByNumber", "result is not an array"))?;
+    if traced.len() != txs.len() {
+        return Err(rpc_err(format!(
+            "block {n} has {} transaction(s) but the trace has {} entr{}",
+            txs.len(),
+            traced.len(),
+            if traced.len() == 1 { "y" } else { "ies" }
+        )));
+    }
+    for (i, (tx, entry)) in txs.iter().zip(traced).enumerate() {
+        let Some(claimed) = entry.get("txHash") else {
+            continue; // not every tracer emits it; the length check above still applies
+        };
+        let body_hash = tx
+            .as_str()
+            .ok_or_else(|| parse_err(M, &format!("transactions[{i}] is not a hash string")))?;
+        let same = claimed
+            .as_str()
+            .is_some_and(|c| c.eq_ignore_ascii_case(body_hash));
+        if !same {
+            return Err(rpc_err(format!(
+                "trace entry {i} is for transaction {claimed}, block {n} has {body_hash} there"
+            )));
+        }
+    }
+
+    require_withdrawals(n, block)?;
+
+    let hash_field = |name: &str| -> Result<[u8; 32], FeedError> {
+        let s = block
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or_else(|| parse_err(M, &format!("missing {name}")))?;
+        parse_hash32(s)
+            .ok_or_else(|| parse_err(M, &format!("{name} is not 0x + 64 hex digits: {s:.80?}")))
+    };
+    Ok(BlockBinding {
+        hash: hash_field("hash")?,
+        parent_hash: hash_field("parentHash")?,
+    })
+}
+
+/// From [`SHANGHAI_BLOCK`] on, a body without `withdrawals` is an error:
+/// treating it as "no withdrawals" would let a feed drop every credit of
+/// the block unnoticed (ADR-0058).
+fn require_withdrawals(n: u64, block: &Value) -> Result<(), FeedError> {
+    if n >= SHANGHAI_BLOCK && block.get("withdrawals").is_none() {
+        return Err(parse_err(
+            "eth_getBlockByNumber",
+            &format!(
+                "block {n} is post-Shanghai (>= {SHANGHAI_BLOCK}) but has no withdrawals field"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 // ─── Pure parsers (unit-tested on canned fixtures; no I/O) ──────────────
@@ -709,9 +844,11 @@ pub fn changes_from_trace(trace: &Value) -> Result<Vec<(Address, Balance)>, Feed
 
 /// Extracts EIP-4895 withdrawal credits from a block body:
 /// `(recipient, amount_wei)` per entry, in block order, duplicates kept
-/// (they accumulate in `apply_block`). Pre-Shanghai blocks (no
-/// `withdrawals` field) yield an empty list.
-pub fn credits_from_block(block: &Value) -> Result<Vec<(Address, Balance)>, FeedError> {
+/// (they accumulate in `apply_block`). Blocks before [`SHANGHAI_BLOCK`]
+/// (no `withdrawals` field) yield an empty list; from `SHANGHAI_BLOCK` on
+/// a missing `withdrawals` is an error, never "none".
+pub fn credits_from_block(n: u64, block: &Value) -> Result<Vec<(Address, Balance)>, FeedError> {
+    require_withdrawals(n, block)?;
     let Some(withdrawals) = block.get("withdrawals") else {
         return Ok(Vec::new());
     };
@@ -862,6 +999,20 @@ fn parse_address(s: &str) -> Option<Address> {
         return None;
     }
     let mut out = [0u8; 20];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// `0x` + exactly 64 hex digits (either case) → 32 bytes. The length is
+/// checked before anything is decoded.
+fn parse_hash32(s: &str) -> Option<[u8; 32]> {
+    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
     for (i, byte) in out.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
     }
@@ -1037,7 +1188,7 @@ mod tests {
                 {"address": a_hex(0x22), "amount": "0x0"},
             ]
         });
-        let credits = credits_from_block(&block).unwrap();
+        let credits = credits_from_block(1, &block).unwrap();
         assert_eq!(
             credits,
             vec![
@@ -1051,7 +1202,25 @@ mod tests {
     #[test]
     fn pre_shanghai_block_without_withdrawals_is_empty() {
         assert_eq!(
-            credits_from_block(&serde_json::json!({"number": "0x1"})).unwrap(),
+            credits_from_block(1, &serde_json::json!({"number": "0x1"})).unwrap(),
+            vec![]
+        );
+        assert_eq!(
+            credits_from_block(SHANGHAI_BLOCK - 1, &serde_json::json!({})).unwrap(),
+            vec![],
+            "the last pre-Shanghai block has no withdrawals field"
+        );
+    }
+
+    #[test]
+    fn post_shanghai_block_without_withdrawals_is_rejected() {
+        for n in [SHANGHAI_BLOCK, SHANGHAI_BLOCK + 1, 25_000_000] {
+            let err = credits_from_block(n, &serde_json::json!({"number": "0x1"})).unwrap_err();
+            assert!(err.to_string().contains("withdrawals"), "{err}");
+        }
+        // An explicitly empty list is a real (rare) post-Shanghai block.
+        assert_eq!(
+            credits_from_block(SHANGHAI_BLOCK, &serde_json::json!({"withdrawals": []})).unwrap(),
             vec![]
         );
     }
@@ -1065,9 +1234,162 @@ mod tests {
             serde_json::json!({"withdrawals": "nope"}),
         ] {
             assert!(
-                credits_from_block(&bad).is_err(),
+                credits_from_block(1, &bad).is_err(),
                 "accepted malformed block: {bad}"
             );
+        }
+    }
+
+    // ── validate_block_binding (ADR-0058) ──────────────────────────────
+
+    const H1: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    const H2: &str = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    const TX_A: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TX_B: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// A realistic `eth_getBlockByNumber(n, false)` body for a
+    /// pre-Shanghai height (no `withdrawals`), carrying `txs`.
+    fn body(n: u64, txs: &[&str]) -> Value {
+        serde_json::json!({
+            "number": format!("0x{n:x}"),
+            "hash": H1,
+            "parentHash": H2,
+            "transactions": txs,
+        })
+    }
+
+    /// One trace entry per tx hash, each with an empty-but-valid diff.
+    fn trace_for(txs: &[&str]) -> Value {
+        Value::Array(
+            txs.iter()
+                .map(|t| serde_json::json!({"txHash": t, "result": {"pre": {}, "post": {}}}))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn well_formed_block_binds_and_returns_both_hashes() {
+        let txs = [TX_A, TX_B];
+        let b = validate_block_binding(100, &body(100, &txs), &trace_for(&txs)).unwrap();
+        assert_eq!(b.hash, [0x11; 32]);
+        assert_eq!(b.parent_hash, [0x22; 32]);
+    }
+
+    #[test]
+    fn wrong_block_number_in_body_is_rejected() {
+        let txs = [TX_A];
+        let err = validate_block_binding(100, &body(101, &txs), &trace_for(&txs)).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("height 101") && msg.contains("asked for 100"),
+            "{msg}"
+        );
+        // Missing / malformed number is also refused.
+        let mut b = body(100, &txs);
+        b.as_object_mut().unwrap().remove("number");
+        assert!(validate_block_binding(100, &b, &trace_for(&txs)).is_err());
+        b["number"] = serde_json::json!("100");
+        assert!(validate_block_binding(100, &b, &trace_for(&txs)).is_err());
+    }
+
+    #[test]
+    fn trace_shorter_than_tx_count_is_rejected() {
+        let txs = [TX_A, TX_B];
+        let err = validate_block_binding(100, &body(100, &txs), &trace_for(&txs[..1])).unwrap_err();
+        assert!(err.to_string().contains("2 transaction(s)"), "{err}");
+    }
+
+    #[test]
+    fn trace_longer_than_tx_count_is_rejected() {
+        let txs = [TX_A];
+        let err =
+            validate_block_binding(100, &body(100, &txs), &trace_for(&[TX_A, TX_B])).unwrap_err();
+        assert!(err.to_string().contains("the trace has 2"), "{err}");
+    }
+
+    /// The exact attack of issue #61: a provider answers "no changes" for
+    /// a block that has transactions.
+    #[test]
+    fn empty_trace_for_nonempty_block_is_rejected() {
+        let txs = [TX_A, TX_B];
+        let err =
+            validate_block_binding(100, &body(100, &txs), &serde_json::json!([])).unwrap_err();
+        assert!(matches!(err, FeedError::Rpc { .. }), "{err}");
+        // ... while an empty trace for an empty block is the normal case.
+        assert!(validate_block_binding(100, &body(100, &[]), &serde_json::json!([])).is_ok());
+    }
+
+    #[test]
+    fn mismatched_txhash_at_index_is_rejected() {
+        let swapped = trace_for(&[TX_B, TX_A]);
+        let err = validate_block_binding(100, &body(100, &[TX_A, TX_B]), &swapped).unwrap_err();
+        assert!(err.to_string().contains("trace entry 0"), "{err}");
+        // A non-string txHash is a mismatch, not a skip.
+        let bad = serde_json::json!([{"txHash": 7, "result": {"pre": {}, "post": {}}}]);
+        assert!(validate_block_binding(100, &body(100, &[TX_A]), &bad).is_err());
+    }
+
+    #[test]
+    fn txhash_comparison_ignores_hex_case() {
+        let upper = format!("0x{}", "AA".repeat(32));
+        let b = validate_block_binding(100, &body(100, &[TX_A]), &trace_for(&[upper.as_str()]));
+        assert!(b.is_ok(), "{b:?}");
+    }
+
+    #[test]
+    fn missing_txhash_is_tolerated() {
+        let trace = serde_json::json!([
+            {"result": {"pre": {}, "post": {}}},
+            {"result": {"pre": {}, "post": {}}},
+        ]);
+        assert!(validate_block_binding(100, &body(100, &[TX_A, TX_B]), &trace).is_ok());
+        // ... but the length check still applies without txHash.
+        assert!(validate_block_binding(100, &body(100, &[TX_A, TX_B, TX_A]), &trace).is_err());
+    }
+
+    #[test]
+    fn post_shanghai_binding_requires_withdrawals_at_the_boundary() {
+        let txs = [TX_A];
+        let mut last_pre = body(SHANGHAI_BLOCK - 1, &txs);
+        assert!(
+            validate_block_binding(SHANGHAI_BLOCK - 1, &last_pre, &trace_for(&txs)).is_ok(),
+            "17_034_869 is pre-Shanghai: no withdrawals field is fine"
+        );
+        let first_post = body(SHANGHAI_BLOCK, &txs);
+        let err =
+            validate_block_binding(SHANGHAI_BLOCK, &first_post, &trace_for(&txs)).unwrap_err();
+        assert!(err.to_string().contains("withdrawals"), "{err}");
+        let mut with = first_post;
+        with["withdrawals"] = serde_json::json!([]);
+        assert!(validate_block_binding(SHANGHAI_BLOCK, &with, &trace_for(&txs)).is_ok());
+        // A stray withdrawals field pre-Shanghai is not an error here.
+        last_pre["withdrawals"] = serde_json::json!([]);
+        assert!(validate_block_binding(SHANGHAI_BLOCK - 1, &last_pre, &trace_for(&txs)).is_ok());
+    }
+
+    #[test]
+    fn malformed_hash_length_is_rejected() {
+        let txs = [TX_A];
+        let cases = [
+            "0x1111",                                                              // short
+            "0x11111111111111111111111111111111111111111111111111111111111111111", // 65 digits
+            "1111111111111111111111111111111111111111111111111111111111111111",    // no 0x
+            "0xzz11111111111111111111111111111111111111111111111111111111111111",  // non-hex
+        ];
+        for field in ["hash", "parentHash"] {
+            for bad in cases {
+                let mut b = body(100, &txs);
+                b[field] = serde_json::json!(bad);
+                assert!(
+                    validate_block_binding(100, &b, &trace_for(&txs)).is_err(),
+                    "accepted {field} = {bad}"
+                );
+            }
+            let mut b = body(100, &txs);
+            b.as_object_mut().unwrap().remove(field);
+            assert!(validate_block_binding(100, &b, &trace_for(&txs)).is_err());
+            b[field] = serde_json::json!(7);
+            assert!(validate_block_binding(100, &b, &trace_for(&txs)).is_err());
         }
     }
 
@@ -1643,9 +1965,37 @@ mod live_tests {
         let FetchedBlock {
             update,
             changed: raw_changes,
+            hash,
+            parent_hash,
             ..
         } = feed.block_update(n).await.expect("block_update");
         assert_eq!(update.block, n);
+
+        // ADR-0058: the block identity the feed reports must be the one an
+        // independent operator reports for the same height.
+        let reference_block = confirm
+            .call("eth_getBlockByNumber", json!([format!("0x{n:x}"), false]))
+            .await
+            .expect("confirm block body");
+        let ref_field = |name: &str| {
+            parse_hash32(
+                reference_block
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{CONFIRM_URL} block {n} has no {name}")),
+            )
+            .unwrap_or_else(|| panic!("{CONFIRM_URL} block {n}: malformed {name}"))
+        };
+        assert_eq!(
+            hash,
+            ref_field("hash"),
+            "block {n} hash disagrees with {CONFIRM_URL}"
+        );
+        assert_eq!(
+            parent_hash,
+            ref_field("parentHash"),
+            "block {n} parentHash disagrees with {CONFIRM_URL}"
+        );
         assert!(
             !update.changes.is_empty(),
             "block {n} was chosen for having >=1 transaction, and a block with >=1 \
@@ -1664,7 +2014,7 @@ mod live_tests {
                 .call("eth_getBlockByNumber", json!([format!("0x{n:x}"), false]))
                 .await
                 .expect("block body");
-            credits_from_block(&block)
+            credits_from_block(n, &block)
                 .expect("credits")
                 .into_iter()
                 .map(|(a, _)| a)

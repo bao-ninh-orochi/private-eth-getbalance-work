@@ -15,7 +15,9 @@ vulnerabilities**:
 - a malicious PIR operator can forge balances that pass every client check
   (threat model §4.2 — the stated trust assumption);
 - network-layer metadata (that you queried, when, from where) is not hidden
-  (§5), and the current deployment is plaintext HTTP;
+  (§5). The public deployment, <https://demo.risepir.org>, is HTTPS with
+  HSTS (ADR-0066); only a plaintext-HTTP deployment would widen the trust
+  assumption to an on-path attacker (§4.2);
 - feed poisoning is detected by sampled reconciliation with bounded lag, not
   prevented (§6);
 - volumetric denial of service is only partially mitigated (§3).
@@ -28,11 +30,13 @@ allocate unboundedly on attacker-controlled input.
 ## Reporting a vulnerability
 
 Please **do not open a public issue** for security-relevant findings.
-Instead, use one of:
 
-- GitHub's private vulnerability reporting on this repository
-  ("Report a vulnerability" under the Security tab), or
-- email the maintainer: <bao.ninh@orochi.network>.
+Email the maintainer: <bao.ninh@orochi.network>.
+
+GitHub's private vulnerability reporting ("Report a vulnerability" under the
+Security tab) is **not available** on this repository while it is private. It
+applies to a public repository once the feature is enabled in Settings, Code
+security; this file is updated when that happens.
 
 ## Supported versions
 

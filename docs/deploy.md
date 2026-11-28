@@ -1700,6 +1700,79 @@ curl -fsS https://<origin>/client.wasm | sha256sum    # must equal the recorded 
   follows the recipe above.
 - [ ] Set up commit-signature verification on each build host, as above.
 
+## 3.9 Repository protections (operator steps, ADR-0073, #79)
+
+None of these is a file in the repo; each is a setting on GitHub. State as of
+the day #79 was fixed: `bao-ninh-orochi/private-ETH-getBalance` is a **private
+personal** repository on the free plan, and GitHub Actions is **disabled** on it
+(the minutes quota). Until the steps below are done, the control is the
+convention: no direct pushes to `main`, no merge on red or pending checks, every
+change through a PR.
+
+- **Branch protection.** On a private personal repo this needs GitHub Pro; on
+  the free plan both classic rules and rulesets return HTTP 403. Once on Pro,
+  run it once, with the four required checks named exactly as the `name:` values
+  in `.github/workflows/ci.yml`:
+
+  ```sh
+  cat > protection.json <<'JSON'
+  {
+    "required_status_checks": {
+      "strict": true,
+      "contexts": [
+        "clippy + tests",
+        "conformance (byte-exact vs ground truth)",
+        "browser (wasm client + headless Chromium)",
+        "cargo-deny (advisories, licenses, sources)"
+      ]
+    },
+    "enforce_admins": false,
+    "required_pull_request_reviews": null,
+    "restrictions": null,
+    "allow_force_pushes": false,
+    "allow_deletions": false
+  }
+  JSON
+  gh api -X PUT repos/bao-ninh-orochi/private-ETH-getBalance/branches/main/protection \
+    --input protection.json
+  ```
+
+  `required_pull_request_reviews` is `null` because the owner self-merges;
+  `enforce_admins: false` leaves the owner able to merge a PR whose checks
+  are green and to recover from a broken `main`. The checks only exist as
+  contexts once the workflow has run, so re-enable Actions first. The public
+  upstream copy is a separate repository and needs the same rule.
+- **Re-enable Actions** when the quota resets: `gh workflow enable CI` and
+  `gh workflow enable nightly` (add `-R <owner>/<repo>` outside the checkout).
+  Until then the gates run locally (`CLAUDE.md`, "Build & test") and every merge is
+  preceded by `cargo deny check`.
+- **Dependabot alerts and security updates** need no Actions and no file; turn
+  them on:
+
+  ```sh
+  gh api -X PUT repos/bao-ninh-orochi/private-ETH-getBalance/vulnerability-alerts
+  gh api -X PUT repos/bao-ninh-orochi/private-ETH-getBalance/automated-security-fixes
+  ```
+- **Dependabot version updates** are configured by `.github/dependabot.yml`
+  (weekly, grouped, no auto-merge). They run on GitHub's own infrastructure,
+  and GitHub's documentation says that does not count against included Actions
+  minutes and is not stopped by disabling Actions on the repository. That is
+  **unverified under a billing lock**: after the file lands, confirm that the
+  first run appears under Insights, Dependency graph, Dependabot. While Actions
+  is off, the PRs Dependabot opens get no CI, so each one needs the local gates
+  and `cargo deny check` before it is merged.
+- **Secret scanning and push protection:** enable both in Settings, Code
+  security where the plan offers them (free for public repositories; a private
+  repository needs GitHub Secret Protection).
+- **Private vulnerability reporting** is unavailable on a private repository.
+  When the repository (or the public upstream copy where reports should land)
+  is public, enable it:
+  `gh api -X PUT repos/<owner>/<repo>/private-vulnerability-reporting`, then
+  update `SECURITY.md`.
+- **Advisories between PRs:** `nightly.yml` runs `cargo deny --locked check
+  advisories` every night once Actions is on. Until then, run it by hand
+  weekly.
+
 ## 4. Operational notes (the never-wrong-answer contract, operationally)
 
 - **`CRITICAL` in the log** (apply failure, reconcile mismatch or

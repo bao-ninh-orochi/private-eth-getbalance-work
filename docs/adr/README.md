@@ -4930,3 +4930,25 @@ So the lookup does the same single matvec as before and the gate costs about 40 
 **Operator.** Install the script, units and `alert.env` as in `docs/deploy.md`; re-merge the `OnFailure=` line when copying the unit over the live one; create the uptime monitor, the CloudWatch alarm and the Budget alarm.
 
 **Status:** implemented for #70 (repo side: script, units, docs); the host install and the external alarms are operator steps.
+
+### ADR-0073 — Dependabot and a scheduled advisory check surface dependency risk between PRs **[NEW]**
+
+**Context:** issue #79. `cargo deny` ran only on push and PR, so a new RustSec advisory against a locked dependency stayed invisible until the next PR touched CI, and nothing proposed dependency updates at all. `main` has no server-side protection (a private personal repository needs GitHub Pro for both branch protection and rulesets), `SECURITY.md` named a reporting channel that does not exist on a private repository, and it still called the deployment plaintext HTTP.
+
+**Chosen.**
+1. **`.github/dependabot.yml`**: weekly `cargo` updates for the root workspace (at most 3 open PRs) and for `fuzz/`, which has its own workspace and `Cargo.lock` (1), and weekly `github-actions` updates (2). Patch and minor bumps are grouped into one PR per ecosystem; majors stay separate. Commit prefixes `deps` and `ci` match the repo's conventional-commit style. No auto-merge: a bump is a PR that gets the same gates as any change. The SHA-pinned actions keep their pins; Dependabot rewrites the SHA and the `# vX.Y.Z` comment together.
+2. **A scheduled `advisories` job in `nightly.yml`**: `cargo deny --locked check advisories`, the same SHA-pinned `taiki-e/install-action` as the CI deny job, judging the lockfile as committed (#65). It carries the nightly's existing `if:` so it runs where the schedule runs (ADR-0051).
+3. **`SECURITY.md`** states HTTPS (HSTS, ADR-0066) instead of plaintext HTTP and names email as the one working private channel; private vulnerability reporting is described as available only once the repository is public and the feature is on. The wider overstated-claims pass is #80.
+4. **`docs/deploy.md` §3.9** records the operator steps that cannot live in the repo: the exact branch-protection command with the four required check names, re-enabling Actions, Dependabot alerts and security updates, secret scanning, and private vulnerability reporting.
+
+**Rejected.**
+- **Auto-merging Dependabot PRs.** With Actions off there is no CI on them, and even with it a dependency bump deserves a read of its diff.
+- **Letting Dependabot propose the IKPIR git dependency or the Rust toolchain.** The IKPIR tag is a deliberate pin (ADR-0045) and the toolchain pin is toolchain-sensitive; both stay manual changes.
+- **A `pull_request`-only advisory check.** It is what already existed, and it is silent exactly when nobody is changing dependencies.
+- **Inventing a security mailbox.** The maintainer address already in `SECURITY.md` is kept.
+
+**Consequences.** No Rust, wire or state change. Nothing here is enforced until the operator steps run: branch protection needs GitHub Pro, and the nightly advisory job needs Actions enabled. Dependabot's runner uses its own Rust version, not the 1.96.0 pin, so a crate requiring a newer one shows up as a failed PR rather than a silent break. The Dependabot-minutes behaviour under a billing lock is unverified.
+
+**Operator.** The steps in `docs/deploy.md` §3.9; confirm the first Dependabot run.
+
+**Status:** implemented for #79 (repo side: config, workflow job, SECURITY.md, runbook); the GitHub-side settings are operator steps.

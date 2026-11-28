@@ -37,7 +37,9 @@ ikpir-common     = { workspace = true, default-features = false }
 segmented-cuckoo = { workspace = true }
 
 # Reached only through `rand`, under the LWE secret sampling. Named here
-# because this crate is what supplies its `custom` backend.
+# because this crate is what supplies its `custom` backend. It must stay on
+# the same major version as the getrandom under ikpir-common's `rand` (0.3
+# for rand 0.9), which is why `.github/dependabot.yml` ignores getrandom >= 0.4.
 getrandom = "0.3"
 
 [dev-dependencies]

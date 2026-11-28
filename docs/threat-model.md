@@ -283,7 +283,9 @@ indistinguishable from "checked and exact": both logged nothing and both
 reported success. `GET /healthz` now reports the reconcile check's own health
 (configured or not, last checkpoint, last *successful* checkpoint, running
 totals, consecutive dark checkpoints), a dark checkpoint always logs a
-warning, and a prolonged dark streak escalates to `CRITICAL` without halting
+warning, and a prolonged dark streak escalates to a `DEGRADED` log line
+(and `degraded=` on `/healthz`; ADR-0053 — `CRITICAL` is now reserved for
+what stops following, and a halt turns `/healthz` into a `503`) without halting
 — halting the follow loop because a third party is unreachable would convert
 that party's outage into this deployment's, for zero additional wrong-answer
 prevention. A value mismatch still halts, unconditionally, exactly as above.

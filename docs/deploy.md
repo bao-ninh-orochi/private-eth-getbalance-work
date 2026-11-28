@@ -727,9 +727,18 @@ wait-for-`state saved; exiting` recipe with no wrapper shell to mis-signal.
 Edit the `User=`/path lines to the VM login, `cp` to `/etc/systemd/system/`,
 `systemctl enable --now risepir`; logs via `journalctl -u risepir -f`. The
 tmux recipe stays valid for throwaway runs; anything that should outlive a
-reboot belongs under the unit. A liveness probe is served at
-`GET /healthz` on `:8645` (`ok <head-block>` — a stalling number is the
-block-lag signal).
+reboot belongs under the unit. A health probe is served at
+`GET /healthz` on `:8645`: `200` with first line `ok <head-block>` when
+healthy, **`503`** with first line `unhealthy <reason> <head-block>` when the
+follow loop has stopped, died, or stalled (ADR-0053; the full contract is in
+§4). The follow loop is supervised *inside* the process: when it stops — an
+`apply_block` failure, a reconcile mismatch, a panic — the process
+deliberately **stays up** and reports it, rather than exiting. `Restart=`
+would otherwise loop a state load (about 77 minutes on the deployed host) for
+a failure the restart cannot fix, and would burn the start limit; staying up
+keeps `GET /healthz` and `GET /metrics` readable. So "the unit is `active`"
+no longer means "following": point the external probe at `GET /healthz` and
+alert on a non-`200` (or on the host being unreachable).
 
 **State-file backup & restore (drill it once before trusting it):** the
 state file is atomic-by-rename and, as of `RPST2`, carries a whole-file
@@ -1042,10 +1051,30 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
 
 ## 4. Operational notes (the never-wrong-answer contract, operationally)
 
-- **`CRITICAL` in the log** (apply failure, reconcile mismatch, corrupt store):
-  following has stopped; serving continues at the last applied block. Fix =
-  re-bootstrap from a fresh snapshot (delete/replace the state file). Never
-  restart-and-hope into a drifted state.
+- **`CRITICAL` in the log** (apply failure, reconcile mismatch or
+  verified-read error, corrupt store, a panicked follow task): following has
+  stopped, and `GET /healthz` is `503` with `follow_exit_kind` and
+  `follow_exit_reason` saying which. `CRITICAL` is reserved for exactly the
+  things that stop following, stop answering, or detect corruption (ADR-0053),
+  so alerting on a `CRITICAL` line is (nearly) free of false positives. What
+  it means depends on the kind:
+  - `follow_exit_kind=dead` — the store is consistent at its head (an
+    `apply_block` failure such as a full table is all-or-nothing and changed
+    nothing). It keeps answering at that block, increasingly stale. Fix =
+    re-bootstrap from a fresh snapshot (delete/replace the state file).
+  - `follow_exit_kind=integrity` — state already applied may be wrong (a
+    reconcile mismatch, a corrupt stored value, a panicked follow task, a
+    prefetch block-number inconsistency). Fix = re-bootstrap; do not trust
+    the store, and never restart-and-hope into a drifted state. (A
+    follow-up change makes the server stop answering in this case; today it
+    still answers.)
+- **`DEGRADED` in the log** (ADR-0053) is the reconcile backstop being dark
+  for a long streak — a safety net is down, following and answering
+  continue. It was `CRITICAL` before ADR-0053, which is why the live log held
+  hundreds of benign `CRITICAL` lines from every catch-up. A streak made only
+  of catch-up *deferrals* (the deployment is further behind `finalized` than
+  the keyless reference provider serves) now logs one `INFO` line and is not
+  repeated. Grep `CRITICAL` to page; grep `DEGRADED` to look.
 - **`GET /healthz` now also reports the reconcile check's own health**
   (ADR-0027) — watch it, because the check can go completely dark (the
   independent provider refusing every fetch) without a single mismatch ever
@@ -1062,14 +1091,53 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   reconcile_checkpoints_total=231
   reconcile_consecutive_dark=0
   reconcile_halted=0
+  ...
+  follow_configured=1
+  follow_alive=1
+  follow_last_tick_unix=1785079806
+  follow_last_poll_unix=1785079806
+  follow_last_apply_unix=1785079800
+  follow_exit_kind=none
+  follow_exit_reason=none
+  degraded=none
   ```
-  The first line is always exactly `ok <head>`, unchanged; everything below
-  it is additive `key=value` lines. The signal to watch is a climbing
+  The first line is `ok <head>` whenever the deployment is healthy, unchanged;
+  everything below it is additive `key=value` lines, every one always
+  present. The signal to watch for the reconcile check is a climbing
   `reconcile_consecutive_dark` alongside a `reconcile_last_success_unix` that
-  stops advancing — the log itself already escalates to `CRITICAL` at 20
-  consecutive dark checkpoints (~2h, `mainnet.rs`'s
-  `DARK_ESCALATION_THRESHOLD`), so this need not be polled continuously, but
-  a dashboard on these fields catches it sooner.
+  stops advancing — the log itself escalates at 20 consecutive dark
+  checkpoints (~2h, `DARK_ESCALATION_THRESHOLD`) with a `DEGRADED` line, so
+  this need not be polled continuously, but a dashboard on these fields
+  catches it sooner.
+- **`GET /healthz` is a tri-state probe (ADR-0053).** Alert on the status
+  code, not the body:
+  - **`200`, first line `ok <head>`** — healthy. The `degraded=` line may
+    still name something to look at without failing the probe:
+    `reconcile_dark` (a dark streak of failed fetches at the escalation
+    threshold), `reconcile_catchup` (the streak is only catch-up deferrals),
+    `journal_broken`, `reconcile_not_configured` (a follow deployment run
+    with `--reconcile-every 0`). `degraded=none` otherwise.
+  - **`503`, first line `unhealthy <reason>[,<reason>…] <head>`** — any of:
+    `reconcile_halted` (a reconcile mismatch or verified-read error);
+    `follow_stopped_dead` / `follow_stopped_integrity` (the loop stopped, see
+    `follow_exit_kind` / `follow_exit_reason` and the `CRITICAL` bullet above);
+    `follow_not_alive` (the loop ended or panicked); `apply_stalled` (behind
+    `finalized`, and no block applied for 900 s); `finalized_poll_stale` (caught
+    up, and no successful `finalized` poll for 900 s). A request that cannot
+    take the store's read lock in time also fails (the existing request
+    timeout).
+  - It is deliberately **not lag-based**: a legitimate catch-up, hours behind
+    `finalized` but applying blocks all the while, stays `200`. Alert on lag
+    from `GET /metrics` instead (`risepir_block_lag` high for a long time and
+    not shortly after a start). The 900 s windows sit above the 2-3 minute
+    inline state saves; a fresh process is measured from its own start until
+    its first poll/apply, so it is not born unhealthy.
+  - `mock` / `demo` run no follow loop, so every follow check is skipped:
+    `follow_configured=0`, `GET /healthz` stays `200`.
+  - `GET /metrics` mirrors this: `risepir_follow_configured`,
+    `risepir_follow_alive`, `risepir_follow_last_apply_unix`,
+    `risepir_follow_last_poll_unix`, and `risepir_healthy` (1 exactly when
+    `/healthz` would answer `200`).
 - **`GET /metrics` and `GET /status` (ADR-0039)** answer "is the follow loop
   behind, and by how much" without SSH-ing in and tailing a log — the gap
   that took 35 minutes to close by hand on 2026-07-28. `/metrics` is
@@ -1678,7 +1746,9 @@ forbidden to offer, demonstrated live again on the new geometry.
 **The in-loop backstop returned the moment it could**:
 `reconcile at block 25626210: 8 account(s) exact vs independent provider`. It
 had been dark for **432 consecutive checkpoints**, and ADR-0027 escalated that
-from `WARNING` to **21 `CRITICAL` lines** on the way — which is the point of
+from `WARNING` to **21 `CRITICAL` lines** on the way (since ADR-0053 that
+escalation logs `DEGRADED`, or one `INFO` line for a pure catch-up, and
+`CRITICAL` is reserved for what stops following) — which is the point of
 that ADR: §5.3's run produced 685 silent fetch failures and read as clean.
 Across the entire run: **zero balance mismatches, zero halts.** Every one of
 those 21 `CRITICAL`s is about the *checker* being unavailable, never about an
@@ -1979,7 +2049,7 @@ mattered.
 reconcile 8/8 exact per checkpoint with `risepir_reconcile_consecutive_dark` 0
 and zero mismatches ever, 47 saves and `risepir_state_save_failures_total` 0.
 The 21 `CRITICAL` lines in the log are all §5.4's catch-up dark-reconcile
-window, long since recovered.
+window, long since recovered (a build with ADR-0053 logs that as `DEGRADED`/`INFO`).
 
 **(1) Eight front-end routes were served outside the metrics layer.**
 `Router::layer` wraps only the routes registered *before* it is called, and
@@ -2590,7 +2660,8 @@ no net gain over depth 4 — exactly the risk the prefetch PR's review had
 flagged — so the catch-up ran at **`--prefetch 4`** for the remainder
 (switched to depth 8 at 19:15 UTC, back to depth 4 at 19:40 UTC). While
 deep in catch-up, `GET /healthz`'s reconcile fields sat dark long enough to
-repeatedly hit ADR-0027's `CRITICAL` escalation — expected during a deep
+repeatedly hit ADR-0027's escalation (then logged `CRITICAL`, now
+`DEGRADED`/`INFO`, ADR-0053) — expected during a deep
 catch-up (the loop never halts on it), not a regression; reconcile is not
 treated as verified until it is seen green with the deployment at the head.
 

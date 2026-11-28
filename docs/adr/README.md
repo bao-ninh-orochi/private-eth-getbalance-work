@@ -901,7 +901,7 @@ default (`--journal-restore` off, `--save-interval` unchanged) is
 byte-for-byte today's behavior plus a sidecar file and a report line, which
 is the point — the feature must be free to ignore before it is trusted to
 lean on.
-### ADR-0027 — Make the reconcile check's own health observable; escalate on prolonged darkness, never halt on it **[NEW]**
+### ADR-0027 — Make the reconcile check's own health observable; escalate on prolonged darkness, never halt on it **[NEW]** **[AMENDED IN PART by ADR-0053 — the prolonged-dark escalation logs `DEGRADED` (or one `INFO` line for a pure catch-up), not `CRITICAL`, and a reconcile halt turns `/healthz` into a `503`; everything else stands]**
 
 **Chosen:** track the cross-provider reconciliation check's own health —
 `ReconcileHealth` on `risepir-http`'s `NodeState`, guarded by its own
@@ -4222,3 +4222,32 @@ from either side.
 - **Snapshotting the touched slots.** It needs the touched-slot set first, which is the undo log, so it is the same mechanism with more code.
 
 **Status:** implemented for #57.
+
+### ADR-0053 — A supervised follow loop and a tri-state /healthz **[NEW]**
+
+**Context:** issue #70. `GET /healthz` returned `200` whatever the follow loop was doing. The loop itself was a detached `tokio::spawn` whose `JoinHandle` was dropped, and five `return` sites ended it silently (a prefetch block-number mismatch, two verified reads, a failed `apply_block`, a reconcile halt). Only the last one set any flag. A panic ended following with nothing recorded at all. The live log also held 295 `CRITICAL` lines, nearly all the benign reconcile dark/deferred streak of a catch-up, so a real `CRITICAL` was easy to miss.
+
+**Chosen:**
+- Every way out of the loop goes through one `stop_following(node, kind, msg)`, which logs the `CRITICAL`, records the kind and reason on `NodeState`, and clears `follow_alive`. `StopKind::Integrity` means state already applied may be wrong (reconcile mismatch or verified-read error, `CorruptStoredValue`, prefetch block-number inconsistency, a panicked follow task). `StopKind::Dead` means the store is known consistent at its head: any other `apply_block` error, since ADR-0052 makes a rejected block change nothing. The messages say which; an integrity stop no longer claims that serving "stays at the last good block", which was false because the block that failed the check is the one already applied.
+- The `JoinHandle` is kept and a small supervisor task awaits it. A normal return with no recorded reason is recorded as `Dead` ("follow loop returned unexpectedly"); a panic is `Integrity` (it can land mid-apply, so the store is unknown); a cancellation at shutdown records nothing. No `catch_unwind`.
+- The loop publishes a heartbeat in `NodeState`: a tick at the top of every iteration, retries included, and the time of the last applied block and of the last successful `finalized` poll.
+- `/healthz` is tri-state. **`200`**, first line `ok <head>` exactly as before, when healthy. **`200` with a `degraded=` line** for a reconcile dark streak at the existing escalation threshold, a broken journal, or reconcile switched off on a follow deployment. **`503`**, first line `unhealthy <reasons> <head>`, for a reconcile halt, a recorded stop of either kind, a follow loop that is not alive, no block applied for 900 s while behind `finalized`, or (caught up) no successful `finalized` poll for 900 s. A fresh process is measured from its own start until its first apply or poll. Deployments with no follow loop (`mock`, `demo`) skip every follow check. `/metrics` gains `risepir_follow_alive`, `risepir_follow_last_apply_unix`, `risepir_follow_last_poll_unix`, `risepir_follow_configured` and `risepir_healthy`.
+- `CRITICAL` is reserved for what stops following, stops answering, or detects corruption. The reconcile dark/deferred escalation logs `DEGRADED`; a streak made only of catch-up deferrals logs a single `INFO` line and is not repeated.
+
+**Why not lag-based:** a legitimate catch-up (a re-bootstrap, or a long outage) is hours behind `finalized` and applies roughly a block a second the whole time. Failing `/healthz` on lag would page on every restart. The apply-stall check measures progress, not distance, so a catch-up stays `200`. The `finalized` poll check is judged only once the head has caught up to the last `finalized` seen, because a replay applies blocks for hours without polling again. Lag stays a `/metrics` alert (`risepir_block_lag`).
+
+**Why stay up rather than exit on a stop:** a stopped loop leaves `/healthz` and `/metrics` as the only way to see why. Exiting would also feed `Restart=on-failure` and the start limit with a failure a restart cannot fix, and every restart repeats a state load of about 77 minutes on the deployed host. The listener-crash path still exits, which is right there: a dead listener with a live process is a silent outage.
+
+**Consequences:**
+- A `503` now appears where `200` used to. A monitor that read only the first line of a healthy response is unaffected; one that checked the status code now sees the stop. `mock` stays `200`, which the browser gate relies on.
+- `reconcile_halted` flips the status to `503`, so the existing `healthz_reports_halted_after_a_mismatch` test now expects it.
+- The service still answers after an integrity stop. Refusing to answer, a persisted halt marker, and gating the saver on it are a separate change (issue #56).
+- An external probe is still needed for "service down": nothing in the process can report its own absence.
+
+**Rejected:**
+- **Exiting the process on a stop.** See above.
+- **A lag threshold on `/healthz`.** See above.
+- **`catch_unwind` around the loop.** A panic mid-apply leaves the store in an unknown state, so recovering in place would be guessing. The supervisor records it as an integrity stop instead.
+- **Polling the `JoinHandle` from `/healthz`.** It would not see a loop that is wedged rather than ended; the heartbeat does.
+
+**Status:** implemented for #70 (the code part; the external probe and alerting are operator steps).

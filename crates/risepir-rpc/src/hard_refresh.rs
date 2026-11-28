@@ -655,13 +655,13 @@ pub async fn run(
         let current = match node.balance_of(&key).await {
             Ok(v) => v.unwrap_or(0),
             Err(e) => {
-                logln!(
-                    "risepir-rpc mainnet: hard-refresh: CRITICAL: verified read for 0x{} failed ({e}) — stopping \
+                crate::mainnet::critical(&format!(
+                    "hard-refresh: verified read for 0x{} failed ({e}) — stopping \
                      this hard-refresh run; this indicates store corruption independent of this feature (the \
                      same class `reconcile`'s own verified read guards against), not anything this mechanism can \
                      safely paper over",
                     hex20(&addr)
-                );
+                ));
                 break;
             }
         };

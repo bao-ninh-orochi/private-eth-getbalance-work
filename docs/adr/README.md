@@ -4204,3 +4204,21 @@ from either side.
   keeping it lets a maintainer re-run the live gate on upstream on demand.
 
 **Status:** implemented for orochi-network/private-eth-getbalance#41.
+
+### ADR-0052 — `apply_block` is all-or-nothing: an ordered undo log over the store's mutation log **[NEW — supersedes the "this is not a transaction" caveat in `RisePirServer::apply_block`'s docs]**
+
+**Context:** issue #57. `apply_block` wrote each change into the store's cells as it went, and on the first failing change only drained the mutation log. The cells of the earlier changes stayed written while the hints and `block` were not advanced. From that moment `/answer` computed over cells that no served hint described, and the next autosave or shutdown save persisted them. In complete mode a mis-decoded row reads as a fingerprint miss, which is a silent `0x0`.
+
+**Chosen:** `apply_block_reporting` keeps a block-local `Vec<SlotMutation>` and appends `store.drain_mutations()` after every change and credit, so the log is in exact commit order. On success that log is the input to the row-delta fold, unchanged. On failure `rollback` replays it in reverse, old and new swapped, through `CuckooKVStore::apply_mutation` and returns the original error. Reverse replay is exact because every slot write, kick chains and repeated writes to one slot included, was logged in the order it happened. Hints, `block` and the delta ring are only touched after the apply loop, and `NodeState` pushes to the ring only after `Ok` and holds the write lock across the call, so nothing else needs undoing and no reader sees the intermediate state. `apply_mutation` does not touch the store's private item counter, so `RisePirServer` carries `items_adjust: i64`, adjusted by the net insert/delete count of the undone log, and `num_items()` returns the sum. That count is persisted in the state file and in every journal record, so it must stay exact.
+
+**Consequences:**
+- No state-file, journal or wire format change. On the success path the mutations and their order are identical to before, so every delta is bit-identical.
+- A failed block now leaves the last good state intact: the follow loop halts, serving continues from it, and a save writes it. `full_rebuild` is no longer a repair for a partial apply.
+- A panic inside the store loop is not caught and is not rolled back. That is a separate fail-closed concern for the follow task, deliberately not solved with `catch_unwind` here.
+
+**Rejected:**
+- **A pre-validation pass.** It would only catch input-only errors (`Encode`, `BalanceOverflow`). `TableFull`, `Shadowed`, `Corrupt` and `DuplicateTag` depend on store state that earlier changes in the same block mutate, so an earlier insert can create the failure for a later change. A pass that does not replay the block is unsound.
+- **Snapshotting the cells.** `snapshot_cells` clones ~24 GB at the deployed geometry.
+- **Snapshotting the touched slots.** It needs the touched-slot set first, which is the undo log, so it is the same mechanism with more code.
+
+**Status:** implemented for #57.

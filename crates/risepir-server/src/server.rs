@@ -23,7 +23,9 @@
 use std::time::{Duration, Instant};
 
 use ikpir_common::{BackendWireSize, HintPatchMode, IncrementalPirBackend, IndexPirBackend};
-use segmented_cuckoo::{CuckooError, CuckooKVStore, CuckooParams, IndexScheme, SchemeMeta};
+use segmented_cuckoo::{
+    CuckooError, CuckooKVStore, CuckooParams, IndexScheme, SchemeMeta, SlotMutation,
+};
 
 use risepir_proto::{AddressHash, Balance, BlockDelta, BlockUpdate, SegmentRowDeltas, ValueCodec};
 
@@ -131,10 +133,11 @@ pub struct BlockApplyReport {
     pub touched_cells: u64,
     /// Wall-clock time of stage (i): the loop applying every change and
     /// credit through `RisePirServer::apply_change` (store reads/writes
-    /// only — no encoding, no logging, no lock acquisition).
+    /// plus the per-change `drain_mutations` that builds the block's undo
+    /// log — no lock acquisition).
     pub store_dur: Duration,
-    /// Wall-clock time of stage (ii): `CuckooKVStore::drain_mutations` plus
-    /// the internal row-delta fold (`fold_mutations_into_row_deltas`).
+    /// Wall-clock time of stage (ii): the internal row-delta fold
+    /// (`fold_mutations_into_row_deltas`) over the block's mutation log.
     pub fold_dur: Duration,
     /// Wall-clock time of stage (iii): every touched segment's
     /// `IncrementalPirBackend::server_patch_hint` call.
@@ -154,8 +157,9 @@ pub struct BlockApplyReport {
 /// `D_j` directly and is only meaningful to a client whose own hint
 /// tracks this same invariant (possibly patched forward via the
 /// [`BlockDelta`] stream rather than by holding a live server
-/// connection). See [`RisePirServer::apply_block`]'s documentation for
-/// the one place this invariant can be knowingly, honestly violated.
+/// connection). It holds after every call, successful or not:
+/// [`RisePirServer::apply_block`] is all-or-nothing, so a rejected block
+/// leaves the cells exactly as they were.
 pub struct RisePirServer<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> {
     store: CuckooKVStore<S>,
     params: CuckooParams,
@@ -172,6 +176,14 @@ pub struct RisePirServer<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> 
     /// no separate counter.
     block: u64,
     value_codec: ValueCodec,
+    /// Signed correction to the store's own item counter. Rolling back a
+    /// rejected block replays the mutation log in reverse through
+    /// `CuckooKVStore::apply_mutation`, a raw slot write that does **not**
+    /// touch the store's private `num_items`; this field carries the net
+    /// inserts-minus-deletes of every undone log so [`Self::num_items`]
+    /// stays exact (it is persisted in the state file and every journal
+    /// record). Zero at construction and after [`Self::from_parts`].
+    items_adjust: i64,
 }
 
 impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> {
@@ -249,6 +261,7 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
             hints,
             block: genesis_block,
             value_codec,
+            items_adjust: 0,
         }
     }
 
@@ -315,6 +328,7 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
             hints,
             block,
             value_codec,
+            items_adjust: 0,
         }
     }
 
@@ -357,8 +371,14 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
     }
 
     /// Number of `(address, balance)` entries currently stored.
+    ///
+    /// Exact across a rejected block: [`Self::apply_block`]'s rollback
+    /// corrects the store's counter via `items_adjust`.
     pub fn num_items(&self) -> u64 {
-        self.store.num_items()
+        self.store
+            .num_items()
+            .checked_add_signed(self.items_adjust)
+            .expect("item counter + rollback adjustment is the true count, never negative or > u64")
     }
 
     /// Sum, over every segment, of that segment's hint size in bytes
@@ -383,11 +403,43 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
         &self.backend_params
     }
 
-    /// Discards buffered mutations and returns `err` — the single exit
-    /// path every [`Self::apply_block`] failure funnels through. See
-    /// [`Self::apply_block`]'s documentation for exactly what this does
-    /// and does not guarantee about the resulting store/hint state.
-    fn reject_block(&mut self, err: ServerError) -> ServerError {
+    /// Undo every store write of a rejected block and return `err` — the
+    /// single exit path every [`Self::apply_block`] failure funnels
+    /// through (#57).
+    ///
+    /// `log` is the block's mutations in exact commit order (one drain of
+    /// the store's log after every change). Replaying it **in reverse**
+    /// with old/new swapped restores every touched slot byte-for-byte —
+    /// including two writes to one slot and kick chains, because each slot
+    /// write was logged in the order it happened. Hints, [`Self::block`]
+    /// and the delta ring are only ever touched after the apply loop, so
+    /// they need no undo. `items_adjust` absorbs the net insert/delete
+    /// count of the undone log, since `apply_mutation` leaves the store's
+    /// own counter alone.
+    fn rollback(&mut self, mut log: Vec<SlotMutation>, err: ServerError) -> ServerError {
+        // A failing store call emits nothing today (a `TableFull` kick
+        // chain is rolled back inside `insert`), but anything it did
+        // buffer is part of the block and must be undone too.
+        log.extend(self.store.drain_mutations());
+        let mut net: i64 = 0;
+        for m in log.into_iter().rev() {
+            net += i64::from(m.new_fingerprint != 0) - i64::from(m.old_fingerprint != 0);
+            self.store.apply_mutation(&SlotMutation {
+                bucket: m.bucket,
+                slot: m.slot,
+                old_fingerprint: m.new_fingerprint,
+                new_fingerprint: m.old_fingerprint,
+                old_value_cells: m.new_value_cells,
+                new_value_cells: m.old_value_cells,
+            });
+        }
+        // `net` is bounded by the log length, which is far below i64::MAX.
+        self.items_adjust = self
+            .items_adjust
+            .checked_sub(net)
+            .expect("rollback adjustment cannot overflow i64");
+        // Belt and braces: `apply_mutation` is unlogged, but never let a
+        // stray entry leak into a later block's delta.
         let _ = self.store.drain_mutations();
         err
     }
@@ -395,8 +447,8 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
     /// Apply one `(address, absolute balance)` mutation through the
     /// verified-scan dispatch (ADR-0017; see [`Self::apply_block_reporting`]'s
     /// "per-change handling"), reporting which [`ChangeKind`] it performed.
-    /// Does **not** drain the mutation log on failure — the caller funnels
-    /// every error through [`Self::reject_block`].
+    /// Leaves the store's mutation log for the caller to drain — on failure
+    /// the caller funnels every error through [`Self::rollback`].
     fn apply_change(
         &mut self,
         addr: &AddressHash,
@@ -471,8 +523,8 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
         }
     }
 
-    /// Applies one block's worth of balance changes as **one** epoch: one
-    /// drain of the store's mutation log, one fold into sparse
+    /// Applies one block's worth of balance changes as **one** epoch,
+    /// all-or-nothing: one fold of the block's mutation log into sparse
     /// per-segment row deltas, and one
     /// [`IncrementalPirBackend::server_patch_hint`] call per touched
     /// segment — regardless of how many changes the block carries. This
@@ -523,45 +575,39 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
     /// accumulate in order; `checked_add` overflow rejects the block
     /// (never wraps).
     ///
-    /// # What "one epoch per block" does *not* mean: the atomicity caveat
+    /// # Atomicity: a rejected block changes nothing (ADR-0052)
     ///
-    /// **This is not a transaction.** If a change partway through
-    /// `update.changes` fails, every change *before* it has already been
-    /// committed to the store's flat cell array — `update` and a
-    /// successful `insert` are not undoable from here (there is no
-    /// store-level "undo" for a already-committed write; the only
-    /// rollback that exists is the kick-chain rollback `insert` already
-    /// performs internally on its *own* `TableFull`, before it ever
-    /// returns to this method). On any failure, this method:
+    /// **This is a transaction.** If any change or credit fails — an
+    /// unencodable balance, a credit overflow, [`ServerError::TableFull`],
+    /// [`ServerError::FingerprintAmbiguity`], a corrupt stored value —
+    /// every store write the block already made is undone before this
+    /// method returns:
     ///
-    /// - drains the mutation log and **discards** what it drained, so
-    ///   that whatever succeeded before the failure is never silently
-    ///   folded into a *later*, unrelated block's delta (misattributing
-    ///   it to the wrong block number would itself be a
-    ///   silent-wrong-answer bug);
-    /// - does **not** patch any hint with that discarded prefix;
-    /// - does **not** advance [`Self::block`];
-    /// - returns `Err` without constructing a [`BlockDelta`].
+    /// - the block's mutations are collected, in exact commit order, in a
+    ///   block-local undo log (one drain of the store's mutation log after
+    ///   every change and credit);
+    /// - on failure that log is replayed **in reverse**, old and new
+    ///   swapped, through `CuckooKVStore::apply_mutation`, so every touched
+    ///   slot (kick chains and repeated writes to one slot included) is
+    ///   restored byte-for-byte; the store's item counter, which that raw
+    ///   write does not touch, is corrected through an internal adjustment,
+    ///   so [`Self::num_items`] stays exact;
+    /// - no hint is patched, [`Self::block`] does not advance, and no
+    ///   [`BlockDelta`] is built — those only happen after the whole loop
+    ///   succeeded, so they never need undoing;
+    /// - the original error is returned.
     ///
-    /// The honest consequence: after an `Err` that occurred on anything
-    /// but the first change in the block, the store's cells may already
-    /// reflect a prefix of `update.changes` that the hints do not — the
-    /// `hints[j] == A_j · D_j` invariant [`Self::answer`] depends on for
-    /// a client's decode to be meaningful is now violated for exactly the
-    /// rows that prefix touched, and **stays violated** until either
-    /// [`Self::full_rebuild`] resyncs every hint from the current cells
-    /// (at the cost of a full resync for every client — there is no
-    /// incremental delta for this repair, by construction; see
-    /// `full_rebuild`'s own docs) or the server is reconstructed fresh
-    /// from authoritative `(address, balance)` state (the recovery
-    /// `IkpirServer::insert`'s own `TableFull` documentation prescribes,
-    /// since the cuckoo store never retains keys to self-recover from).
-    /// If **no** change in the block reached the store before the
-    /// failure — [`ServerError::NonMonotonicBlock`], checked first,
-    /// before any store mutation; or a `BalanceOverflow` on the very
-    /// first change — no repair is needed; the store and hints are
-    /// simply untouched, exactly as if `apply_block` had never been
-    /// called.
+    /// The `hints[j] == A_j · D_j` invariant [`Self::answer`] depends on
+    /// therefore holds after every call, `Ok` or `Err`, and the failed
+    /// block's partial writes are never folded into a later block's delta.
+    /// On success the mutations and their order are exactly what the
+    /// pre-undo-log code produced, so the returned [`BlockDelta`] is
+    /// bit-identical. Callers that share the server (`NodeState`) must hold
+    /// the write lock across the whole call so no reader can observe the
+    /// intermediate state; it exists only inside this method.
+    ///
+    /// A **panic** inside the store loop is not caught and not rolled back;
+    /// treating a panicked apply as fatal is the caller's job.
     ///
     /// # Errors
     ///
@@ -595,8 +641,8 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
     /// campaign (B7/B8: mutations per block split insert/update/delete,
     /// and server time to apply one block). See [`Self::apply_block`]'s
     /// docs for the full behavioral contract (per-change handling,
-    /// withdrawal credits, the non-transactional atomicity caveat, and
-    /// error conditions) — this method's *behavior* is identical; only the
+    /// withdrawal credits, the all-or-nothing rollback, and error
+    /// conditions) — this method's *behavior* is identical; only the
     /// return type differs.
     ///
     /// # Timed regions — exactly three, nothing else inside them
@@ -604,12 +650,13 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
     /// 1. **`store_dur`**: the loop applying every entry of
     ///    `update.changes` through `Self::apply_change`, then every entry
     ///    of `update.credits` (its verified prior-value read, overflow
-    ///    check, and `Self::apply_change` call). No encoding, no logging,
-    ///    no lock acquisition — this method never acquires a lock itself
+    ///    check, and `Self::apply_change` call), plus the `drain_mutations`
+    ///    after each change that builds the block's undo log. No lock
+    ///    acquisition — this method never acquires a lock itself
     ///    (the caller, `NodeState::apply_block_reporting`, holds
     ///    `RisePirServer` behind one).
-    /// 2. **`fold_dur`**: `CuckooKVStore::drain_mutations` plus the
-    ///    internal row-delta fold (`fold_mutations_into_row_deltas`) —
+    /// 2. **`fold_dur`**: the internal row-delta fold
+    ///    (`fold_mutations_into_row_deltas`) over the block's mutation log —
     ///    nothing else.
     /// 3. **`patch_dur`**: every touched segment's
     ///    `IncrementalPirBackend::server_patch_hint` call — nothing else.
@@ -641,16 +688,23 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
         let mut deletes = 0u64;
         let mut noop_deletes = 0u64;
 
+        // The block's mutations in exact commit order: the input to the
+        // hint fold on success, the undo log on failure (#57).
+        let mut block_log: Vec<SlotMutation> = Vec::new();
+
         let store_t0 = Instant::now();
         for (addr, balance) in &update.changes {
             match self.apply_change(addr, *balance) {
-                Ok(kind) => match kind {
-                    ChangeKind::Insert => inserts += 1,
-                    ChangeKind::Update => updates += 1,
-                    ChangeKind::Delete => deletes += 1,
-                    ChangeKind::NoopDelete => noop_deletes += 1,
-                },
-                Err(e) => return Err(self.reject_block(e)),
+                Ok(kind) => {
+                    block_log.extend(self.store.drain_mutations());
+                    match kind {
+                        ChangeKind::Insert => inserts += 1,
+                        ChangeKind::Update => updates += 1,
+                        ChangeKind::Delete => deletes += 1,
+                        ChangeKind::NoopDelete => noop_deletes += 1,
+                    }
+                }
+                Err(e) => return Err(self.rollback(block_log, e)),
             }
         }
 
@@ -668,36 +722,41 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
                 Ok(Some(b)) => b,
                 Ok(None) => 0,
                 Err(Located::Corrupt) => {
-                    return Err(self.reject_block(ServerError::CorruptStoredValue))
+                    return Err(self.rollback(block_log, ServerError::CorruptStoredValue))
                 }
                 Err(_) => {
-                    return Err(
-                        self.reject_block(ServerError::FingerprintAmbiguity { shadowed: false })
-                    );
+                    return Err(self.rollback(
+                        block_log,
+                        ServerError::FingerprintAmbiguity { shadowed: false },
+                    ));
                 }
             };
             let Some(credited) = prior.checked_add(*amount) else {
-                return Err(self.reject_block(ServerError::Encode(
-                    risepir_proto::ValueError::BalanceOverflow,
-                )));
+                return Err(self.rollback(
+                    block_log,
+                    ServerError::Encode(risepir_proto::ValueError::BalanceOverflow),
+                ));
             };
             match self.apply_change(addr, credited) {
-                Ok(kind) => match kind {
-                    ChangeKind::Insert => inserts += 1,
-                    ChangeKind::Update => updates += 1,
-                    ChangeKind::Delete => deletes += 1,
-                    ChangeKind::NoopDelete => noop_deletes += 1,
-                },
-                Err(e) => return Err(self.reject_block(e)),
+                Ok(kind) => {
+                    block_log.extend(self.store.drain_mutations());
+                    match kind {
+                        ChangeKind::Insert => inserts += 1,
+                        ChangeKind::Update => updates += 1,
+                        ChangeKind::Delete => deletes += 1,
+                        ChangeKind::NoopDelete => noop_deletes += 1,
+                    }
+                }
+                Err(e) => return Err(self.rollback(block_log, e)),
             }
         }
         let store_dur = store_t0.elapsed();
 
-        // Whole block succeeded: ONE drain, ONE fold, ONE patch per
-        // touched segment — the batching `IkpirServer` cannot do.
+        // Whole block succeeded: ONE fold of the block's ordered log, ONE
+        // patch per touched segment — the batching `IkpirServer` cannot do.
         let fold_t0 = Instant::now();
-        let muts = self.store.drain_mutations();
-        let row_deltas: Vec<SegmentRowDeltas> = fold_mutations_into_row_deltas(&muts, &self.params);
+        let row_deltas: Vec<SegmentRowDeltas> =
+            fold_mutations_into_row_deltas(&block_log, &self.params);
         let fold_dur = fold_t0.elapsed();
 
         // Sum of `(row, offset)` delta entries across every segment — the
@@ -838,20 +897,15 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
     /// # Purpose
     ///
     /// The measured §1 denominator (full rebuild time vs. per-block patch
-    /// time, `docs/plan.md` §2) — but also the repair for a
-    /// [`Self::apply_block`] failure that left `hints` stale relative to
-    /// `store` for some rows (see that method's atomicity-caveat
-    /// section): recomputing from the current cells restores the
-    /// `hints[j] == A_j · D_j` invariant unconditionally, without needing
-    /// to know which rows (if any) had drifted.
+    /// time, `docs/plan.md` §2). It is **not** the repair for a failed
+    /// [`Self::apply_block`]: that method is all-or-nothing (ADR-0052), so
+    /// a rejected block leaves cells and hints consistent and there is
+    /// nothing to repair.
     ///
     /// # What this does not do
     ///
     /// Does **not** change [`Self::block`] — a full rebuild resyncs PIR
-    /// state to whatever the cells currently contain, which does not
-    /// necessarily correspond to any single well-defined block number
-    /// after a partial [`Self::apply_block`] failure (see that method's
-    /// docs). It also does not grow the store's geometry: recovering from
+    /// state to whatever the cells currently contain. It also does not grow the store's geometry: recovering from
     /// `TableFull` by growing `num_buckets` requires a *new*
     /// `RisePirServer` built over a larger store from authoritative
     /// `(address, balance)` state (the cuckoo store never retains keys,
@@ -1306,8 +1360,8 @@ mod tests {
     // drain the mutation log so no partial deltas leak" requirement. ──
 
     /// A block that fails partway through (here: one change succeeds,
-    /// the next overflows) must not let the successful prefix's mutation
-    /// leak into a *later* block's delta. Verified by comparing the next
+    /// the next overflows) must be undone completely (#57) and must not let
+    /// the successful prefix's mutation leak into a *later* block's delta. Verified by comparing the next
     /// successful block's delta against an oracle server that only ever
     /// saw that later block's own change — if the prefix leaked, the two
     /// deltas would differ (the real server's would additionally contain
@@ -1340,6 +1394,7 @@ mod tests {
         // cells), then addr(999)'s balance overflows — the whole block
         // is rejected.
         let overflow = 1u128 << BALANCE_BITS;
+        let pre_hints = s.setup().hints;
         let err = s
             .apply_block(&BlockUpdate {
                 block: 1,
@@ -1353,6 +1408,17 @@ mod tests {
             0,
             "failed block 1 must not advance the block counter"
         );
+        // #57: the rejected block is undone, not merely un-logged — the
+        // update to addr(0) that reached the store must be rolled back, so
+        // the cells still match the (untouched) hints.
+        assert!(
+            s.cells() == &cells0[..],
+            "failed block 1 must leave the cells exactly as they were"
+        );
+        assert!(s.setup().hints == pre_hints, "hints must be untouched");
+        assert_eq!(s.num_items(), n0);
+        assert_eq!(s.balance_of(&addr(0)).unwrap(), Some(1_000));
+        assert_eq!(s.balance_of(&addr(1)).unwrap(), Some(2_000));
 
         // Block 2: only addr(1) changes.
         let delta2 = s
@@ -1810,7 +1876,7 @@ mod verified_apply_tests {
     use super::*;
     use ikpir_common::backend::simple::SimpleParams;
     use ikpir_common::pir_params::simple_max_plaintext_bits;
-    use ikpir_common::{SimpleConfig, SimplePirBackend};
+    use ikpir_common::{IndexPirBackend, SimpleConfig, SimplePirBackend};
     use risepir_proto::{AddressHash, Balance, ValueError};
     use segmented_cuckoo::{CuckooParams, Segmented2aryCuckooKVStore, Segmented2aryScheme};
     use std::collections::HashMap;
@@ -1945,6 +2011,362 @@ mod verified_apply_tests {
         assert_eq!(s.balance_of(&a).unwrap(), Some(a_balance));
         s.apply_block(&block(4, vec![(a, 0)])).unwrap();
         assert_eq!(s.balance_of(&a).unwrap(), None);
+    }
+
+    // ── #57: apply_block is all-or-nothing ──────────────────────────────
+
+    type TinyServer = RisePirServer<Segmented2aryScheme, SimplePirBackend>;
+
+    /// Everything a rejected block must leave byte-identical.
+    struct PreImage {
+        cells: Vec<u32>,
+        hints: Vec<<SimplePirBackend as IndexPirBackend>::Hint>,
+        block: u64,
+        num_items: u64,
+    }
+
+    impl PreImage {
+        fn of(s: &TinyServer) -> Self {
+            Self {
+                cells: s.cells().to_vec(),
+                hints: s.setup().hints,
+                block: s.block(),
+                num_items: s.num_items(),
+            }
+        }
+
+        fn assert_untouched(&self, s: &mut TinyServer, what: &str) {
+            assert!(
+                s.cells() == &self.cells[..],
+                "{what}: cells must be restored"
+            );
+            assert!(
+                s.setup().hints == self.hints,
+                "{what}: hints must be untouched"
+            );
+            assert_eq!(s.block(), self.block, "{what}: block must not advance");
+            assert_eq!(
+                s.num_items(),
+                self.num_items,
+                "{what}: num_items must be exact after the undo"
+            );
+            assert!(
+                s.store.drain_mutations().is_empty(),
+                "{what}: no mutation may be left buffered"
+            );
+            assert_hints_match_cells(s, what);
+        }
+    }
+
+    /// The invariant `hints[j] == A_j · D_j`, checked end to end: a client
+    /// built from the server's current hints must decode every row of
+    /// every segment to exactly the server's current cells.
+    fn assert_hints_match_cells(s: &TinyServer, what: &str) {
+        let bundle = s.setup();
+        let mut states: Vec<_> = bundle
+            .backend_params
+            .iter()
+            .zip(&bundle.hints)
+            .map(|(p, h)| SimplePirBackend::client_setup(p, h))
+            .collect();
+        let params = s.params();
+        let segment_size = params.segment_size() as usize;
+        let row_width = (params.bucket_size * params.cells_per_slot()) as usize;
+        for row in 0..segment_size {
+            let qs: Vec<_> = states
+                .iter_mut()
+                .map(|st| SimplePirBackend::client_query(st, row as u32))
+                .collect();
+            let (resp, _) = s.answer(&qs).unwrap();
+            for (j, (st, r)) in states.iter().zip(&resp).enumerate() {
+                let start = (j * segment_size + row) * row_width;
+                assert!(
+                    SimplePirBackend::client_decode(st, r) == s.cells()[start..start + row_width],
+                    "{what}: hint of segment {j} no longer matches its cells at row {row}"
+                );
+            }
+        }
+    }
+
+    /// Run `bad` against a server built by `mk`, require exactly `expect`,
+    /// require full restoration, then require the NEXT valid block to
+    /// behave exactly as on an oracle that never saw `bad`.
+    fn assert_atomic_rejection(
+        mk: impl Fn() -> TinyServer,
+        bad: &BlockUpdate,
+        expect: &ServerError,
+        next: &BlockUpdate,
+        watched: &[AddressHash],
+        what: &str,
+    ) {
+        let mut s = mk();
+        let mut oracle = mk();
+        let pre = PreImage::of(&s);
+        let pre_balances: Vec<_> = watched.iter().map(|k| s.balance_of(k).unwrap()).collect();
+
+        let err = s.apply_block(bad).unwrap_err();
+        assert_eq!(&err, expect, "{what}: wrong error");
+        pre.assert_untouched(&mut s, what);
+        for (k, want) in watched.iter().zip(&pre_balances) {
+            assert_eq!(
+                &s.balance_of(k).unwrap(),
+                want,
+                "{what}: a prefix key's balance must be its pre-block value"
+            );
+        }
+
+        let d = s.apply_block(next).unwrap();
+        let od = oracle.apply_block(next).unwrap();
+        assert_eq!(
+            d.per_segment, od.per_segment,
+            "{what}: the next block's delta must equal the oracle's"
+        );
+        assert!(
+            s.cells() == oracle.cells(),
+            "{what}: cells diverged from oracle"
+        );
+        assert_eq!(
+            s.num_items(),
+            oracle.num_items(),
+            "{what}: num_items diverged"
+        );
+        assert_eq!(s.block(), oracle.block());
+        for k in watched {
+            assert_eq!(s.balance_of(k).unwrap(), oracle.balance_of(k).unwrap());
+        }
+    }
+
+    /// Small deterministic PRNG (xorshift64*), as in the sibling test module.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    /// A tiny server with `max_kicks = 0` (inserts only ever place into an
+    /// empty slot of a candidate bucket), filled until some key `f` has
+    /// BOTH candidate buckets full (so inserting it must hit `TableFull`)
+    /// while some other key `p` still has a free candidate slot (so it
+    /// inserts fine). Returns `(server, existing, p, f)`. Deterministic.
+    fn full_table() -> (TinyServer, AddressHash, AddressHash, AddressHash) {
+        let mut s = tiny_server();
+        s.store.set_max_kicks(0);
+        let params = s.params();
+        let bs = BUCKET_SIZE as usize;
+        let arity = params.arity();
+        let pool: Vec<AddressHash> = (100_000..103_000u64).map(addr).collect();
+        let mut existing = None;
+        let mut blk = 0u64;
+        for i in 0..400u64 {
+            let mut occ: HashMap<u32, usize> = HashMap::new();
+            for o in s.store.iter_occupied_slots() {
+                *occ.entry(o.bucket).or_default() += 1;
+            }
+            let full = |k: &AddressHash| {
+                let (_, idx) = params.candidate_buckets(k);
+                idx[..arity]
+                    .iter()
+                    .all(|b| occ.get(b).copied().unwrap_or(0) >= bs)
+            };
+            let has_room = |k: &AddressHash| {
+                let (_, idx) = params.candidate_buckets(k);
+                idx[..arity]
+                    .iter()
+                    .any(|b| occ.get(b).copied().unwrap_or(0) < bs)
+            };
+            let f = pool.iter().find(|k| full(k)).copied();
+            let p = pool.iter().find(|k| has_room(k)).copied();
+            if let (Some(f), Some(p), Some(e)) = (f, p, existing) {
+                return (s, e, p, f);
+            }
+            blk += 1;
+            let k = addr(i);
+            if s.apply_block(&block(blk, vec![(k, 1_000 + u128::from(i))]))
+                .is_ok()
+            {
+                existing.get_or_insert(k);
+            } else {
+                blk -= 1; // TableFull on a fill key: atomic, nothing written
+            }
+        }
+        panic!("could not engineer a full-bucket key");
+    }
+
+    /// **The #57 regression.** A change in the middle of a block fails after
+    /// earlier changes (insert, update, delete) already reached the store:
+    /// the whole block must be undone — cells, hints, block, num_items,
+    /// every prefix key's balance — and the next valid block must be
+    /// indistinguishable from one applied to a server that never saw the
+    /// failed block.
+    #[test]
+    fn apply_block_is_atomic_on_midblock_failure() {
+        let (k1, k2, k3, k4, k5, k6) = (addr(1), addr(2), addr(3), addr(4), addr(5), addr(6));
+        let watched = [k1, k2, k3, k4, k5, k6];
+        let overflow = 1u128 << BALANCE_BITS;
+        // update k1, delete k3, insert k5 — all succeed before the poison.
+        let prefix = vec![(k1, 150u128), (k3, 0u128), (k5, 500u128)];
+        let next = block(2, vec![(k1, 111u128), (k2, 0u128), (k6, 600u128)]);
+        let overflow_err = ServerError::Encode(ValueError::BalanceOverflow);
+
+        let mk_basic = || {
+            let mut s = tiny_server();
+            s.apply_block(&block(
+                1,
+                vec![(k1, 100u128), (k2, 200u128), (k3, 300u128), (k4, 400u128)],
+            ))
+            .unwrap();
+            s
+        };
+
+        // (a) an unencodable balance after the prefix.
+        let mut changes = prefix.clone();
+        changes.push((k6, overflow));
+        assert_atomic_rejection(
+            mk_basic,
+            &block(2, changes),
+            &overflow_err,
+            &next,
+            &watched,
+            "BalanceOverflow change",
+        );
+
+        // (b) a credit overflow after a credit that already wrote.
+        assert_atomic_rejection(
+            mk_basic,
+            &BlockUpdate {
+                block: 2,
+                changes: prefix.clone(),
+                credits: vec![(k2, 7u128), (k2, overflow - 1)],
+            },
+            &overflow_err,
+            &next,
+            &watched,
+            "credit overflow",
+        );
+
+        // (c) TableFull on an insert after an update and an insert landed.
+        let (_, existing, p, f) = full_table();
+        let mk_full = || full_table().0;
+        let mut probe = mk_full();
+        assert_eq!(
+            probe
+                .apply_block(&block(900, vec![(f, 5u128)]))
+                .unwrap_err(),
+            ServerError::TableFull,
+            "fixture: f must hit TableFull"
+        );
+        assert_atomic_rejection(
+            mk_full,
+            &block(900, vec![(existing, 4_242u128), (p, 7_000u128), (f, 5u128)]),
+            &ServerError::TableFull,
+            &block(901, vec![(existing, 777u128)]),
+            &[existing, p, f],
+            "TableFull",
+        );
+
+        // (d) a state-dependent failure: Shadowed, created by earlier blocks.
+        let (a, b) = colliding_pair(&tiny_server().params());
+        let mk_shadow = || {
+            let mut s = mk_basic();
+            s.apply_block(&block(2, vec![(b, 7_000u128)])).unwrap();
+            s.apply_block(&block(3, vec![(a, 9_000u128)])).unwrap();
+            s
+        };
+        let mut changes = prefix.clone();
+        changes.push((a, 1u128));
+        let bad = block(4, changes);
+        let next = block(4, vec![(k1, 111u128), (k2, 0u128), (k6, 600u128)]);
+        assert_atomic_rejection(
+            mk_shadow,
+            &bad,
+            &ServerError::FingerprintAmbiguity { shadowed: true },
+            &next,
+            &[k1, k2, k3, k4, k5, k6, a, b],
+            "Shadowed",
+        );
+    }
+
+    /// `NonMonotonicBlock` is checked before any store access: no write,
+    /// nothing buffered, nothing to undo.
+    #[test]
+    fn non_monotonic_block_is_side_effect_free() {
+        let mut s = tiny_server();
+        s.apply_block(&block(1, vec![(addr(1), 100u128), (addr(2), 200u128)]))
+            .unwrap();
+        let pre = PreImage::of(&s);
+        let err = s
+            .apply_block(&block(1, vec![(addr(1), 999u128), (addr(3), 5u128)]))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ServerError::NonMonotonicBlock {
+                current: 1,
+                attempted: 1
+            }
+        );
+        pre.assert_untouched(&mut s, "NonMonotonicBlock");
+        assert_eq!(s.balance_of(&addr(1)).unwrap(), Some(100));
+        assert_eq!(s.balance_of(&addr(3)).unwrap(), None);
+    }
+
+    /// Deterministic property loop: random blocks (set / delete / credit
+    /// over a small keyspace), a third of them poisoned with an
+    /// unencodable tail. The server must stay cell-for-cell, item-for-item
+    /// equal to an oracle that is only ever fed the blocks that succeed.
+    #[test]
+    fn apply_block_atomic_property_vs_oracle() {
+        let mut rng = Rng(0x57A7_0C10_B10C_0001);
+        let mut s = tiny_server();
+        let mut oracle = tiny_server();
+        let overflow = 1u128 << BALANCE_BITS;
+        let mut rejected = 0;
+        for round in 0..60u64 {
+            let n_ops = 1 + (rng.next() % 6) as usize;
+            let mut changes = Vec::new();
+            let mut credits = Vec::new();
+            for _ in 0..n_ops {
+                let k = addr(rng.next() % 24);
+                match rng.next() % 4 {
+                    0 => changes.push((k, 0)),
+                    1 => credits.push((k, u128::from(rng.next() % 1_000))),
+                    _ => changes.push((k, 1 + u128::from(rng.next() % 1_000_000))),
+                }
+            }
+            let good = BlockUpdate {
+                block: round + 1,
+                changes,
+                credits,
+            };
+            if rng.next().is_multiple_of(3) {
+                let mut bad = good.clone();
+                if rng.next().is_multiple_of(2) {
+                    bad.changes.push((addr(rng.next() % 24), overflow));
+                } else {
+                    bad.credits.push((addr(rng.next() % 24), u128::MAX));
+                }
+                let pre = PreImage::of(&s);
+                assert!(
+                    s.apply_block(&bad).is_err(),
+                    "round {round}: poison must reject"
+                );
+                pre.assert_untouched(&mut s, &format!("round {round}"));
+                rejected += 1;
+            }
+            let d = s.apply_block(&good).unwrap();
+            let od = oracle.apply_block(&good).unwrap();
+            assert_eq!(d.per_segment, od.per_segment, "round {round}: delta");
+            assert!(s.cells() == oracle.cells(), "round {round}: cells");
+            assert_eq!(
+                s.num_items(),
+                oracle.num_items(),
+                "round {round}: num_items"
+            );
+        }
+        assert!(rejected > 5, "the loop must actually exercise rejection");
     }
 
     /// Withdrawal credits: relative amounts, resolved against the store's

@@ -310,6 +310,14 @@ the address and undoes the system. It is an operator audit tool, full stop.
 - **Fail loudly.** `NotFound` / `DecodeFailed` / `FingerprintAmbiguity` /
   `CorruptStoredValue` / strict-partial errors all exist so that no doubt is
   ever resolved by answering a number.
+- **A rejected block changes nothing (ADR-0052).** `apply_block` is
+  all-or-nothing: if any change or credit fails (`TableFull`,
+  `FingerprintAmbiguity`, `CorruptStoredValue`, an unencodable balance),
+  every store write the block already made is undone before the write lock
+  is released, so `/answer`, `/setup` and the next autosave or shutdown save
+  never see cells that the served hints do not describe. A failed block
+  halts the follow loop with the last good state intact; it never leaves a
+  half-applied store behind.
 
 ## 8. Residual risks, plainly
 

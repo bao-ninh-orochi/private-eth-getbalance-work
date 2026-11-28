@@ -284,19 +284,21 @@ that gets a fraction of accounts wrong) but not a **targeted** lie: a
 single-account, single-block falsification is caught with probability about
 `(1/8) x (2/300)` = 0.1% per lie at the defaults (~0.8% for a withdrawal
 recipient on a complete set). The deterministic checks do not depend on
-sampling and bound those: the block binding (ADR-0058, §6 below) today, a
-reference-side block cross-check later, and the N-provider quorum (A3) as the
-end state. An account the feed *omits* from a block's change set is never a
-candidate, so sampling cannot see it either.
+sampling and bound those: the block binding (ADR-0058, §6 below), the
+reference-side block cross-check at each checkpoint (ADR-0060, below), and the
+N-provider quorum (A3) as the end state. An account the feed *omits* from a
+block's change set is never a candidate, so sampling cannot see it; the block
+cross-check does, for every transaction sender.
 
 **Honest throughput:** at the defaults (`reconcile_every 8`,
 `reconcile_samples 2`) that is a checkpoint on ~12.5% of blocks (~900 a day,
 one per ~96 s of chain time on average, at unpredictable heights) with 2
 comparisons each, plus one withdrawal recipient on a complete set: **~1,800
 (partial) to ~2,700 (complete) account comparisons per day** against a complete
-set of **204.7 M** accounts (2026-09-03; was 200.5 M) — 0.25 to 0.375 reference
-requests per block, against 0.27 before (up to 0.625 while a backlog of
-deferred addresses drains). Say plainly what that is: not coverage of the
+set of **204.7 M** accounts (2026-09-03; was 200.5 M) — 0.25 to 0.375 balance
+requests per block, plus one block request per checkpoint (ADR-0060), so 0.375
+to 0.5 reference requests per block in all, against 0.27 before (up to 0.625 to
+0.75 while a backlog of deferred addresses drains). Say plainly what that is: not coverage of the
 whole set, but a uniform sample of the accounts each checked block just
 changed — precisely where a feed error would actually show up. Against a feed
 that corrupts a fraction `f` of touched accounts, the expected time to first
@@ -343,11 +345,30 @@ when present; `withdrawals` must be present from block 17,034,870 (Shanghai); an
 block whose `parentHash` is not the hash of the block it applied just before
 (retry, then an integrity stop after three consecutive mismatches at one height).
 **What is not bound:** a feed that lies *consistently* in body and trace, since
-nothing here checks a hash against an independent operator; and the first block
-after a restart, which has no previous hash in memory to link to. Both are left to
-the reference cross-check and the sampled reconcile above. This closes
-inconsistency and omission (a buggy, mixed-endpoint or partially-answering feed),
-not a single lying provider.
+nothing in the binding checks a hash against an independent operator; and the
+first block after a restart, which has no previous hash in memory to link to.
+Both are left to the reference cross-check below and the sampled reconcile above.
+This closes inconsistency and omission (a buggy, mixed-endpoint or
+partially-answering feed), not a single lying provider.
+
+**Reference block cross-check (ADR-0060):** at each checkpoint the server also
+fetches the whole block (`eth_getBlockByNumber(n, true)`) from the reference and
+requires the feed's `hash`, `parentHash`, ordered transaction-hash list and
+withdrawals (address and amount, in order) to equal it, and every transaction
+sender the reference names to be in the feed's change set (a sender always pays
+gas, so its balance changes). This authenticates the block hash at checkpoints
+against an independent operator and, through the parent-hash chain above, every
+block back to the previous checkpoint; it detects deterministically, on a
+checkpointed block, a feed that omits a sender, drops or reorders a transaction,
+or invents, drops or alters a withdrawal. A mismatch is re-fetched once and then
+halts exactly like a value mismatch (ADR-0054). A reference that answers `null`,
+fails, is malformed or is too slow is dark, never a halt; a run of `null`s for
+blocks the feed calls finalized is reported as `degraded=reference_behind` (a
+lagging reference or a lying `finalized`). **Still not bound:** the balance diff
+of a non-sender account (a recipient, a contract touched by an internal call)
+and a sender's value, which only sampling reaches; blocks between checkpoints,
+whose contents are covered only by the hash chain; and a feed and reference that
+collude.
 
 **Planned strengthening (A3):** an N-provider quorum on each block's effects
 before apply — prevention rather than detection — extends the
@@ -436,8 +457,10 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | Apex-page host (`risepir.org`, Cloudflare Pages) sends a reader to the wrong demo, or shows false screenshots | **undefended** (§4.2, ADR-0043) — but it delivers no client and holds no key, and a wrong destination is visible in the address bar where a tampered wasm client is visible to nobody. Adds no party: Cloudflare is already this zone's registrar and DNS, so the same account could already repoint `demo.` |
 | Traffic analysis / timing correlation | **undefended** (§5) |
 | `GET /metrics`/`GET /status` publish aggregate request-rate, error-rate, block-lag, and answer-latency metadata publicly | **same status as traffic analysis above, now ask-able without a network position** (§5, ADR-0039) — every field is an aggregate, never per-query, and the latency histogram is timing-side-channel-safe by construction |
-| Feed poisoning between reconcile checkpoints | systematic corruption detected with lag by unpredictable uniform sampling (§6, ADR-0059); a **targeted** single-account lie is caught with ~0.1% probability per lie — only the deterministic checks and A3 bound that |
-| A feed that omits an account's change | **undetected by sampling** (§6) — the candidates are the feed's own list; the reference-block cross-check is the planned bound |
+| Feed poisoning between reconcile checkpoints | systematic corruption detected with lag by unpredictable uniform sampling (§6, ADR-0059); a **targeted** single-account lie is caught with ~0.1% probability per lie — only the deterministic checks (block binding, reference-block cross-check for senders and withdrawals, ADR-0058/0060) and A3 bound that |
+| A feed that omits an account's change | **a transaction sender or a withdrawal on a checkpointed block: detected deterministically** by the reference-block cross-check (§6, ADR-0060) and halted on; **any other account: undetected by sampling** (the candidates are the feed's own list) — bounded only by A3 |
+| A feed that lies consistently in body and trace (invented hash, transactions) | detected at the next checkpoint by the reference-block cross-check (§6, ADR-0060): the hash, and through the parent-hash chain every block since the last checkpoint; the contents of un-checkpointed blocks are not compared |
+| The reference is behind, or its block fetches fail | the cross-check is dark for that checkpoint — logged, `degraded=reference_behind` / `crosscheck_dark` on `/healthz`, never a halt (§6, ADR-0060) |
 | Feed + reconcile providers collude | undetected (§6) |
 | Volumetric DoS | partially mitigated (§3) |
 | Hostile server OOMs/hangs a client | bounded: per-endpoint body caps + stall timeouts (§3) |

@@ -29,7 +29,9 @@ recorded evidence).
 - **Confirm** (default `https://ethereum-rpc.publicnode.com`, keyless, free): an
   *independent operator* whose `eth_getBalance` the follow loop diffs sampled
   accounts against, on average, every `--reconcile-every` blocks (a per-block
-  random trial, not a fixed cadence: ADR-0059). A mismatch (re-checked once
+  random trial, not a fixed cadence: ADR-0059), and whose `eth_getBlockByNumber`
+  for the same block (hash, transactions, withdrawals, every sender) the
+  follow loop compares with the feed's at each checkpoint (ADR-0060). A mismatch (re-checked once
   before it counts) halts the deployment: it stops following *and stops
   answering* (`503` on every data route) until it is re-bootstrapped (ADR-0054)
   — the never-wrong-answer backstop against a buggy or lying feed.
@@ -1126,6 +1128,13 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   quarantined key. The ingest now runs every row through the verified
   fp ∧ `key_tag` scan (one extra bucket scan per row, small next to the
   16-minute ingest).
+- **A `reconcile BLOCK MISMATCH` halt (ADR-0060)** means the reference's copy of
+  a checkpointed block differs from the feed's in the named way (`hash`,
+  `parentHash`, `transactions`, `withdrawals`, or `sender completeness`), and
+  still did after one re-fetch. It halts exactly like a balance mismatch
+  (`503`, `<state>.halted`, exit 78 on restart): re-bootstrap from a different
+  feed. A `null`, failed or slow reference block is never a halt; look for
+  `block cross-check` lines and `degraded=reference_behind` instead.
 - **`--reconcile-every N` is a mean interval, not a cadence (ADR-0059).** Each
   applied block independently runs a checkpoint with probability `1/N`, so the
   checked blocks are unpredictable (a fixed cadence told a lying feed which
@@ -1133,8 +1142,11 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   checkpoint compares `--reconcile-samples` accounts drawn uniformly from the
   block's touched set (not the lowest addresses), plus one withdrawal recipient
   on a complete set. The defaults moved from `30` / `8` to `8` / `2`: about 900
-  checkpoints a day and 0.25-0.375 reference requests per block (partial /
-  complete), against 0.27 before. Expect more, shorter `reconcile at block ...`
+  checkpoints a day and 0.375-0.5 reference requests per block (partial /
+  complete), against 0.27 before: 0.25-0.375 balance requests plus, since
+  ADR-0060, one `eth_getBlockByNumber(n, true)` per checkpoint (a ~0.3-1 MB body, so
+  roughly 0.3-0.9 GB a day of extra download from the keyless reference;
+  up to 0.625-0.75 per block while the deferred reservoir drains). Expect more, shorter `reconcile at block ...`
   lines (one per checkpoint) at irregular spacing. Raise `N` (e.g. `12`) to cut
   the request rate to roughly the old one; the count of checkpoints per
   `DEGRADED` escalation is unchanged, so the escalation now fires after ~32 min
@@ -1193,6 +1205,10 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
     still name something to look at without failing the probe:
     `reconcile_dark` (a dark streak of failed fetches at the escalation
     threshold), `reconcile_catchup` (the streak is only catch-up deferrals),
+    `reference_behind` (the reference answered `null` for 5 consecutive
+    checkpointed blocks the feed calls finalized: a lagging reference or a lying
+    feed, ADR-0060), `crosscheck_dark` (the reference-block cross-check could not
+    complete for 20 consecutive checkpoints),
     `journal_broken`, `quarantine` (a non-empty quarantine set, ADR-0056),
     `reconcile_not_configured` (a follow deployment run with
     `--reconcile-every 0`). `degraded=none` otherwise.

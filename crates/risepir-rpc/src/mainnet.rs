@@ -88,6 +88,12 @@
 //!   withdrawal recipient is always drawn as well. Sampling bounds a feed that
 //!   corrupts *many* accounts; it does not catch a single-account, single-block
 //!   lie with any useful probability (`docs/threat-model.md` §6).
+//! - Each checkpoint also **cross-checks the whole block against the
+//!   reference** (ADR-0060, #55/#61): one `eth_getBlockByNumber(n, true)`
+//!   whose hash, parent hash, ordered transaction hashes and withdrawals must
+//!   equal the feed's and whose every sender must be in the feed's `changed`
+//!   set. A mismatch is re-fetched once and then halts like a value mismatch;
+//!   a `null` or failed reference answer is dark, never a halt.
 
 use std::collections::{HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -99,11 +105,12 @@ use ikpir_common::SimpleConfig;
 use rand::rngs::StdRng;
 use rand::seq::{index, IndexedRandom, SliceRandom};
 use rand::{Rng, SeedableRng};
-use risepir_feed::rpc::{Address, FetchedBlock, RpcClient, RpcFeed};
+use risepir_feed::rpc::{Address, FetchedBlock, ReferenceBlock, RpcClient, RpcFeed};
 use risepir_feed::snapshot;
 use risepir_feed::FeedError;
 use risepir_http::{
-    BlockApplyOutcome, HaltKind, NodeState, PirHttpClient, ReconcileHealth, StopKind,
+    BlockApplyOutcome, BlockCheckResult, HaltKind, NodeState, PirHttpClient, ReconcileHealth,
+    StopKind, REFERENCE_BEHIND_THRESHOLD,
 };
 use risepir_proto::{keccak256, Backend, Balance, BlockDelta, Geometry, ValueCodec};
 use risepir_server::{
@@ -1902,7 +1909,8 @@ async fn follow_loop(
                 changed,
                 credited,
                 hash: fetched_hash,
-                parent_hash: _,
+                parent_hash: fetched_parent_hash,
+                tx_hashes,
             } = fetched;
             // Defence in depth, not a fix: `BlockPrefetch::fetch(n)`
             // returns block `n`'s own task or nothing, so this cannot
@@ -2165,8 +2173,13 @@ async fn follow_loop(
                     &node,
                     n,
                     lag,
-                    &changed,
-                    &credited,
+                    &FeedBlock {
+                        hash: fetched_hash,
+                        parent_hash: fetched_parent_hash,
+                        tx_hashes: &tx_hashes,
+                        changed: &changed,
+                        credited: &credited,
+                    },
                     cfg.complete,
                     cfg.reconcile_samples,
                     cfg.reconcile_every,
@@ -2282,11 +2295,224 @@ trait ConfirmSource: Sync {
         addr: &Address,
         block: u64,
     ) -> impl std::future::Future<Output = Result<Balance, FeedError>> + Send;
+
+    /// `eth_getBlockByNumber(n, true)` against the independent provider,
+    /// parsed (ADR-0060): `Ok(None)` is the provider's `null`, `Err` a failed
+    /// or malformed answer. Neither is ever a verdict on the feed.
+    fn block_full(
+        &self,
+        n: u64,
+    ) -> impl std::future::Future<Output = Result<Option<ReferenceBlock>, FeedError>> + Send;
 }
 
 impl ConfirmSource for RpcClient {
     async fn balance_at(&self, addr: &Address, block: u64) -> Result<Balance, FeedError> {
         RpcClient::balance_at(self, addr, block).await
+    }
+
+    async fn block_full(&self, n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+        RpcClient::block_full(self, n).await
+    }
+}
+
+/// What the feed claims about the checkpointed block — the left-hand side of
+/// the reference cross-check (ADR-0060). Borrowed from the [`FetchedBlock`]
+/// the follow loop already holds; `credited` is the **full** withdrawal list
+/// (the partial-mode credit filter only ever touches the server-facing
+/// update, never this).
+struct FeedBlock<'a> {
+    hash: [u8; 32],
+    parent_hash: [u8; 32],
+    tx_hashes: &'a [[u8; 32]],
+    changed: &'a [(Address, Balance)],
+    credited: &'a [(Address, Balance)],
+}
+
+/// First index where two sequences differ, as `"index i"` or, when one is a
+/// strict prefix of the other, `"length"`.
+fn first_difference<T: PartialEq>(a: &[T], b: &[T]) -> String {
+    match a.iter().zip(b).position(|(x, y)| x != y) {
+        Some(i) => format!("first difference at index {i}"),
+        None => "one is a prefix of the other".to_string(),
+    }
+}
+
+/// The pure cross-check (ADR-0060): the feed's block against the
+/// reference's, no I/O. `Err` names the **first** failed check precisely
+/// (`number`, `hash`, `parentHash`, `transactions`, `withdrawals`,
+/// `sender completeness`) — it is what the operator reads in the halt
+/// reason.
+///
+/// Sender completeness: every transaction's sender pays gas (post-London a
+/// transaction's effective gas price is at least the base fee, which is
+/// positive), so its balance changes in its own transaction and it must
+/// appear in `changed`. Only *presence* is compared, never the value (a
+/// later transaction in the block may move it again).
+fn cross_check_block(n: u64, feed: &FeedBlock<'_>, r: &ReferenceBlock) -> Result<(), String> {
+    if r.number != n {
+        return Err(format!(
+            "number: the reference's block body is for height {}, asked for {n}",
+            r.number
+        ));
+    }
+    if r.hash != feed.hash {
+        return Err(format!(
+            "hash: feed says 0x{}, reference says 0x{}",
+            hex32(&feed.hash),
+            hex32(&r.hash)
+        ));
+    }
+    if r.parent_hash != feed.parent_hash {
+        return Err(format!(
+            "parentHash: feed says 0x{}, reference says 0x{}",
+            hex32(&feed.parent_hash),
+            hex32(&r.parent_hash)
+        ));
+    }
+    if r.tx_hashes != feed.tx_hashes {
+        return Err(format!(
+            "transactions: feed lists {} transaction(s), reference {} ({})",
+            feed.tx_hashes.len(),
+            r.tx_hashes.len(),
+            first_difference(feed.tx_hashes, &r.tx_hashes)
+        ));
+    }
+    if r.withdrawals != feed.credited {
+        return Err(format!(
+            "withdrawals: feed lists {} withdrawal(s), reference {} ({})",
+            feed.credited.len(),
+            r.withdrawals.len(),
+            first_difference(feed.credited, &r.withdrawals)
+        ));
+    }
+    let touched: HashSet<&Address> = feed.changed.iter().map(|(a, _)| a).collect();
+    for (i, from) in r.senders.iter().enumerate() {
+        if !touched.contains(from) {
+            return Err(format!(
+                "sender completeness: transaction {i} (0x{}) is sent by 0x{}, which is absent from \
+                 the feed's {} changed account(s)",
+                hex32(&r.tx_hashes[i]),
+                hex20(from),
+                feed.changed.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One checkpoint's reference-block cross-check (ADR-0060). `Ok` is how it
+/// ended short of a mismatch; `Err(reason)` is a confirmed mismatch — the
+/// integrity halt has **already been raised** on `node` ([`NodeState::halt`],
+/// as a value mismatch does) and the caller returns
+/// [`ReconcileOutcome::Halted`].
+///
+/// The first fetch is bounded by `deadline` (the checkpoint's, ADR-0057): a
+/// reference that is `null`, errors, is malformed, or is too slow is
+/// *dark* — it says nothing about the feed and never halts. A mismatch is
+/// re-fetched **once** (the discipline of ADR-0054): if the re-fetched block
+/// agrees with the feed it is logged `DEGRADED` and counts as verified;
+/// anything else — still different, `null`, or a failed fetch — halts, since
+/// a mismatch that cannot be cleared stays a mismatch. The re-fetch is not
+/// cut by `deadline` (it may already have passed on a slow first answer);
+/// the client's own 60 s / 32 MiB bound still applies, and it happens only
+/// on a mismatch.
+async fn crosscheck_block<C: ConfirmSource>(
+    confirm: &C,
+    node: &Arc<NodeState>,
+    n: u64,
+    feed: &FeedBlock<'_>,
+    deadline: tokio::time::Instant,
+) -> Result<BlockCheckResult, String> {
+    let first = match tokio::time::timeout_at(deadline, confirm.block_full(n)).await {
+        Ok(r) => r,
+        Err(_) => Err(FeedError::Rpc {
+            method: "eth_getBlockByNumber".to_string(),
+            detail: format!(
+                "no answer within the checkpoint deadline ({}s)",
+                RECONCILE_CHECKPOINT_DEADLINE.as_secs()
+            ),
+        }),
+    };
+    let detail = match first {
+        Ok(Some(r)) => match cross_check_block(n, feed, &r) {
+            Ok(()) => return Ok(BlockCheckResult::Verified),
+            Err(detail) => detail,
+        },
+        Ok(None) => return Ok(BlockCheckResult::ReferenceNull),
+        Err(e) => {
+            logln!(
+                "risepir-rpc mainnet: reconcile: block cross-check fetch at {n} failed ({e}); not verified"
+            );
+            return Ok(BlockCheckResult::Failed);
+        }
+    };
+    let outcome = match confirm.block_full(n).await {
+        Ok(Some(r2)) => match cross_check_block(n, feed, &r2) {
+            Ok(()) => {
+                degraded(&format!(
+                    "reconcile at block {n}: a block cross-check mismatch ({detail}) cleared on \
+                     re-fetch — treated as a transient reference disagreement, not a halt; if this \
+                     repeats, investigate the reference provider"
+                ));
+                return Ok(BlockCheckResult::Verified);
+            }
+            Err(d2) => format!("persisted on re-fetch ({d2})"),
+        },
+        Ok(None) => "the re-fetch returned null, so the mismatch could not be cleared".to_string(),
+        Err(e) => format!("the re-fetch failed ({e}), so the mismatch could not be cleared"),
+    };
+    let msg = format!(
+        "reconcile BLOCK MISMATCH at block {n} against the independent provider: {detail}; {outcome}"
+    );
+    node.halt(HaltKind::Reconcile, &msg);
+    Err(msg)
+}
+
+/// Logs one checkpoint's cross-check outcome and escalates a long
+/// not-verified streak (ADR-0060). Never `CRITICAL`, never a halt.
+fn note_block_check(
+    health: &ReconcileHealth,
+    result: BlockCheckResult,
+    n: u64,
+    feed: &FeedBlock<'_>,
+) {
+    match result {
+        BlockCheckResult::Verified => logln!(
+            "risepir-rpc mainnet: reconcile at block {n}: block cross-check ok vs independent provider \
+             ({} transaction(s), {} withdrawal(s), every sender present)",
+            feed.tx_hashes.len(),
+            feed.credited.len()
+        ),
+        BlockCheckResult::ReferenceNull => {
+            logln!(
+                "risepir-rpc mainnet: reconcile: WARNING: block {n}: the independent provider has no \
+                 such block (null) although the feed calls it finalized; block not cross-checked \
+                 ({} in a row)",
+                health.reference_behind
+            );
+            if health.reference_behind >= REFERENCE_BEHIND_THRESHOLD
+                && health
+                    .reference_behind
+                    .is_multiple_of(REFERENCE_BEHIND_THRESHOLD)
+            {
+                degraded(&format!(
+                    "the independent provider has answered null for {} consecutive checkpointed \
+                     blocks the feed calls finalized (last: {n}) — either the reference is lagging or \
+                     the feed's `finalized` is wrong; the blocks are unverified; following continues",
+                    health.reference_behind
+                ));
+            }
+        }
+        BlockCheckResult::Failed => {
+            if should_escalate(health.block_check_dark) {
+                degraded(&format!(
+                    "the reference-block cross-check has not completed for {} consecutive checkpoints \
+                     (last: {n}) — the independent provider's block fetches fail or are malformed; \
+                     blocks are unverified; following continues",
+                    health.block_check_dark
+                ));
+            }
+        }
     }
 }
 
@@ -2734,7 +2960,10 @@ fn maybe_escalate(health: &ReconcileHealth, reconcile_every: u64) {
     ));
 }
 
-/// Diff a random sample of block `n`'s own touched accounts against the
+/// First cross-check block `n` against the reference's own copy of it
+/// ([`crosscheck_block`], ADR-0060): a confirmed mismatch halts before any
+/// sampling, a `null`/failed/slow reference is dark and sampling goes on.
+/// Then diff a random sample of block `n`'s own touched accounts against the
 /// independent provider at height `n` ([`pick_samples`], ADR-0059: `samples`
 /// uniform draws from the deduplicated touched set, plus one withdrawal
 /// recipient in complete mode), classify the checkpoint
@@ -2785,18 +3014,18 @@ async fn reconcile<C: ConfirmSource>(
     node: &Arc<NodeState>,
     n: u64,
     lag: u64,
-    changed: &[(Address, Balance)],
-    credited: &[(Address, Balance)],
+    block: &FeedBlock<'_>,
     complete: bool,
     samples: usize,
     reconcile_every: u64,
     rng: &mut (impl Rng + Send),
     reservoir: &mut DeferredReservoir,
 ) -> ReconcileOutcome {
+    let (changed, credited_all) = (block.changed, block.credited);
     // Tx-changed accounts are exact in both modes; credited recipients
     // are only guaranteed tracked in complete mode (in partial mode the
     // withdrawal stratum is empty too).
-    let credited: &[(Address, Balance)] = if complete { credited } else { &[] };
+    let credited: &[(Address, Balance)] = if complete { credited_all } else { &[] };
     let union = dedup_addresses(changed.iter().chain(credited.iter()).map(|(a, _)| *a));
     // A quarantined key has no trustworthy slot (ADR-0056): the store would
     // read `0` for an unplaced key and another account's balance for an
@@ -2835,9 +3064,19 @@ async fn reconcile<C: ConfirmSource>(
         return ReconcileOutcome::Continued;
     }
 
+    // The whole-block cross-check comes first (ADR-0060): it is the one
+    // deterministic check, and it counts against the checkpoint's deadline.
+    let deadline = tokio::time::Instant::now() + RECONCILE_CHECKPOINT_DEADLINE;
+    match crosscheck_block(confirm, node, n, block, deadline).await {
+        Err(msg) => return ReconcileOutcome::Halted(msg),
+        Ok(result) => {
+            let health = node.record_block_check(result);
+            note_block_check(&health, result, n, block);
+        }
+    }
+
     let (picked, want) = pick_samples(rng, &candidates, &credited_pool, samples);
     let budget = want.saturating_mul(2);
-    let deadline = tokio::time::Instant::now() + RECONCILE_CHECKPOINT_DEADLINE;
     let outcomes = sample_reference(confirm, n, &picked, want, budget, deadline).await;
 
     let mut failures = FailureLogger::new();
@@ -3217,6 +3456,22 @@ mod tests {
         a
     }
 
+    /// A feed block with no transactions and zeroed hashes: for the tests
+    /// that exercise sampling, where the reference's block is `null` and the
+    /// cross-check is dark.
+    fn plain_block<'a>(
+        changed: &'a [(Address, Balance)],
+        credited: &'a [(Address, Balance)],
+    ) -> FeedBlock<'a> {
+        FeedBlock {
+            hash: [0; 32],
+            parent_hash: [0; 32],
+            tx_hashes: &[],
+            changed,
+            credited,
+        }
+    }
+
     /// A deadline that never matters to the test using it.
     fn far_deadline() -> tokio::time::Instant {
         tokio::time::Instant::now() + Duration::from_secs(3600)
@@ -3224,6 +3479,9 @@ mod tests {
 
     struct AlwaysFails;
     impl ConfirmSource for AlwaysFails {
+        async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+            Ok(None)
+        }
         async fn balance_at(&self, _addr: &Address, _block: u64) -> Result<Balance, FeedError> {
             Err(FeedError::Rpc {
                 method: "eth_getBalance".to_string(),
@@ -3234,6 +3492,9 @@ mod tests {
 
     struct AlwaysSucceeds;
     impl ConfirmSource for AlwaysSucceeds {
+        async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+            Ok(None)
+        }
         async fn balance_at(&self, _addr: &Address, _block: u64) -> Result<Balance, FeedError> {
             Ok(0)
         }
@@ -3301,6 +3562,9 @@ mod tests {
     async fn sample_reference_stops_at_deadline() {
         struct Slow;
         impl ConfirmSource for Slow {
+            async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+                Ok(None)
+            }
             async fn balance_at(&self, _addr: &Address, _block: u64) -> Result<Balance, FeedError> {
                 tokio::time::sleep(Duration::from_secs(20)).await;
                 Err(FeedError::Rpc {
@@ -3550,6 +3814,7 @@ mod tests {
             credited: Vec::new(),
             hash: [0xee; 32],
             parent_hash: [parent; 32],
+            tx_hashes: Vec::new(),
         }
     }
 
@@ -3652,6 +3917,9 @@ mod tests {
     async fn reconcile_mismatch_halts_with_a_cause_and_a_match_continues() {
         struct Reference(Balance);
         impl ConfirmSource for Reference {
+            async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+                Ok(None)
+            }
             async fn balance_at(&self, _a: &Address, _b: u64) -> Result<Balance, FeedError> {
                 Ok(self.0)
             }
@@ -3666,8 +3934,7 @@ mod tests {
             &node,
             3,
             0,
-            &changed,
-            &[],
+            &plain_block(&changed, &[]),
             true,
             8,
             1,
@@ -3683,8 +3950,7 @@ mod tests {
             &node,
             3,
             0,
-            &changed,
-            &[],
+            &plain_block(&changed, &[]),
             true,
             8,
             1,
@@ -3733,6 +3999,9 @@ mod tests {
         }
     }
     impl ConfirmSource for Scripted {
+        async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+            Ok(None)
+        }
         async fn balance_at(&self, _a: &Address, _b: u64) -> Result<Balance, FeedError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             match self.answers.lock().unwrap().pop_front() {
@@ -3756,8 +4025,7 @@ mod tests {
             node,
             3,
             0,
-            &[(addr, 100u128)],
-            &[],
+            &plain_block(&[(addr, 100u128)], &[]),
             true,
             8,
             1,
@@ -3881,6 +4149,9 @@ mod tests {
         }
     }
     impl ConfirmSource for Recording {
+        async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+            Ok(None)
+        }
         async fn balance_at(&self, a: &Address, _b: u64) -> Result<Balance, FeedError> {
             self.seen.lock().unwrap().push(*a);
             Ok(0)
@@ -3904,8 +4175,7 @@ mod tests {
             node,
             3,
             0,
-            &to_pairs(changed),
-            &to_pairs(credited),
+            &plain_block(&to_pairs(changed), &to_pairs(credited)),
             complete,
             samples,
             8,
@@ -4263,5 +4533,488 @@ mod tests {
         supervise_follow(node.clone(), None, handle).await;
         assert_eq!(node.follow_exit(), None);
         assert!(node.health_verdict(unix_now(), 1).healthy());
+    }
+
+    // ── ADR-0060 (#55/#61): reference-block cross-check ─────────────────
+
+    /// An honest checkpointed block, owned, so a test can mutate either side.
+    #[derive(Clone)]
+    struct Fx {
+        hash: [u8; 32],
+        parent_hash: [u8; 32],
+        tx_hashes: Vec<[u8; 32]>,
+        changed: Vec<(Address, Balance)>,
+        credited: Vec<(Address, Balance)>,
+    }
+
+    impl Fx {
+        /// Two transactions from `addr_for(1)` / `addr_for(2)` (one touched
+        /// account besides: `addr_for(3)`), one 5-gwei withdrawal to
+        /// `addr_for(4)` — at height 3, the tiny test node's head.
+        fn honest() -> Self {
+            Self {
+                hash: [0x11; 32],
+                parent_hash: [0x22; 32],
+                tx_hashes: vec![[0xa1; 32], [0xa2; 32]],
+                changed: vec![
+                    (addr_for(1), 10),
+                    (addr_for(2), 20),
+                    (addr_for(3), 30),
+                    (addr_for(4), 40),
+                ],
+                credited: vec![(addr_for(4), 5_000_000_000)],
+            }
+        }
+        fn view(&self) -> FeedBlock<'_> {
+            FeedBlock {
+                hash: self.hash,
+                parent_hash: self.parent_hash,
+                tx_hashes: &self.tx_hashes,
+                changed: &self.changed,
+                credited: &self.credited,
+            }
+        }
+        /// What an honest reference says about the same block.
+        fn reference(&self) -> ReferenceBlock {
+            ReferenceBlock {
+                number: 3,
+                hash: self.hash,
+                parent_hash: self.parent_hash,
+                tx_hashes: self.tx_hashes.clone(),
+                senders: vec![addr_for(1), addr_for(2)],
+                withdrawals: self.credited.clone(),
+            }
+        }
+    }
+
+    /// A reference whose `block_full` answers from a script, one entry per
+    /// call (`Ok(None)` = `null`, `Err` = a failed fetch; exhausted = a
+    /// failed fetch), counting calls. Balance fetches always fail, so a
+    /// checkpoint's sampling is dark and the cross-check is all that speaks.
+    struct BlockScript {
+        blocks: std::sync::Mutex<VecDeque<Result<Option<ReferenceBlock>, ()>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl BlockScript {
+        fn new(blocks: impl IntoIterator<Item = Result<Option<ReferenceBlock>, ()>>) -> Self {
+            Self {
+                blocks: std::sync::Mutex::new(blocks.into_iter().collect()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn always(block: ReferenceBlock) -> Self {
+            Self::new(std::iter::repeat_n(Ok(Some(block)), 8))
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl ConfirmSource for BlockScript {
+        async fn balance_at(&self, _a: &Address, _b: u64) -> Result<Balance, FeedError> {
+            Err(FeedError::Rpc {
+                method: "eth_getBalance".to_string(),
+                detail: "stub: no balances".to_string(),
+            })
+        }
+        async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.blocks.lock().unwrap().pop_front() {
+                Some(Ok(b)) => Ok(b),
+                _ => Err(FeedError::Rpc {
+                    method: "eth_getBlockByNumber".to_string(),
+                    detail: "stub: scripted failure".to_string(),
+                }),
+            }
+        }
+    }
+
+    /// One checkpoint at block 3 of `fx` against `confirm`.
+    async fn checkpoint_of(
+        confirm: &BlockScript,
+        node: &Arc<NodeState>,
+        fx: &Fx,
+    ) -> ReconcileOutcome {
+        let mut reservoir = DeferredReservoir::default();
+        reconcile(
+            confirm,
+            node,
+            3,
+            0,
+            &fx.view(),
+            true,
+            8,
+            1,
+            &mut StdRng::seed_from_u64(1),
+            &mut reservoir,
+        )
+        .await
+    }
+
+    /// Asserts a checkpoint halted on the block cross-check, with the
+    /// failed check named; returns the reason.
+    fn assert_halted_on(out: ReconcileOutcome, node: &Arc<NodeState>, check: &str) -> String {
+        match out {
+            ReconcileOutcome::Halted(msg) => {
+                assert!(msg.contains("BLOCK MISMATCH at block 3"), "{msg}");
+                assert!(msg.contains(check), "expected `{check}` in: {msg}");
+                // Through the same path a value mismatch takes.
+                assert!(node.is_halted());
+                assert!(node.reconcile_health().halted);
+                let info = node.halt_info().unwrap();
+                assert_eq!(info.kind, HaltKind::Reconcile);
+                assert!(info.reason.contains(check), "{}", info.reason);
+                msg
+            }
+            ReconcileOutcome::Continued => panic!("a `{check}` mismatch must halt"),
+        }
+    }
+
+    #[tokio::test]
+    async fn crosscheck_passes_on_matching_block() {
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let confirm = BlockScript::always(fx.reference());
+        let out = checkpoint_of(&confirm, &node, &fx).await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(confirm.calls(), 1, "one block request per checkpoint");
+        assert!(!node.is_halted());
+        let h = node.reconcile_health();
+        assert_eq!((h.block_checks_total, h.block_check_dark), (1, 0));
+    }
+
+    /// Only presence is compared for senders: a sender whose balance in
+    /// `changed` is whatever a later transaction left it at passes.
+    #[test]
+    fn sender_presence_not_value_is_what_is_compared() {
+        let mut fx = Fx::honest();
+        fx.changed[0].1 = 0;
+        assert_eq!(cross_check_block(3, &fx.view(), &fx.reference()), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn crosscheck_halts_on_hash_mismatch() {
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let mut bad = fx.reference();
+        bad.hash = [0x99; 32];
+        let confirm = BlockScript::always(bad);
+        let out = checkpoint_of(&confirm, &node, &fx).await;
+        let msg = assert_halted_on(out, &node, "hash: feed says 0x1111");
+        assert!(msg.contains("persisted on re-fetch"), "{msg}");
+        assert_eq!(confirm.calls(), 2, "one re-fetch, no retry loop");
+    }
+
+    #[tokio::test]
+    async fn crosscheck_halts_on_parent_hash_mismatch() {
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let mut bad = fx.reference();
+        bad.parent_hash = [0x99; 32];
+        let out = checkpoint_of(&BlockScript::always(bad), &node, &fx).await;
+        assert_halted_on(out, &node, "parentHash: feed says 0x2222");
+    }
+
+    #[tokio::test]
+    async fn crosscheck_halts_on_a_reference_body_for_another_height() {
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let mut bad = fx.reference();
+        bad.number = 4;
+        let out = checkpoint_of(&BlockScript::always(bad), &node, &fx).await;
+        assert_halted_on(
+            out,
+            &node,
+            "number: the reference's block body is for height 4",
+        );
+    }
+
+    #[tokio::test]
+    async fn crosscheck_halts_on_tx_list_mismatch() {
+        // Reordered.
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let mut reordered = fx.reference();
+        reordered.tx_hashes.reverse();
+        let out = checkpoint_of(&BlockScript::always(reordered), &node, &fx).await;
+        let msg = assert_halted_on(out, &node, "transactions: feed lists 2");
+        assert!(msg.contains("first difference at index 0"), "{msg}");
+
+        // The feed dropped the last transaction.
+        let mut fx = Fx::honest();
+        let reference = fx.reference();
+        fx.tx_hashes.pop();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let out = checkpoint_of(&BlockScript::always(reference), &node, &fx).await;
+        let msg = assert_halted_on(
+            out,
+            &node,
+            "transactions: feed lists 1 transaction(s), reference 2",
+        );
+        assert!(msg.contains("prefix"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn crosscheck_halts_on_withdrawals_mismatch() {
+        // The feed dropped the withdrawal.
+        let mut fx = Fx::honest();
+        let reference = fx.reference();
+        fx.credited.clear();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let out = checkpoint_of(&BlockScript::always(reference), &node, &fx).await;
+        assert_halted_on(out, &node, "withdrawals: feed lists 0");
+
+        // The feed altered an amount.
+        let mut fx = Fx::honest();
+        let reference = fx.reference();
+        fx.credited[0].1 += 1_000_000_000;
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let out = checkpoint_of(&BlockScript::always(reference), &node, &fx).await;
+        assert_halted_on(
+            out,
+            &node,
+            "withdrawals: feed lists 1 withdrawal(s), reference 1",
+        );
+
+        // The feed invented one.
+        let mut fx = Fx::honest();
+        let reference = fx.reference();
+        fx.credited.push((addr_for(9), 7));
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let out = checkpoint_of(&BlockScript::always(reference), &node, &fx).await;
+        assert_halted_on(out, &node, "withdrawals: feed lists 2");
+    }
+
+    /// The #55 omission attack: the feed's `changed` set simply lacks an
+    /// account the block's transactions touched, so no sample can ever land
+    /// on it. The reference names the sender; the checkpoint halts.
+    #[tokio::test]
+    async fn feed_omitting_a_sender_is_halted() {
+        let mut fx = Fx::honest();
+        let reference = fx.reference();
+        fx.changed.retain(|(a, _)| *a != addr_for(2));
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let out = checkpoint_of(&BlockScript::always(reference), &node, &fx).await;
+        let msg = assert_halted_on(out, &node, "sender completeness: transaction 1");
+        assert!(msg.contains(&hex20(&addr_for(2))), "{msg}");
+    }
+
+    /// ADR-0054's discipline for the block check: a mismatch the re-fetch
+    /// clears is `DEGRADED`, not a halt.
+    #[tokio::test]
+    async fn transient_reference_mismatch_cleared_by_refetch_does_not_halt() {
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let mut bad = fx.reference();
+        bad.tx_hashes.pop();
+        bad.senders.pop();
+        let confirm = BlockScript::new([Ok(Some(bad)), Ok(Some(fx.reference()))]);
+        let out = checkpoint_of(&confirm, &node, &fx).await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(confirm.calls(), 2);
+        assert!(!node.is_halted());
+        assert_eq!(node.reconcile_health().block_checks_total, 1);
+    }
+
+    /// A mismatch that cannot be cleared stays a mismatch, as for values:
+    /// the re-fetch returning `null` or failing halts.
+    #[tokio::test]
+    async fn crosscheck_mismatch_with_unclearable_refetch_halts() {
+        for second in [Ok(None), Err(())] {
+            let fx = Fx::honest();
+            let node = tiny_node(3, addr_for(1), 10).await;
+            let mut bad = fx.reference();
+            bad.hash = [0x99; 32];
+            let confirm = BlockScript::new([Ok(Some(bad)), second]);
+            let out = checkpoint_of(&confirm, &node, &fx).await;
+            let msg = assert_halted_on(out, &node, "hash: feed says");
+            assert!(msg.contains("could not be cleared"), "{msg}");
+        }
+    }
+
+    /// A reference that does not answer says nothing about the feed: `null`
+    /// and a failed fetch are dark, never a halt, and make no re-fetch.
+    #[tokio::test]
+    async fn reference_null_or_error_is_dark_not_halt() {
+        for answer in [Ok(None), Err(())] {
+            let fx = Fx::honest();
+            let node = tiny_node(3, addr_for(1), 10).await;
+            let confirm = BlockScript::new([answer]);
+            let out = checkpoint_of(&confirm, &node, &fx).await;
+            assert!(matches!(out, ReconcileOutcome::Continued));
+            assert_eq!(confirm.calls(), 1, "no re-fetch without a mismatch");
+            assert!(!node.is_halted());
+            let h = node.reconcile_health();
+            assert_eq!((h.block_checks_total, h.block_check_dark), (0, 1));
+        }
+    }
+
+    /// Over the checkpoint deadline is dark too: paused time makes the stub
+    /// reference take 120 virtual seconds against the 60 s deadline.
+    #[tokio::test(start_paused = true)]
+    async fn reference_over_deadline_is_dark_not_halt() {
+        struct Slow;
+        impl ConfirmSource for Slow {
+            async fn balance_at(&self, _a: &Address, _b: u64) -> Result<Balance, FeedError> {
+                Ok(0)
+            }
+            async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                Ok(Some(Fx::honest().reference()))
+            }
+        }
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let mut reservoir = DeferredReservoir::default();
+        let out = reconcile(
+            &Slow,
+            &node,
+            3,
+            0,
+            &fx.view(),
+            true,
+            8,
+            1,
+            &mut StdRng::seed_from_u64(1),
+            &mut reservoir,
+        )
+        .await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert!(!node.is_halted());
+        assert_eq!(node.reconcile_health().block_check_dark, 1);
+    }
+
+    /// R-B §3.3 item 8: a run of `null`s for blocks the feed calls
+    /// finalized degrades `/healthz` at the threshold; one completed
+    /// cross-check clears it; never a halt.
+    #[tokio::test]
+    async fn reference_behind_counter_degrades_after_threshold() {
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        for k in 1..=REFERENCE_BEHIND_THRESHOLD {
+            let confirm = BlockScript::new([Ok(None)]);
+            let out = checkpoint_of(&confirm, &node, &fx).await;
+            assert!(matches!(out, ReconcileOutcome::Continued));
+            let degraded = node
+                .health_verdict(unix_now(), 3)
+                .degraded
+                .contains(&"reference_behind");
+            assert_eq!(
+                degraded,
+                k >= REFERENCE_BEHIND_THRESHOLD,
+                "after {k} null(s)"
+            );
+        }
+        assert_eq!(
+            node.reconcile_health().reference_behind,
+            REFERENCE_BEHIND_THRESHOLD
+        );
+        assert!(!node.is_halted());
+
+        let confirm = BlockScript::always(fx.reference());
+        checkpoint_of(&confirm, &node, &fx).await;
+        assert_eq!(node.reconcile_health().reference_behind, 0);
+        assert!(!node
+            .health_verdict(unix_now(), 3)
+            .degraded
+            .contains(&"reference_behind"));
+    }
+
+    /// A deferred (catch-up) checkpoint asks the reference nothing.
+    #[tokio::test]
+    async fn deferred_checkpoint_makes_no_block_request() {
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let confirm = BlockScript::always(fx.reference());
+        let mut reservoir = DeferredReservoir::default();
+        let out = reconcile(
+            &confirm,
+            &node,
+            3,
+            RECENT_DEPTH_BLOCKS + 1,
+            &fx.view(),
+            true,
+            8,
+            1,
+            &mut StdRng::seed_from_u64(1),
+            &mut reservoir,
+        )
+        .await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(confirm.calls(), 0);
+    }
+
+    /// The cross-check compares the FULL withdrawal list even in partial
+    /// mode, where sampling's own credited set is empty.
+    #[tokio::test]
+    async fn partial_mode_still_compares_the_full_withdrawal_list() {
+        let mut fx = Fx::honest();
+        let reference = fx.reference();
+        fx.credited.clear();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let mut reservoir = DeferredReservoir::default();
+        let out = reconcile(
+            &BlockScript::always(reference),
+            &node,
+            3,
+            0,
+            &fx.view(),
+            false,
+            8,
+            1,
+            &mut StdRng::seed_from_u64(1),
+            &mut reservoir,
+        )
+        .await;
+        assert_halted_on(out, &node, "withdrawals: feed lists 0");
+    }
+
+    // ── live gate (ADR-0060) ────────────────────────────────────────────
+
+    /// **The false-positive gate.** For recent finalized mainnet blocks, the
+    /// feed's block (dRPC, as `RpcFeed` builds it) must pass the full
+    /// cross-check against the reference's (publicnode) — hash, parent hash,
+    /// transactions, withdrawals and sender completeness. A failure here
+    /// would be a false positive in production, and a false positive is an
+    /// outage until re-bootstrap. Read-only, sequential, ~20 blocks:
+    /// `cargo test -p risepir-rpc --release -- --ignored live_crosscheck`.
+    #[tokio::test]
+    #[ignore = "live network: dRPC + publicnode"]
+    async fn live_crosscheck_passes_on_honest_blocks() {
+        const BLOCKS: u64 = 20;
+        let feed = RpcFeed::new("https://eth.drpc.org", 1)
+            .await
+            .expect("connect + chain id 1");
+        let reference = RpcClient::new("https://ethereum-rpc.publicnode.com");
+        let finalized = feed.finalized().await.expect("finalized");
+        let (mut passed, mut failures) = (0u64, Vec::new());
+        let (mut txs, mut credited) = (0usize, 0usize);
+        for n in (finalized - BLOCKS + 1)..=finalized {
+            let fetched = feed.block_update(n).await.expect("feed block_update");
+            let r = reference
+                .block_full(n)
+                .await
+                .expect("reference block_full")
+                .unwrap_or_else(|| {
+                    panic!("the reference has no block {n} (finalized {finalized})")
+                });
+            let view = FeedBlock {
+                hash: fetched.hash,
+                parent_hash: fetched.parent_hash,
+                tx_hashes: &fetched.tx_hashes,
+                changed: &fetched.changed,
+                credited: &fetched.credited,
+            };
+            txs += fetched.tx_hashes.len();
+            credited += fetched.credited.len();
+            match cross_check_block(n, &view, &r) {
+                Ok(()) => passed += 1,
+                Err(why) => failures.push(format!("block {n}: {why}")),
+            }
+        }
+        println!(
+            "live cross-check: {passed}/{BLOCKS} honest blocks passed ({txs} transactions, \
+             {credited} withdrawals) up to finalized {finalized}"
+        );
+        assert!(failures.is_empty(), "FALSE POSITIVES: {failures:#?}");
     }
 }

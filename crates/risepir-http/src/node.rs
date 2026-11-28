@@ -179,6 +179,32 @@ pub struct ReconcileHealth {
     /// §4) — a gauge, not a counter: it grows as blind checkpoints queue
     /// candidates and shrinks as later checkpoints drain them.
     pub reservoir_len: u64,
+    /// Checkpoints whose reference-block cross-check completed and passed
+    /// (ADR-0060), summed across this process.
+    pub block_checks_total: u64,
+    /// Consecutive checkpoints whose reference-block cross-check could not
+    /// complete — the reference answered `null` or the fetch/parse failed.
+    /// Reset by a completed one. A reference that serves balances but not
+    /// blocks would otherwise leave the whole cross-check silently off.
+    pub block_check_dark: u64,
+    /// Of the current [`Self::block_check_dark`] streak's kind: consecutive
+    /// checkpoints where the reference answered `null` for a block at or
+    /// below the feed's finalized height (it is lagging, or the feed lies
+    /// about `finalized`). Reset by any non-`null` answer.
+    pub reference_behind: u64,
+}
+
+/// How one checkpoint's reference-block cross-check ended, short of a
+/// mismatch (a mismatch halts and is never recorded here) — what
+/// [`NodeState::record_block_check`] takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockCheckResult {
+    /// Every compared field matched (possibly after one re-fetch).
+    Verified,
+    /// The reference answered `null` for the block.
+    ReferenceNull,
+    /// The reference could not be asked, timed out, or answered malformed.
+    Failed,
 }
 
 /// How long, in seconds, the follow loop may go without applying a block
@@ -199,6 +225,14 @@ pub const FOLLOW_STALL_SECS: u64 = 900;
 /// line and the health line can never disagree about when the streak became
 /// worth an operator's attention.
 pub const DARK_ESCALATION_THRESHOLD: u64 = 20;
+
+/// Consecutive checkpoints at which the *reference* answering `null` for a
+/// block the feed calls finalized is reported (`degraded=reference_behind` on
+/// `GET /healthz` and a `DEGRADED` log line, ADR-0060). Small on purpose: a
+/// finalized block is ~13 minutes old, so a healthy reference has it, and a
+/// run of nulls means a lagging reference or a feed lying about `finalized`
+/// — worth a look, never a halt (ADR-0027).
+pub const REFERENCE_BEHIND_THRESHOLD: u64 = 5;
 
 /// Longest `follow_exit_reason` `GET /healthz` echoes, in characters.
 const MAX_EXIT_REASON_CHARS: usize = 300;
@@ -791,6 +825,30 @@ impl NodeState {
         *h
     }
 
+    /// Record one checkpoint's reference-block cross-check outcome
+    /// ([`BlockCheckResult`], ADR-0060) and return the updated snapshot.
+    /// A checkpoint that never asked (deferred while catching up) records
+    /// nothing.
+    pub fn record_block_check(&self, result: BlockCheckResult) -> ReconcileHealth {
+        let mut h = self.reconcile_lock();
+        match result {
+            BlockCheckResult::Verified => {
+                h.block_checks_total += 1;
+                h.block_check_dark = 0;
+                h.reference_behind = 0;
+            }
+            BlockCheckResult::ReferenceNull => {
+                h.block_check_dark += 1;
+                h.reference_behind += 1;
+            }
+            BlockCheckResult::Failed => {
+                h.block_check_dark += 1;
+                h.reference_behind = 0;
+            }
+        }
+        *h
+    }
+
     /// Record one deferred-reservoir address successfully verified
     /// (ADR-0036 §4) — the same "completed comparison" convention
     /// [`ReconcileHealth::comparisons_total`] uses, counted separately into
@@ -990,7 +1048,9 @@ impl NodeState {
     /// measure from process start until the first apply/poll lands.
     ///
     /// Degraded (still `200`): a reconcile dark/deferred streak at
-    /// [`DARK_ESCALATION_THRESHOLD`], a broken journal, a non-empty
+    /// [`DARK_ESCALATION_THRESHOLD`], a run of [`REFERENCE_BEHIND_THRESHOLD`]
+    /// `null` reference blocks or a long streak of cross-checks that could not
+    /// complete (ADR-0060), a broken journal, a non-empty
     /// quarantine set (ADR-0056), a follow
     /// deployment with reconcile switched off. Follow checks are skipped
     /// wholesale when no loop is configured (mock/demo).
@@ -1039,6 +1099,13 @@ impl NodeState {
                 } else {
                     "reconcile_dark"
                 });
+        }
+        // ADR-0060: the reference-block cross-check is off or the reference
+        // is behind the feed's finalized height. Never unhealthy.
+        if rh.reference_behind >= REFERENCE_BEHIND_THRESHOLD {
+            v.degraded.push("reference_behind");
+        } else if rh.block_check_dark >= DARK_ESCALATION_THRESHOLD {
+            v.degraded.push("crosscheck_dark");
         }
         if self.save_lock().journal_broken {
             v.degraded.push("journal_broken");

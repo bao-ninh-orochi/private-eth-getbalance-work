@@ -278,6 +278,7 @@ mod tests {
             credited: Vec::new(),
             hash: [0; 32],
             parent_hash: [0; 32],
+            tx_hashes: Vec::new(),
         }
     }
 

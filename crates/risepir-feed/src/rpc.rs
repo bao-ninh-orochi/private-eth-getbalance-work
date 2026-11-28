@@ -338,6 +338,23 @@ impl RpcClient {
         let value = parse_hex_u128(s).map_err(|e| parse_err("eth_getBalance", &e))?;
         Ok((value, s.to_string()))
     }
+
+    /// `eth_getBlockByNumber(n, true)` parsed for the checkpoint
+    /// cross-check (ADR-0060): `Ok(None)` when the provider answers `null`
+    /// (it does not have block `n` — lagging, or pruned), `Err` when it
+    /// cannot be asked or its answer is malformed. Neither is a verdict on
+    /// the feed; the caller treats both as "the reference did not answer".
+    /// Bounded like every `eth_getBlockByNumber` call (32 MiB, 60 s,
+    /// ADR-0057).
+    pub async fn block_full(&self, n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+        let block = self
+            .call("eth_getBlockByNumber", json!([format!("0x{n:x}"), true]))
+            .await?;
+        if block.is_null() {
+            return Ok(None);
+        }
+        parse_reference_block(n, &block).map(Some)
+    }
 }
 
 /// Why a bounded body read stopped.
@@ -643,6 +660,7 @@ impl RpcFeed {
             credited,
             hash: binding.hash,
             parent_hash: binding.parent_hash,
+            tx_hashes: binding.tx_hashes,
         })
     }
 }
@@ -666,15 +684,22 @@ pub struct FetchedBlock {
     pub hash: [u8; 32],
     /// The parent hash the block body claims (shape-checked, as `hash`).
     pub parent_hash: [u8; 32],
+    /// The body's transaction hashes, in block order. With `hash`,
+    /// `parent_hash`, `credited` (the withdrawals, in order) and the senders
+    /// implied by `changed`, this is what the reference cross-check compares
+    /// at a checkpoint (ADR-0060).
+    pub tx_hashes: Vec<[u8; 32]>,
 }
 
 /// What [`validate_block_binding`] extracts from a body it accepted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockBinding {
     /// The block's own `hash`.
     pub hash: [u8; 32],
     /// The block's `parentHash`.
     pub parent_hash: [u8; 32],
+    /// The body's transaction hashes, in order (each shape-checked).
+    pub tx_hashes: Vec<[u8; 32]>,
 }
 
 /// Checks that the `eth_getBlockByNumber(n, false)` body and the
@@ -729,6 +754,18 @@ pub fn validate_block_binding(
             if traced.len() == 1 { "y" } else { "ies" }
         )));
     }
+    let mut tx_hashes = Vec::with_capacity(txs.len());
+    for (i, tx) in txs.iter().enumerate() {
+        let s = tx
+            .as_str()
+            .ok_or_else(|| parse_err(M, &format!("transactions[{i}] is not a hash string")))?;
+        tx_hashes.push(parse_hash32(s).ok_or_else(|| {
+            parse_err(
+                M,
+                &format!("transactions[{i}] is not 0x + 64 hex digits: {s:.80?}"),
+            )
+        })?);
+    }
     for (i, (tx, entry)) in txs.iter().zip(traced).enumerate() {
         let Some(claimed) = entry.get("txHash") else {
             continue; // not every tracer emits it; the length check above still applies
@@ -748,17 +785,101 @@ pub fn validate_block_binding(
 
     require_withdrawals(n, block)?;
 
-    let hash_field = |name: &str| -> Result<[u8; 32], FeedError> {
-        let s = block
-            .get(name)
-            .and_then(Value::as_str)
-            .ok_or_else(|| parse_err(M, &format!("missing {name}")))?;
-        parse_hash32(s)
-            .ok_or_else(|| parse_err(M, &format!("{name} is not 0x + 64 hex digits: {s:.80?}")))
-    };
     Ok(BlockBinding {
-        hash: hash_field("hash")?,
-        parent_hash: hash_field("parentHash")?,
+        hash: block_hash_field(block, "hash")?,
+        parent_hash: block_hash_field(block, "parentHash")?,
+        tx_hashes,
+    })
+}
+
+/// A 32-byte hash member of a block body, length-checked before decoding.
+fn block_hash_field(block: &Value, name: &str) -> Result<[u8; 32], FeedError> {
+    const M: &str = "eth_getBlockByNumber";
+    let s = block
+        .get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| parse_err(M, &format!("missing {name}")))?;
+    parse_hash32(s)
+        .ok_or_else(|| parse_err(M, &format!("{name} is not 0x + 64 hex digits: {s:.80?}")))
+}
+
+/// What an independent operator's `eth_getBlockByNumber(n, true)` says about
+/// block `n` — exactly the fields the checkpoint cross-check compares with
+/// the feed's body (ADR-0060). Parsed by [`parse_reference_block`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceBlock {
+    /// The body's own `number` (the cross-check requires it to be the height
+    /// that was asked for).
+    pub number: u64,
+    /// The block's `hash`.
+    pub hash: [u8; 32],
+    /// The block's `parentHash`.
+    pub parent_hash: [u8; 32],
+    /// `transactions[].hash`, in block order.
+    pub tx_hashes: Vec<[u8; 32]>,
+    /// `transactions[].from`, index-aligned with `tx_hashes`.
+    pub senders: Vec<Address>,
+    /// `(address, amount_wei)` per withdrawal, in block order — the same
+    /// reading of the body as [`credits_from_block`].
+    pub withdrawals: Vec<(Address, Balance)>,
+}
+
+/// Parses an `eth_getBlockByNumber(n, true)` result into a
+/// [`ReferenceBlock`]. Every field the cross-check relies on must be present
+/// and well-formed (hash lengths are checked before decoding); anything else
+/// is an error, which the caller treats as "the reference did not answer"
+/// — never as a verdict on the feed. `n` is the height that was asked for;
+/// it only decides whether a `withdrawals` list is mandatory
+/// ([`SHANGHAI_BLOCK`]) — whether the body's own `number` equals `n` is the
+/// cross-check's business.
+pub fn parse_reference_block(n: u64, block: &Value) -> Result<ReferenceBlock, FeedError> {
+    const M: &str = "eth_getBlockByNumber";
+    let number = block
+        .get("number")
+        .and_then(Value::as_str)
+        .ok_or_else(|| parse_err(M, "missing number"))?;
+    let number = parse_hex_u128(number).map_err(|e| parse_err(M, &e))?;
+    let number =
+        u64::try_from(number).map_err(|_| parse_err(M, "block number does not fit u64"))?;
+
+    let txs = block
+        .get("transactions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| parse_err(M, "missing transactions array"))?;
+    let mut tx_hashes = Vec::with_capacity(txs.len());
+    let mut senders = Vec::with_capacity(txs.len());
+    for (i, tx) in txs.iter().enumerate() {
+        let field = |name: &str| {
+            tx.get(name).and_then(Value::as_str).ok_or_else(|| {
+                parse_err(
+                    M,
+                    &format!("transactions[{i}] has no {name} (is it a full transaction object?)"),
+                )
+            })
+        };
+        let h = field("hash")?;
+        tx_hashes.push(parse_hash32(h).ok_or_else(|| {
+            parse_err(
+                M,
+                &format!("transactions[{i}].hash is not 0x + 64 hex digits: {h:.80?}"),
+            )
+        })?);
+        let f = field("from")?;
+        senders.push(parse_address(f).ok_or_else(|| {
+            parse_err(
+                M,
+                &format!("transactions[{i}].from is not 0x + 40 hex digits: {f:.80?}"),
+            )
+        })?);
+    }
+
+    Ok(ReferenceBlock {
+        number,
+        hash: block_hash_field(block, "hash")?,
+        parent_hash: block_hash_field(block, "parentHash")?,
+        tx_hashes,
+        senders,
+        withdrawals: credits_from_block(n, block)?,
     })
 }
 
@@ -1273,6 +1394,23 @@ mod tests {
         let b = validate_block_binding(100, &body(100, &txs), &trace_for(&txs)).unwrap();
         assert_eq!(b.hash, [0x11; 32]);
         assert_eq!(b.parent_hash, [0x22; 32]);
+        assert_eq!(b.tx_hashes, vec![[0xaa; 32], [0xbb; 32]]);
+    }
+
+    #[test]
+    fn malformed_transaction_hash_in_body_is_rejected() {
+        for bad in [
+            serde_json::json!(["0xaaaa"]),
+            serde_json::json!([7]),
+            serde_json::json!([{"hash": TX_A}]),
+        ] {
+            let mut b = body(100, &[TX_A]);
+            b["transactions"] = bad.clone();
+            assert!(
+                validate_block_binding(100, &b, &trace_for(&[TX_A])).is_err(),
+                "accepted transactions = {bad}"
+            );
+        }
     }
 
     #[test]
@@ -1391,6 +1529,99 @@ mod tests {
             b[field] = serde_json::json!(7);
             assert!(validate_block_binding(100, &b, &trace_for(&txs)).is_err());
         }
+    }
+
+    // ── parse_reference_block (ADR-0060) ───────────────────────────────
+
+    /// A realistic `eth_getBlockByNumber(n, true)` body: full transaction
+    /// objects (only the members the parser reads), post-Shanghai.
+    fn reference_body(n: u64) -> Value {
+        serde_json::json!({
+            "number": format!("0x{n:x}"),
+            "hash": H1,
+            "parentHash": H2,
+            "transactions": [
+                {"hash": TX_A, "from": a_hex(0x01), "nonce": "0x1"},
+                {"hash": TX_B, "from": a_hex(0x02), "nonce": "0x7"},
+            ],
+            "withdrawals": [
+                {"index": "0x1", "validatorIndex": "0x2", "address": a_hex(0x03), "amount": "0x5"},
+            ],
+        })
+    }
+
+    #[test]
+    fn reference_block_parses_every_compared_field() {
+        let n = SHANGHAI_BLOCK + 10;
+        let r = parse_reference_block(n, &reference_body(n)).unwrap();
+        assert_eq!(r.number, n);
+        assert_eq!(r.hash, [0x11; 32]);
+        assert_eq!(r.parent_hash, [0x22; 32]);
+        assert_eq!(r.tx_hashes, vec![[0xaa; 32], [0xbb; 32]]);
+        assert_eq!(r.senders, vec![a(0x01), a(0x02)]);
+        assert_eq!(r.withdrawals, vec![(a(0x03), 5 * WEI_PER_GWEI)]);
+    }
+
+    #[test]
+    fn malformed_reference_block_is_an_error_not_a_verdict() {
+        let n = SHANGHAI_BLOCK + 10;
+        let long = format!("0x{}", "11".repeat(33));
+        let mut cases: Vec<(&str, Value)> = Vec::new();
+        let mut case = |what: &'static str, f: &dyn Fn(&mut Value)| {
+            let mut b = reference_body(n);
+            f(&mut b);
+            cases.push((what, b));
+        };
+        case("missing number", &|b| {
+            b.as_object_mut().unwrap().remove("number");
+        });
+        case("number without 0x", &|b| {
+            b["number"] = serde_json::json!("12")
+        });
+        case("short hash", &|b| b["hash"] = serde_json::json!("0x1111"));
+        case("65-digit parentHash", &|b| {
+            b["parentHash"] = serde_json::json!(long.clone())
+        });
+        case("missing hash", &|b| {
+            b.as_object_mut().unwrap().remove("hash");
+        });
+        case("missing transactions", &|b| {
+            b.as_object_mut().unwrap().remove("transactions");
+        });
+        case("transactions as bare hashes", &|b| {
+            b["transactions"] = serde_json::json!([TX_A, TX_B])
+        });
+        case("tx without from", &|b| {
+            b["transactions"][1].as_object_mut().unwrap().remove("from");
+        });
+        case("tx with a short from", &|b| {
+            b["transactions"][0]["from"] = serde_json::json!("0x1234")
+        });
+        case("tx with a bad hash", &|b| {
+            b["transactions"][0]["hash"] = serde_json::json!("0xzz")
+        });
+        case("post-Shanghai without withdrawals", &|b| {
+            b.as_object_mut().unwrap().remove("withdrawals");
+        });
+        case("withdrawal without amount", &|b| {
+            b["withdrawals"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("amount");
+        });
+        for (what, b) in cases {
+            assert!(
+                parse_reference_block(n, &b).is_err(),
+                "accepted a reference block with: {what}"
+            );
+        }
+        // Pre-Shanghai, a missing withdrawals list is fine (empty).
+        let mut pre = reference_body(100);
+        pre.as_object_mut().unwrap().remove("withdrawals");
+        assert!(parse_reference_block(100, &pre)
+            .unwrap()
+            .withdrawals
+            .is_empty());
     }
 
     // ── hex parsing ─────────────────────────────────────────────────────

@@ -415,6 +415,8 @@ pub struct MainnetConfig {
     pub partial_capacity: u64,
     /// Opt-in proxy for non-private methods (ADR-0012).
     pub proxy_upstream: Option<String>,
+    /// `--allow-host` / `--allow-origin` for the JSON-RPC port (ADR-0067).
+    pub rpc_guard: crate::rpc::RpcGuard,
     /// `--prefetch <k>` (ADR-0047): how many block updates the follow
     /// loop may fetch **concurrently** while it applies them in strictly
     /// increasing block order. `1` (the default) reproduces the
@@ -536,6 +538,7 @@ impl Default for MainnetConfig {
             partial: false,
             partial_capacity: 4_000_000,
             proxy_upstream: None,
+            rpc_guard: crate::rpc::RpcGuard::default(),
             // 1 = the pre-ADR-0047 loop's call sequence and retry
             // semantics (see `MainnetConfig::prefetch`). Prefetching is
             // opt-in: it is a catch-up accelerator, and the default
@@ -1520,7 +1523,7 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
         .unwrap_or_else(|e| die(format!("bind JSON-RPC port {}: {e}", cfg.rpc_port)));
     let rpc_addr = rpc_listener.local_addr().expect("RPC local_addr");
     tokio::spawn({
-        let router = crate::rpc::router(private_eth);
+        let router = crate::rpc::router(private_eth, cfg.rpc_guard.clone());
         async move {
             if let Err(e) = axum::serve(rpc_listener, router).await {
                 logln!("risepir-rpc mainnet: fatal: JSON-RPC listener crashed: {e}");

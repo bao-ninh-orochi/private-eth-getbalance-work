@@ -80,6 +80,8 @@ pub struct DemoConfig {
     pub chain_id: u64,
     /// Opt-in proxy target for denied methods (`docs/plan.md` ADR-0012).
     pub proxy_upstream: Option<String>,
+    /// `--allow-host` / `--allow-origin` for the JSON-RPC port (ADR-0067).
+    pub rpc_guard: crate::rpc::RpcGuard,
     /// [`MockConfig::seed`].
     pub seed: u64,
     /// [`MockConfig::num_genesis_keys`].
@@ -114,6 +116,7 @@ impl Default for DemoConfig {
             pir_port: 8645,
             chain_id: 1,
             proxy_upstream: None,
+            rpc_guard: crate::rpc::RpcGuard::default(),
             seed: 0x5249_5345_5049_5232, // "RISEPIR2" in ASCII — fixed, so the demo is reproducible run to run
             num_genesis_keys: 5_000,
             changes_per_block: 40,
@@ -301,7 +304,7 @@ pub async fn spawn(cfg: DemoConfig) -> DemoHandle {
         .await
         .expect("bind JSON-RPC port");
     let rpc_addr = rpc_listener.local_addr().expect("RPC local_addr");
-    let rpc_router = crate::rpc::router(private_eth);
+    let rpc_router = crate::rpc::router(private_eth, cfg.rpc_guard);
     tokio::spawn(async move {
         if let Err(e) = axum::serve(rpc_listener, rpc_router).await {
             logln!("risepir-rpc: fatal: JSON-RPC listener crashed: {e}");

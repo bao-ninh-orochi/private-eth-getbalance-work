@@ -25,6 +25,18 @@
 //! case it is forwarded verbatim to that upstream — a conscious trade
 //! (wallet compatibility) taken loudly, never the silent default.
 //!
+//! # Who may call the local JSON-RPC port (ADR-0067)
+//!
+//! A loopback port is reachable by any web page the user visits, so the
+//! JSON-RPC listener refuses a `Host` that is not `localhost` or an IP
+//! literal (DNS rebinding), a web `Origin` (no CORS headers are ever sent
+//! unless `--allow-origin` names one), and any `Content-Type` other than
+//! `application/json` (the no-preflight `text/plain` POST). Browser-extension
+//! origins pass, so MetaMask's custom-network flow works. With
+//! `--proxy-upstream`, the upstream URL is never echoed (it may carry an API
+//! key), redirects are not followed, the response is size-capped, and signing
+//! and account-listing methods are not forwarded.
+//!
 //! # `"latest"` means *our* head (ADR-0007)
 //!
 //! This deployment follows `finalized`, not the chain's own `"latest"` —
@@ -53,6 +65,7 @@ mod error;
 mod prefetch;
 mod private_eth;
 pub mod rpc;
+mod rpc_guard;
 
 pub mod autosave;
 pub mod block_metrics_csv;

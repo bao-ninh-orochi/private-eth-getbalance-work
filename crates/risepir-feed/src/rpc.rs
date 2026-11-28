@@ -247,7 +247,7 @@ impl RpcClient {
             .json(&body)
             .send()
             .await
-            .map_err(|e| rpc_err(io_detail("transport", &e, limits.total)))?;
+            .map_err(|e| rpc_err(io_detail("transport", e, limits.total)))?;
         let status = resp.status();
         if !status.is_success() {
             // Best-effort and bounded: the status is already known, so a
@@ -273,7 +273,7 @@ impl RpcClient {
                     "response exceeded {} bytes (ADR-0057 cap for {method})",
                     limits.max_body
                 )),
-                BodyError::Read(e) => rpc_err(io_detail("body read", &e, limits.total)),
+                BodyError::Read(e) => rpc_err(io_detail("body read", e, limits.total)),
             })?;
         if method == TRACE_METHOD && bytes.len() > TRACE_SIZE_LOG_THRESHOLD {
             eprintln!(
@@ -403,8 +403,11 @@ async fn read_error_head(mut resp: reqwest::Response) -> Vec<u8> {
 }
 
 /// Error text for a failed send or body read; a timeout names the total
-/// deadline so an operator can tell it from a refused connection.
-fn io_detail(what: &str, e: &reqwest::Error, total: std::time::Duration) -> String {
+/// deadline so an operator can tell it from a refused connection. The
+/// endpoint URL is stripped from the error text: `--feed-url` values can
+/// carry an API key and this string reaches the operator log (ADR-0067).
+fn io_detail(what: &str, e: reqwest::Error, total: std::time::Duration) -> String {
+    let e = e.without_url();
     if e.is_timeout() {
         format!(
             "{what}: timed out (total deadline {}s, idle {}s): {e}",

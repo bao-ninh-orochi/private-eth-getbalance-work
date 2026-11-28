@@ -2,13 +2,14 @@
 //!
 //! ```text
 //! risepir-rpc mock    [--chain-id <u64>] [--rpc-port <u16>] [--pir-port <u16>] [--proxy-upstream <url>]
-//!                     [--web <dir>]
+//!                     [--allow-host <name>]... [--allow-origin <origin>]... [--web <dir>]
 //! risepir-rpc mainnet [--snapshot <csv[.gz]>]... [--snapshot-block <N>] [--snapshot-accounts <N>]
 //!                     [--snapshot-rewind <N>] [--snapshot-audit-samples <N>]
 //!                     [--hard-refresh <file>] [--refresh-url <url>]...
 //!                     [--state <file>] [--save-interval <secs>] [--partial] [--partial-capacity <N>]
 //!                     [--feed-url <url>]... [--confirm-url <url>]
 //!                     [--rpc-port <u16>] [--pir-port <u16>] [--proxy-upstream <url>]
+//!                     [--allow-host <name>]... [--allow-origin <origin>]...
 //!                     [--prefetch <k>]
 //!                     [--reconcile-every <blocks>] [--reconcile-samples <N>] [--lwe-dim <N>]
 //!                     [--web <dir>]
@@ -332,6 +333,18 @@ fn parse_mock(args: &[String]) -> DemoConfig {
             "--proxy-upstream" => {
                 cfg.proxy_upstream = Some(next_value(args, &mut i, "--proxy-upstream"))
             }
+            "--allow-host" => {
+                let v = next_value(args, &mut i, "--allow-host");
+                cfg.rpc_guard
+                    .add_allow_host(&v)
+                    .unwrap_or_else(|e| bad_value("--allow-host", &v, &e));
+            }
+            "--allow-origin" => {
+                let v = next_value(args, &mut i, "--allow-origin");
+                cfg.rpc_guard
+                    .add_allow_origin(&v)
+                    .unwrap_or_else(|e| bad_value("--allow-origin", &v, &e));
+            }
             "--web" => cfg.web_dir = Some(next_value(args, &mut i, "--web").into()),
             "--answer-timing-header" => {
                 cfg.answer_timing_header = true;
@@ -358,6 +371,18 @@ fn parse_client(args: &[String]) -> FrontConfig {
             "--chain-id" => cfg.chain_id = parse_next(args, &mut i, "--chain-id"),
             "--proxy-upstream" => {
                 cfg.proxy_upstream = Some(next_value(args, &mut i, "--proxy-upstream"))
+            }
+            "--allow-host" => {
+                let v = next_value(args, &mut i, "--allow-host");
+                cfg.rpc_guard
+                    .add_allow_host(&v)
+                    .unwrap_or_else(|e| bad_value("--allow-host", &v, &e));
+            }
+            "--allow-origin" => {
+                let v = next_value(args, &mut i, "--allow-origin");
+                cfg.rpc_guard
+                    .add_allow_origin(&v)
+                    .unwrap_or_else(|e| bad_value("--allow-origin", &v, &e));
             }
             "--help" | "-h" => {
                 print_usage();
@@ -512,6 +537,18 @@ fn parse_mainnet(args: &[String]) -> MainnetConfig {
             "--proxy-upstream" => {
                 cfg.proxy_upstream = Some(next_value(args, &mut i, "--proxy-upstream"))
             }
+            "--allow-host" => {
+                let v = next_value(args, &mut i, "--allow-host");
+                cfg.rpc_guard
+                    .add_allow_host(&v)
+                    .unwrap_or_else(|e| bad_value("--allow-host", &v, &e));
+            }
+            "--allow-origin" => {
+                let v = next_value(args, &mut i, "--allow-origin");
+                cfg.rpc_guard
+                    .add_allow_origin(&v)
+                    .unwrap_or_else(|e| bad_value("--allow-origin", &v, &e));
+            }
             "--prefetch" => {
                 cfg.prefetch = parse_next(args, &mut i, "--prefetch");
                 // 0 would be a follow loop that fetches nothing; above the
@@ -627,6 +664,11 @@ fn next_value(args: &[String], i: &mut usize, name: &str) -> String {
     v
 }
 
+fn bad_value(flag: &str, value: &str, why: &str) -> ! {
+    eprintln!("risepir-rpc: {flag} {value:?}: {why}");
+    std::process::exit(2);
+}
+
 fn unknown(flag: &str) -> ! {
     eprintln!("risepir-rpc: unknown argument: {flag}");
     print_usage();
@@ -636,6 +678,7 @@ fn unknown(flag: &str) -> ! {
 fn print_usage() {
     eprintln!("usage:");
     eprintln!("  risepir-rpc mock    [--chain-id <u64>] [--rpc-port <u16>] [--pir-port <u16>] [--bind <ip>] [--proxy-upstream <url>]");
+    eprintln!("                      [--allow-host <name>]... [--allow-origin <origin>]...");
     eprintln!("                      [--web <dir>] [--answer-timing-header]");
     eprintln!("  risepir-rpc mainnet [--snapshot <csv[.gz]>]... [--snapshot-block <N>] [--snapshot-accounts <N>]");
     eprintln!("                      [--snapshot-rewind <N>] [--snapshot-audit-samples <N>]");
@@ -645,6 +688,7 @@ fn print_usage() {
     eprintln!("                      [--partial] [--partial-capacity <N>]");
     eprintln!("                      [--feed-url <url>]... [--confirm-url <url>]");
     eprintln!("                      [--rpc-port <u16>] [--pir-port <u16>] [--bind <ip>] [--proxy-upstream <url>]");
+    eprintln!("                      [--allow-host <name>]... [--allow-origin <origin>]...");
     eprintln!("                      [--prefetch <k>]");
     eprintln!("                      [--reconcile-every <blocks>] [--reconcile-samples <N>] [--lwe-dim <N>] [--web <dir>]");
     eprintln!("                      [--block-metrics-csv <path>] [--answer-timing-header]");
@@ -652,6 +696,7 @@ fn print_usage() {
         "  risepir-rpc client  --pir-url <http://server:8645> [--rpc-port <u16>] [--bind <ip>]"
     );
     eprintln!("                      [--chain-id <u64>] [--proxy-upstream <url>]");
+    eprintln!("                      [--allow-host <name>]... [--allow-origin <origin>]...");
     eprintln!("  risepir-rpc time-setup --state <file> [--out <json-path>]");
     eprintln!("  risepir-rpc probe   --pir-url <url> --queries-csv <path> --blocks-csv <path>");
     eprintln!(
@@ -811,13 +856,25 @@ fn print_usage() {
     eprintln!("See docs/deploy.md for the full runbook.");
 }
 
+/// `scheme://host[:port]` of an operator-supplied URL: userinfo, path and
+/// query are dropped, because API keys live there (`https://user:pw@host/v3/KEY`).
+/// An input that is not `scheme://...` is not echoed at all (ADR-0067).
+fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<unparseable URL>".to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    format!("{scheme}://{host}")
+}
+
 /// The loud, multi-line startup warning `docs/plan.md` ADR-0012 requires
 /// whenever `--proxy-upstream` is set: this is the one configuration that
 /// makes this deployment leak exactly the information PIR exists to hide,
 /// so the trade must be impossible to miss at the moment it is taken.
 fn print_proxy_warning(url: &str) {
     eprintln!("################################################################");
-    eprintln!("# WARNING: --proxy-upstream is set to: {url}");
+    eprintln!("# WARNING: --proxy-upstream is set to: {}", redact_url(url));
     eprintln!("#");
     eprintln!("# Every JSON-RPC method OTHER than eth_getBalance / eth_chainId /");
     eprintln!("# net_version / eth_blockNumber will now be forwarded VERBATIM to");
@@ -843,6 +900,44 @@ mod tests {
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// The startup banner must never carry an API key (#73, ADR-0067).
+    #[test]
+    fn redact_url_keeps_only_scheme_and_host() {
+        assert_eq!(
+            redact_url("https://user:pw@host/v3/KEY?x=1"),
+            "https://host"
+        );
+        assert_eq!(
+            redact_url("https://eth.example/v3/KEY"),
+            "https://eth.example"
+        );
+        assert_eq!(redact_url("http://127.0.0.1:8545"), "http://127.0.0.1:8545");
+        assert_eq!(redact_url("https://host?apikey=KEY"), "https://host");
+        assert_eq!(redact_url("https://host#KEY"), "https://host");
+        assert_eq!(redact_url("https://a@b@host/x@y"), "https://host");
+        assert_eq!(redact_url("not-a-url-KEY"), "<unparseable URL>");
+    }
+
+    #[test]
+    fn allow_flags_are_repeatable_and_reach_the_guard() {
+        let cfg = parse_client(&args(&[
+            "--allow-host",
+            "rpc.example",
+            "--allow-host",
+            "other.example",
+            "--allow-origin",
+            "http://localhost:3000",
+        ]));
+        assert_eq!(cfg.rpc_guard.allow_hosts, ["rpc.example", "other.example"]);
+        assert_eq!(cfg.rpc_guard.allow_origins, ["http://localhost:3000"]);
+        let cfg = parse_mock(&args(&["--allow-origin", "https://app.example"]));
+        assert_eq!(cfg.rpc_guard.allow_origins, ["https://app.example"]);
+        assert!(parse_mainnet(&args(&["--partial"]))
+            .rpc_guard
+            .allow_hosts
+            .is_empty());
     }
 
     /// The built-in feed list is ordered and has a fallback: a lone

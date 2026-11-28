@@ -336,7 +336,14 @@ impl PrivateEth {
             value_codec,
             chain_id,
             proxy_upstream,
-            proxy_http: reqwest::Client::new(),
+            proxy_http: reqwest::Client::builder()
+                // A 307/308 would re-POST the wallet's body to a host the
+                // operator never chose (ADR-0067).
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .expect("build the proxy HTTP client"),
         }
     }
 

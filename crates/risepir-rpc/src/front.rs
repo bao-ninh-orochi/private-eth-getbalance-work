@@ -53,6 +53,9 @@ pub struct FrontConfig {
     /// Opt-in proxy for denied methods (ADR-0012) — leaks exactly what it
     /// says on the warning.
     pub proxy_upstream: Option<String>,
+    /// `--allow-host` / `--allow-origin` for the local JSON-RPC port
+    /// (ADR-0067). The default admits loopback callers only.
+    pub rpc_guard: crate::rpc::RpcGuard,
 }
 
 impl Default for FrontConfig {
@@ -63,6 +66,7 @@ impl Default for FrontConfig {
             bind: Ipv4Addr::LOCALHOST,
             chain_id: 1,
             proxy_upstream: None,
+            rpc_guard: crate::rpc::RpcGuard::default(),
         }
     }
 }
@@ -133,7 +137,7 @@ pub async fn spawn(cfg: FrontConfig) -> FrontHandle {
         .unwrap_or_else(|e| die(format!("bind JSON-RPC port {}: {e}", cfg.rpc_port)));
     let rpc_addr = rpc_listener.local_addr().expect("RPC local_addr");
     tokio::spawn({
-        let router = crate::rpc::router(private_eth);
+        let router = crate::rpc::router(private_eth, cfg.rpc_guard.clone());
         async move {
             if let Err(e) = axum::serve(rpc_listener, router).await {
                 // A dead listener with a live process is a silent outage;

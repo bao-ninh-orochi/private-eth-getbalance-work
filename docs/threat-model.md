@@ -74,6 +74,29 @@ input too (`setup_len` bounded by the file's own size before allocation,
 `RPST2` whole-file checksum) — "validate every length before allocating"
 holds on every input path, not just the listener.
 
+**Drive-by web pages and DNS rebinding (the local JSON-RPC port, #73).**
+`127.0.0.1:8545` is reachable by any page the user visits, so loopback is not
+a boundary by itself. Two attacks: a page `POST`s `Content-Type: text/plain`
+(a "simple" request that needs no CORS preflight) and so drives lookups, which
+also lets it observe when a lookup holds the session lock; and a page that
+rebinds its own name to `127.0.0.1` becomes same-origin and can *read*
+responses. Both are closed in `rpc_guard.rs` before the body is read (ADR-0067):
+`Content-Type` must be `application/json` (a page cannot send that cross-site
+without a preflight, which is answered only for `--allow-origin`), `Host` must
+be `localhost` or an IP literal or an `--allow-host` name (rebinding forges a
+name, not an IP literal), and `Origin` must be absent, an `--allow-origin`
+value, or a browser-extension origin. No CORS header is sent unless
+`--allow-origin` is set. **Not defended:** an installed browser extension (it
+can already talk to localhost; MetaMask needs this), and any local process,
+which is outside the listener adversary. With `--proxy-upstream` the upstream
+URL (which may hold an API key) is no longer echoed to the caller or printed in
+full at startup, redirects are not followed, the upstream response is capped
+at 8 MiB, and signing/account methods are not forwarded. Operator-supplied
+`--feed-url` values that carry keys are still printed by two log lines (the
+feed's trace-size line and the `feed <urls>` startup failure); transport
+errors are now stripped of the URL, the rest is recorded in ADR-0067 as a
+follow-up.
+
 ## 4. Adversary: the PIR operator
 
 ### 4.1 Honest-but-curious (assumed)

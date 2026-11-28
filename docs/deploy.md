@@ -544,6 +544,30 @@ which is why the target moved too, not just the arity.)
   connect and show balances that lag public `"latest"` by ~13 min (finalized).
   Anything the wallet does beyond balance display needs the proxy, with the
   stated leak.
+- Who may call the local port (ADR-0067, #73). The JSON-RPC listener answers
+  only `Content-Type: application/json` (`curl` needs
+  `-H 'content-type: application/json'`; `curl -d` alone sends a form type and
+  gets `415`), a `Host` of `localhost` or an IP literal (`403` otherwise; add
+  a DNS name with `--allow-host <name>`, repeatable), and no web `Origin`
+  (`403`; a local dapp at `http://localhost:3000` opts in with
+  `--allow-origin http://localhost:3000`, repeatable, exact string, which also
+  makes the port answer that origin's CORS preflight; with no
+  `--allow-origin` the port never sends a CORS header). MetaMask's custom
+  network works unchanged: its requests carry a browser-extension origin
+  (`chrome-extension://...`, `moz-extension://...`), which is always allowed.
+  That last point is reasoned from how browsers stamp extension requests and
+  **has not been tested against a real MetaMask**: test it once after
+  deploying (a refusal is `403` for `Host`/`Origin`, `415` for `Content-Type`). `cast`, `ethers`, `viem` and `alloy` send
+  `application/json` and no `Origin`, so they are unaffected. The PIR port
+  (`:8645`) is public by design and is not guarded this way.
+- `--proxy-upstream` hardening (ADR-0067): the upstream URL is never sent back
+  to the caller (errors are fixed strings) and the startup warning prints only
+  its scheme and host, because the URL may carry an API key; redirects are not
+  followed, the connect/total timeouts are 5 s / 30 s, and a response over 8 MiB
+  is refused; only `eth_*`, `net_*`, `web3_*` are forwarded, and
+  `eth_sendTransaction`, `eth_sign*`, `eth_accounts`, `eth_coinbase` are
+  refused with `-32601` (they matter only if the upstream is a local node with
+  unlocked accounts).
 - What the PIR server sees per query: LWE query vectors and which of its own
   endpoints you hit — never the address, and (by LWE hardness) nothing statistical
   about it either. The delta stream is identical bytes for every client.

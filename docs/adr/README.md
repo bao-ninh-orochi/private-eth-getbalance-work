@@ -4299,7 +4299,7 @@ from either side.
 
 **Status:** implemented for #57.
 
-### ADR-0053 — A supervised follow loop and a tri-state /healthz **[NEW]** **[AMENDED IN PART by ADR-0054 — an integrity stop no longer leaves the service answering: the data routes return `503`, saves stop, and a persisted marker refuses a restart on the suspect state; the follow-loop funnel, `StopKind`, the heartbeat and the tri-state `/healthz` are unchanged]**
+### ADR-0053 — A supervised follow loop and a tri-state /healthz **[NEW]** **[AMENDED IN PART by ADR-0072 — "the external probe and alerting are operator steps" no longer means the repo ships nothing: a probe script, a timer and an `OnFailure=` hook are in `ops/`, and the operator supplies only the alert command; the verdict itself is unchanged]** **[AMENDED IN PART by ADR-0054 — an integrity stop no longer leaves the service answering: the data routes return `503`, saves stop, and a persisted marker refuses a restart on the suspect state; the follow-loop funnel, `StopKind`, the heartbeat and the tri-state `/healthz` are unchanged]**
 
 **Context:** issue #70. `GET /healthz` returned `200` whatever the follow loop was doing. The loop itself was a detached `tokio::spawn` whose `JoinHandle` was dropped, and five `return` sites ended it silently (a prefetch block-number mismatch, two verified reads, a failed `apply_block`, a reconcile halt). Only the last one set any flag. A panic ended following with nothing recorded at all. The live log also held 295 `CRITICAL` lines, nearly all the benign reconcile dark/deferred streak of a catch-up, so a real `CRITICAL` was easy to miss.
 
@@ -4905,3 +4905,28 @@ So the lookup does the same single matvec as before and the gate costs about 40 
 **Operator.** Follow the migration runbook in `docs/deploy.md` on the live host: create the user, install the code root-owned, merge the live flags (`--prefetch`, `--answer-timing-header`, ...) into the unit, run the smoke test, cut over, verify, record the `systemd-analyze security` score. Remove the old build directory and start scripts after a soak week.
 
 **Status:** implemented for #67 (repo side: unit and docs); the host migration and the measured score are operator steps.
+
+### ADR-0072 — Out-of-process health probe and failure hook with operator-supplied alert command **[NEW]**
+
+**Context:** issue #70, ops half. ADR-0053 made `/healthz` honest (`503` for a halted, dead or stalled follow loop) and left "poll it and alert" as an operator step, so nothing polled it. A halt, a start-limit crash loop (`StartLimitBurst=3` in an hour leaves the unit `failed` and silent) and a dead process were all visible only to someone who happened to look. A server that is down cannot report itself, so no in-process change can close the last two.
+
+**Chosen.**
+1. **A probe script, `ops/healthcheck/risepir-healthcheck.sh`** (POSIX `sh`, shellcheck-clean), run every minute by `risepir-healthcheck.timer` (`OnBootSec=120`, `OnUnitActiveSec=60`) as a sandboxed one-shot `DynamicUser` service. It reads `http://127.0.0.1:8645/healthz` (port overridable) and alerts on any non-`200 ok ...` (a `503`, an unexpected body, no answer) and, for a `200`, on an integrity-relevant `degraded=` reason (`quarantine`, `reference_behind`, `crosscheck_dark`, `journal_broken`). Catch-up reasons (`reconcile_catchup`, `reconcile_dark`) never alert. It exits nonzero on an unhealthy verdict.
+2. **The alert is an operator-supplied shell command**, `ALERT_CMD`, from `EnvironmentFile=-/etc/risepir/alert.env` (root, 0600). The repo ships the mechanism and documented ntfy and Slack examples, never a webhook or token. The text is passed as `"$1"`, in `$ALERT_MESSAGE` and on stdin; only the first line and the `degraded=` line of the body are ever logged or sent (the halt reason names accounts and values).
+3. **Rate limits by stamp files** in the check unit's `StateDirectory=`: a failing verdict repeats at most hourly and a degraded reason daily, but a reason the previous alert did not carry alerts at once, and a healthy answer clears the "down" stamp so the next outage is immediate. A long catch-up or a flapping signal cannot flood a channel.
+4. **A failure hook, `risepir-alert@.service`**, wired as `OnFailure=risepir-alert@%n.service` in `risepir.service`. It runs the same script with `--notify`, so one alert command serves both. It fires when the unit enters `failed`: start limit hit, or exit 78 (halted marker, ADR-0054, `RestartPreventExitStatus=78`). A crash that is restarted does not reach it; the timer's probe covers that as "unreachable".
+5. **Operator items stay operator items** (documented in `docs/deploy.md`, "Monitoring and alerting"): an external uptime monitor on `https://demo.risepir.org/healthz` (status code, not body; `/metrics` is not public), a CloudWatch EC2 status-check alarm, an AWS Budget alarm, and the `/metrics` alert rules (`risepir_healthy`, `risepir_block_lag`, `risepir_integrity_halted`, `risepir_journal_broken`, `risepir_quarantined_keys`, `risepir_overload_refusals_total`, `risepir_setup_live_generations`) if a Prometheus is ever attached.
+
+**Rejected.**
+- **An in-process notifier** (the server posting to a webhook). It dies with the process, and it would put a secret and an outbound destination into the one process the sandbox (ADR-0071) is trying to keep narrow.
+- **Embedding a default webhook, or a secrets file in the repo.** A webhook URL is a bearer secret and would sit in git history for good.
+- **`curl -f` in the probe.** It discards the body of a `503`, which carries the verdict; the script checks the status code itself.
+- **`Persistent=true` on the timer.** It applies only to `OnCalendar=` timers; a missed minute needs no catch-up.
+- **Alerting on every probe failure.** Every minute for a halted server buries the channel; the stamps trade a slower repeat for a readable one.
+- **A Prometheus or Alertmanager install.** One small VM does not need a second service to monitor it; the rules are documented for when one is attached.
+
+**Consequences.** No Rust, wire or state change. The probe and the hook are unverified under `systemd` in this repo (`systemd-analyze` is Linux-only, as for ADR-0071): the script was exercised against the mock server and canned `503`/`200` bodies, the units reviewed by hand against `systemd.exec(5)`, `systemd.timer(5)` and `systemd.unit(5)`, and the first operator step is `systemd-analyze verify` and a `--notify` test. The probe pages on a planned restart unless the timer is stopped first (documented). The probe and the external monitor are independent on purpose; neither replaces the other.
+
+**Operator.** Install the script, units and `alert.env` as in `docs/deploy.md`; re-merge the `OnFailure=` line when copying the unit over the live one; create the uptime monitor, the CloudWatch alarm and the Budget alarm.
+
+**Status:** implemented for #70 (repo side: script, units, docs); the host install and the external alarms are operator steps.

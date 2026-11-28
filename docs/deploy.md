@@ -778,7 +778,9 @@ would otherwise loop a state load (about 77 minutes on the deployed host) for
 a failure the restart cannot fix, and would burn the start limit; staying up
 keeps `GET /healthz` and `GET /metrics` readable. So "the unit is `active`"
 no longer means "following": point the external probe at `GET /healthz` and
-alert on a non-`200` (or on the host being unreachable). An *integrity* stop
+alert on a non-`200` (or on the host being unreachable); the repo ships that
+probe, a timer and an `OnFailure=` hook ("Monitoring and alerting" below,
+ADR-0072). An *integrity* stop
 goes further (ADR-0054): the process stays up but answers `503` on the data
 routes, writes no more state, and leaves a `<state>.halted` marker that makes
 the next start refuse with **exit status 78** — which the unit lists under
@@ -1006,6 +1008,114 @@ the backup or re-runs the snapshot bootstrap. Legacy `RPST1` and `RPST2`
 files are **refused** by name (the primitive's item hash changed, so their
 cells no longer describe a filter this binary can read): move the file aside
 and re-bootstrap, do not restore them from backup.
+
+### Monitoring and alerting (ADR-0072, #70)
+
+`GET /healthz` answers `503` when something is wrong (ADR-0053), but nothing
+used to *ask* it, and a service that is down answers nothing at all. Three
+independent watchers close that, none of them inside the process:
+
+1. **A probe on the host** (`ops/healthcheck/`, a `systemd` timer): asks `/healthz`
+   every minute and runs your alert command on a bad verdict or no answer.
+2. **A failure hook** (`OnFailure=` on `risepir.service`): fires once when the unit
+   enters the `failed` state, which is where `StartLimitBurst=3` in an hour and exit
+   status 78 (a `.halted` marker refuses the start, ADR-0054) both end.
+3. **Checks from outside the host** (the operator items below): the probe on the
+   host dies with the host.
+
+**Install (as root; after the hardened install above).**
+
+```bash
+install -d -m 0755 /usr/local/lib/risepir
+install -m 0755 ops/healthcheck/risepir-healthcheck.sh /usr/local/lib/risepir/
+cp ops/systemd/risepir-healthcheck.service ops/systemd/risepir-healthcheck.timer \
+   'ops/systemd/risepir-alert@.service' /etc/systemd/system/
+# the alert command: root-owned, mode 0600, never committed (it holds the webhook secret)
+install -d -m 0755 /etc/risepir
+install -m 0600 /dev/null /etc/risepir/alert.env
+$EDITOR /etc/risepir/alert.env                 # see the examples below
+systemd-analyze verify /etc/systemd/system/risepir-healthcheck.service \
+                       /etc/systemd/system/risepir-alert@.service
+cp ops/systemd/risepir.service /etc/systemd/system/risepir.service   # re-merge your live ExecStart flags first
+systemctl daemon-reload
+systemctl enable --now risepir-healthcheck.timer
+systemctl start risepir-healthcheck.service && journalctl -u risepir-healthcheck -n 3   # "ok <head> degraded=..."
+```
+
+`alert.env` is read by `systemd` as root and handed to the sandboxed probe, so the
+probe's user never needs read access to `/etc/risepir`. It sets `ALERT_CMD`, a shell
+command run as `sh -c "$ALERT_CMD" risepir-alert "<text>"`: the text is `"$1"`, also
+in `$ALERT_MESSAGE` and on stdin. Keep `"$1"` quoted. Single quotes keep `$1` literal
+in an `EnvironmentFile`:
+
+```bash
+# ntfy (a topic name is the secret; use a long random one, or a token header)
+ALERT_CMD='curl -fsS --max-time 15 -d "$1" https://ntfy.sh/risepir-REPLACE-ME'
+# Slack incoming webhook
+ALERT_CMD='curl -fsS --max-time 15 -H "Content-Type: application/json" --data-binary "{\"text\":\"$1\"}" https://hooks.slack.com/services/REPLACE/ME/NOW'
+# optional overrides
+#RISEPIR_HEALTH_PORT=8645
+#DOWN_REPEAT_MINUTES=60
+#DEGRADED_REPEAT_MINUTES=1440
+```
+
+(The Slack form puts `$1` inside JSON: a `"` or `\` in the text would break the
+body. The text is the first line of `/healthz` and a fixed sentence, so it carries
+neither; use `jq -n --arg t "$1" '{text:$t}' | curl --data-binary @- ...` if `jq` is
+installed and you want to be robust.) Check it end to end without breaking anything:
+`/usr/local/lib/risepir/risepir-healthcheck.sh --notify "test alert"` run as root with
+`set -a; . /etc/risepir/alert.env; set +a` first.
+
+**What each verdict means and what the probe does.**
+
+| `/healthz` | meaning | alert |
+|---|---|---|
+| `200`, `ok <head>`, `degraded=none` | healthy | none; clears the "down" stamp, so the next outage alerts at once |
+| `200` with `degraded=` naming `quarantine`, `reference_behind`, `crosscheck_dark` or `journal_broken` | following and answering, but an integrity-relevant signal is on (an unplaceable key, a lagging or silent reference, a journal that stopped recording) | `healthy but degraded=...`, **at most once per `DEGRADED_REPEAT_MINUTES` (24 h)**, sooner only if a reason the last alert did not carry appears |
+| `200` with `degraded=reconcile_catchup` / `reconcile_dark` / `reconcile_not_configured` | catch-up lag, a provider outage, or reconcile switched off | none: a long catch-up must not page (read the line in the journal) |
+| `503`, `unhealthy <reasons> <head>` | an integrity halt, a stopped, dead or stalled follow loop, or a request timeout (§4 lists every reason) | `/healthz 503: <first line>`, at most once per `DOWN_REPEAT_MINUTES` (60 min) per distinct reason set; the probe exits nonzero |
+| no answer, or any other status or body | the process is down, still loading state (up to ~77 min after a snapshot restore), or something else holds the port | `/healthz unreachable` / `/healthz <code>: ...`, same rate limit |
+| unit `risepir.service` `failed` | start limit hit, or exit 78 (halted marker) | `unit risepir.service entered the failed state ...`, once, from the hook |
+
+Only the first line and the `degraded=` line of the body are ever logged or sent;
+the halt reason, which names accounts and values, stays in `/healthz` itself.
+A crash that `Restart=on-failure` recovers never reaches `failed`, so the hook is
+silent for it; the probe is what notices the minute of silence. During planned work
+(graceful stop, state load, re-bootstrap) run `systemctl stop risepir-healthcheck.timer`
+first and `systemctl start` it afterwards, or the first minute of silence pages.
+`systemctl is-failed risepir-healthcheck.service` is `failed` exactly while the last
+probe was unhealthy.
+
+**`/metrics` rules, if a Prometheus is ever attached** (`/metrics` is operator-only:
+Caddy answers it `404`, so scrape `127.0.0.1:8645` from the host or over a tunnel;
+there is none today and nothing here needs one):
+
+| series | alert when |
+|---|---|
+| `risepir_healthy` | `== 0` for 2 min (the same verdict as the probe) |
+| `risepir_block_lag` | high for a long time and not shortly after a start, e.g. `> 600` for 30 min (`/healthz` is deliberately not lag-based) |
+| `risepir_integrity_halted` | `== 1` (any halt; the data routes answer `503`) |
+| `risepir_journal_broken` | `== 1` for 10 min |
+| `risepir_quarantined_keys` | `> 0`, and any increase (a capacity or attack signal, ADR-0056) |
+| `risepir_overload_refusals_total` | `rate(...[5m]) > 0` for 15 min (admission control is refusing real clients, ADR-0068) |
+| `risepir_setup_live_generations` | at its bound for 15 min (`/setup` is saturated) |
+
+**Operator items that cannot live in this repo.**
+
+- **An external uptime monitor** on `https://demo.risepir.org/healthz` (any free
+  service, from outside AWS). Alert on the **status code** (`200`), not the body.
+  `/healthz` is public through Caddy; `/metrics` and `/status*` are not
+  (`404`), so a monitor cannot scrape the rest. This is the only check that sees a
+  dead host, a dead Caddy, an expired certificate and DNS.
+- **A CloudWatch alarm on the EC2 status checks** (`StatusCheckFailed` for the
+  instance, with an auto-recover or SNS action). The host's own probe cannot report
+  a host that is gone; a spot instance reclaim shows up here and at the uptime monitor.
+- **An AWS Budget alarm** (monthly cost, with a forecast threshold and an SNS or
+  email action). The deployment is cheap only while the instance is stopped when idle
+  (§3.7); a forgotten large instance is the expensive failure that no health check sees.
+- **Creating `/etc/risepir/alert.env`** and testing it (`--notify`, above), and
+  reconciling the live unit's `StartLimit*` and `OnFailure=` with the repo unit when
+  re-merging the live `ExecStart` flags.
 
 ### Authenticating the persisted state (optional, ADR-0069)
 

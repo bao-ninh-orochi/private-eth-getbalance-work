@@ -38,9 +38,13 @@ After=network-online.target
 Wants=network-online.target
 # The live unit's start limit: three starts in an hour, then systemd gives up and
 # the unit stays failed. Kept as it is so the hardening changes one thing at a
-# time; a crash loop therefore leaves the service down (alert on /healthz).
+# time; a crash loop therefore leaves the service down. Two things notice that
+# (ADR-0072, deploy.md "Monitoring and alerting"): OnFailure= below, which
+# fires when the unit enters the failed state (start limit hit, or exit 78),
+# and risepir-healthcheck.timer, which sees any silence on :8645.
 StartLimitIntervalSec=3600
 StartLimitBurst=3
+OnFailure=risepir-alert@%n.service
 
 [Service]
 Type=simple

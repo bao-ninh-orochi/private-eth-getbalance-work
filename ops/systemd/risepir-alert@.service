@@ -1,0 +1,48 @@
+# Failure hook (ADR-0072, #70): risepir.service has OnFailure=risepir-alert@%n.service,
+# so when the server unit enters the failed state systemd starts
+# risepir-alert@risepir.service, which sends one alert through the same
+# ALERT_CMD the probe uses. "Failed" means: the start limit was hit
+# (StartLimitBurst=3 in an hour, then systemd gives up), or the process exited
+# with a status Restart=on-failure does not retry, e.g. 78 = a .halted marker
+# refuses the start (ADR-0054). A crash that systemd restarts does NOT reach
+# this unit; the timer's probe sees that as "unreachable".
+#
+# Install it together with risepir-healthcheck.service (see there) and before
+# the OnFailure= line is relied on: with this unit missing, systemd only logs
+# that it cannot start it and nothing is sent.
+
+[Unit]
+Description=Alert that %i entered the failed state
+Documentation=https://github.com/orochi-network/private-eth-getbalance
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+UMask=0077
+EnvironmentFile=-/etc/risepir/alert.env
+ExecStart=/usr/local/lib/risepir/risepir-healthcheck.sh --notify "unit %i entered the failed state - start limit hit, or exit 78 = halted marker - see journalctl -u %i"
+TimeoutStartSec=90
+
+# Same sandbox as risepir-healthcheck.service; it needs no state directory.
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectHome=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM

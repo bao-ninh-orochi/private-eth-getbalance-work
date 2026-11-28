@@ -36,7 +36,7 @@ pub mod types;
 pub mod value;
 
 pub use codec::CodecError;
-pub use geometry::{Backend, GeomError, Geometry, Sizes};
+pub use geometry::{try_reshape_dims, Backend, GeomError, Geometry, Sizes};
 pub use keccak::{keccak256, keccak256_bytes};
 pub use quarantine::{decode_quarantine, encode_quarantine, QuarantineError, QUARANTINE_CAP};
 pub use types::{AddressHash, Balance, BlockDelta, BlockUpdate, CoalesceError, SegmentRowDeltas};

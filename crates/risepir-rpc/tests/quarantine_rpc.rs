@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ikpir_common::{SimpleConfig, SimplePirBackend};
+use risepir_http::wire::ClientPolicy;
 use risepir_http::{NodeState, PirHttpClient};
 use risepir_proto::{keccak256, Backend, BlockUpdate, Geometry, ValueCodec};
 use risepir_rpc::{PrivateEth, RpcError};
@@ -29,6 +30,17 @@ fn codec() -> ValueCodec {
     }
 }
 
+/// The deployed policy, widened to this file's deliberately weak geometry
+/// (8-bit fingerprints, no `key_tag`) — the one thing these tests need from
+/// the client that the deployed policy refuses. The LWE floor is untouched.
+fn weak_geometry_policy() -> ClientPolicy {
+    ClientPolicy {
+        min_fingerprint_bits: FP_BITS,
+        value_codec: codec(),
+        ..ClientPolicy::deployed()
+    }
+}
+
 fn new_server() -> Server {
     let codec = codec();
     let geom = Geometry::for_accounts(300, 2, 4, FP_BITS, &codec, Backend::Simple).unwrap();
@@ -40,7 +52,9 @@ fn new_server() -> Server {
         geom.plaintext_bits,
     )
     .unwrap();
-    RisePirServer::new(store, SimpleConfig::with_lwe_dim(256), codec, 0)
+    // The deployed dimension (`SimpleConfig::default()`): the client policy
+    // refuses a smaller one (ADR-0062).
+    RisePirServer::new(store, SimpleConfig::default(), codec, 0)
 }
 
 fn addr20(i: u64) -> [u8; 20] {
@@ -70,7 +84,7 @@ async fn front_end(node: Arc<NodeState>) -> (Arc<PrivateEth>, String) {
     let a = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
     let base = format!("http://{a}");
-    let pir = PirHttpClient::new(&base);
+    let pir = PirHttpClient::new(&base).with_policy(weak_geometry_policy());
     let bundle = pir.setup().await.unwrap();
     let eth = Arc::new(PrivateEth::from_setup(
         pir,

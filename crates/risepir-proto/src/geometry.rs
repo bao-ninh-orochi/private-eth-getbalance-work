@@ -148,6 +148,13 @@ pub enum GeomError {
     /// produce either, so this only ever surfaces for a `num_buckets` that
     /// came from somewhere else (a stored artifact, a caller's own choice).
     InvalidNumBuckets(u32),
+    /// `plaintext_bits` was 0 (a cell width must be at least one bit).
+    InvalidPlaintextBits,
+    /// `sigma` was not strictly positive and finite.
+    InvalidSigma,
+    /// A derived size overflowed its integer type (reachable only from an
+    /// absurd `value_bits` / `bucket_size` / `num_buckets`).
+    Overflow,
 }
 
 impl std::fmt::Display for GeomError {
@@ -170,6 +177,9 @@ impl std::fmt::Display for GeomError {
                     "num_buckets must be >= 1 and a multiple of arity, got {n}"
                 )
             }
+            Self::InvalidPlaintextBits => write!(f, "plaintext_bits must be >= 1"),
+            Self::InvalidSigma => write!(f, "sigma must be positive and finite"),
+            Self::Overflow => write!(f, "a derived geometry size overflowed its integer type"),
         }
     }
 }
@@ -480,28 +490,57 @@ impl Geometry {
     ///
     /// # Panics
     ///
-    /// If any intermediate size overflows its integer type. This is a
-    /// deployer-configuration bug (e.g. an absurd `value_bits`), not
-    /// attacker input — `Geometry` is never built from untrusted bytes —
-    /// so a loud panic is preferable to silent wraparound.
+    /// If `self` is not a valid geometry or an intermediate size overflows
+    /// its integer type (the cases [`Self::try_sizes`] reports as `Err`).
+    /// This is a deployer-configuration bug (e.g. an absurd `value_bits`),
+    /// not attacker input — a locally built `Geometry` is never made from
+    /// untrusted bytes — so a loud panic is preferable to silent wraparound.
+    /// Anything built from untrusted input must use [`Self::try_sizes`].
     pub fn sizes(&self, backend: Backend, accounts: u64) -> Sizes {
+        self.try_sizes(backend, accounts)
+            .unwrap_or_else(|e| panic!("Geometry::sizes on an invalid geometry: {e}"))
+    }
+
+    /// [`Self::sizes`] without the panics: every shape precondition and every
+    /// intermediate product is checked, so this is the entry point for a
+    /// `Geometry` assembled from untrusted input (a server-supplied setup
+    /// bundle, `risepir-http`'s `validate_setup`).
+    ///
+    /// # Errors
+    ///
+    /// [`GeomError::InvalidArity`], [`GeomError::InvalidBucketSize`],
+    /// [`GeomError::InvalidNumBuckets`], [`GeomError::InvalidPlaintextBits`]
+    /// for a malformed shape; [`GeomError::Overflow`] if any derived size does
+    /// not fit its integer type.
+    pub fn try_sizes(&self, backend: Backend, accounts: u64) -> Result<Sizes, GeomError> {
+        if !matches!(self.arity, 2..=4) {
+            return Err(GeomError::InvalidArity(self.arity));
+        }
+        if self.bucket_size == 0 {
+            return Err(GeomError::InvalidBucketSize);
+        }
+        if self.num_buckets == 0 || !self.num_buckets.is_multiple_of(self.arity) {
+            return Err(GeomError::InvalidNumBuckets(self.num_buckets));
+        }
+        if self.plaintext_bits == 0 {
+            return Err(GeomError::InvalidPlaintextBits);
+        }
         let cells_per_slot = self
             .fingerprint_bits
             .checked_add(self.value_bits)
-            .expect("fingerprint_bits + value_bits overflowed u32")
+            .ok_or(GeomError::Overflow)?
             .div_ceil(self.plaintext_bits);
         let row_width = self
             .bucket_size
             .checked_mul(cells_per_slot)
-            .expect("row_width = bucket_size * cells_per_slot overflowed u32");
+            .ok_or(GeomError::Overflow)?;
         let segment_rows = self.num_buckets / self.arity;
 
         let slots = u64::from(self.num_buckets) * u64::from(self.bucket_size);
-        let server_db = u64::from(self.num_buckets)
-            .checked_mul(u64::from(self.bucket_size))
-            .and_then(|v| v.checked_mul(u64::from(cells_per_slot)))
+        let server_db = slots
+            .checked_mul(u64::from(cells_per_slot))
             .and_then(|v| v.checked_mul(4))
-            .expect("server_db overflowed u64");
+            .ok_or(GeomError::Overflow)?;
 
         let (
             k,
@@ -521,7 +560,8 @@ impl Geometry {
                 (0, 0, 0, hint, query, response, a)
             }
             Backend::Simple => {
-                let (k, r, c) = reshape_dims(segment_rows, row_width);
+                let (k, r, c) =
+                    try_reshape_dims(segment_rows, row_width).ok_or(GeomError::Overflow)?;
                 let lwe_dim = u64::from(SimpleParams::DEFAULT_LWE_DIM);
                 let hint = lwe_dim * u64::from(c) * 4;
                 let query = u64::from(r) * 4;
@@ -531,7 +571,7 @@ impl Geometry {
             }
         };
 
-        Sizes {
+        Ok(Sizes {
             cells_per_slot,
             row_width,
             segment_rows,
@@ -545,13 +585,81 @@ impl Geometry {
             server_db,
             slots,
             load_factor: accounts as f64 / slots as f64,
+        })
+    }
+
+    /// The largest `plaintext_bits` the pinned SimplePIR noise analysis
+    /// allows for this shape at error width `sigma` — the same selector
+    /// [`Self::for_num_buckets`] uses, but at the *caller's* `sigma` rather
+    /// than `SimpleParams::DEFAULT_SIGMA`, and returning `Err` instead of
+    /// panicking on a malformed shape.
+    ///
+    /// A client uses it to check a server-supplied `plaintext_bits` is no
+    /// larger than the analysis allows: a larger one would push decode
+    /// failures above the per-cell budget, and they surface as silent zeros.
+    ///
+    /// # Errors
+    ///
+    /// The shape errors of [`Self::for_num_buckets`], [`GeomError::InvalidSigma`]
+    /// for a non-positive or non-finite `sigma`, and [`GeomError::Overflow`] if
+    /// the `pb = 1` row width does not fit `u32`.
+    ///
+    /// # Caller's obligation
+    ///
+    /// The upstream selector `expect`s that `pb = 1` always satisfies the
+    /// noise bound, which holds only while `sigma` and the geometry are
+    /// bounded. This function does not impose those bounds (they are policy,
+    /// not geometry): a caller feeding untrusted input must cap `sigma` and
+    /// `num_buckets` first, as `risepir-http`'s `ClientPolicy` does.
+    pub fn try_simple_max_plaintext_bits(
+        num_buckets: u32,
+        arity: u32,
+        bucket_size: u32,
+        fingerprint_bits: u32,
+        value_bits: u32,
+        sigma: f64,
+    ) -> Result<u32, GeomError> {
+        if !matches!(arity, 2..=4) {
+            return Err(GeomError::InvalidArity(arity));
         }
+        if bucket_size == 0 {
+            return Err(GeomError::InvalidBucketSize);
+        }
+        if fingerprint_bits == 0 || value_bits == 0 {
+            return Err(GeomError::InvalidFieldWidth);
+        }
+        if num_buckets == 0 || !num_buckets.is_multiple_of(arity) {
+            return Err(GeomError::InvalidNumBuckets(num_buckets));
+        }
+        if !(sigma > 0.0 && sigma.is_finite()) {
+            return Err(GeomError::InvalidSigma);
+        }
+        // The upstream selector multiplies in `u32` at every candidate `pb`;
+        // `pb = 1` is the widest row, so if it fits they all do.
+        let widest_row = bucket_size
+            .checked_mul(
+                fingerprint_bits
+                    .checked_add(value_bits)
+                    .ok_or(GeomError::Overflow)?,
+            )
+            .ok_or(GeomError::Overflow)?;
+        arity.checked_mul(widest_row).ok_or(GeomError::Overflow)?;
+        Ok(simple_max_plaintext_bits(
+            arity,
+            num_buckets / arity,
+            bucket_size,
+            fingerprint_bits,
+            value_bits,
+            sigma,
+        ))
     }
 }
 
 /// `(k, R, C)` for SimplePIR's near-square reshape of an `n_rows x
 /// row_width` segment: `k = max(1, round(sqrt(n_rows / row_width)))`, `R =
-/// ceil(n_rows / k)`, `C = k * row_width`.
+/// ceil(n_rows / k)`, `C = k * row_width`. `None` if `n_rows` or `row_width`
+/// is zero or `k * row_width` overflows `u32` — checked, so it is safe on
+/// untrusted input (a client recomputing a server-supplied `(k, R, C)`).
 ///
 /// Mirrors `ikpir_common::backend::simple`'s private `reshape_dims`
 /// bit-for-bit (same `f64` sqrt-then-round, same argument order) — that
@@ -559,15 +667,15 @@ impl Geometry {
 /// here, so this is a from-scratch re-implementation, not a wrapper.
 /// Verified identical by the pinning tests below, which reproduce
 /// `ikpir_common`'s own bench CSVs (`docs/verification.md`).
-fn reshape_dims(n_rows: u32, row_width: u32) -> (u32, u32, u32) {
-    debug_assert!(n_rows > 0 && row_width > 0);
+pub fn try_reshape_dims(n_rows: u32, row_width: u32) -> Option<(u32, u32, u32)> {
+    if n_rows == 0 || row_width == 0 {
+        return None;
+    }
     let ratio = f64::from(n_rows) / f64::from(row_width);
     let k = ratio.sqrt().round().max(1.0) as u32;
     let reshape_rows = n_rows.div_ceil(k);
-    let reshape_row_width = k
-        .checked_mul(row_width)
-        .expect("reshape_row_width = k * row_width overflowed u32");
-    (k, reshape_rows, reshape_row_width)
+    let reshape_row_width = k.checked_mul(row_width)?;
+    Some((k, reshape_rows, reshape_row_width))
 }
 
 #[cfg(test)]
@@ -1030,5 +1138,146 @@ mod tests {
                 .unwrap_or_else(|e| panic!("insert #{i} of {accounts} failed: {e}"));
         }
         assert_eq!(store.num_items(), accounts, "not every insert landed");
+    }
+
+    // ── non-panicking variants (untrusted input) ─────────────────────────
+
+    fn deployed_like() -> Geometry {
+        Geometry {
+            arity: 2,
+            num_buckets: 1 << 26,
+            bucket_size: 4,
+            fingerprint_bits: 32,
+            value_bits: 144,
+            plaintext_bits: 8,
+        }
+    }
+
+    #[test]
+    fn try_sizes_agrees_with_sizes_and_pins_the_deployed_reshape() {
+        let g = deployed_like();
+        for backend in [Backend::Simple, Backend::Frodo] {
+            assert_eq!(g.try_sizes(backend, 7).unwrap(), g.sizes(backend, 7));
+        }
+        let s = g.try_sizes(Backend::Simple, 0).unwrap();
+        assert_eq!(
+            (s.row_width, s.k, s.reshape_rows, s.reshape_row_width),
+            (88, 617, 54_384, 54_296)
+        );
+    }
+
+    #[test]
+    fn try_sizes_rejects_malformed_shapes_instead_of_panicking() {
+        let g = deployed_like();
+        let bad: [(Geometry, GeomError); 6] = [
+            (Geometry { arity: 5, ..g }, GeomError::InvalidArity(5)),
+            (Geometry { arity: 0, ..g }, GeomError::InvalidArity(0)),
+            (
+                Geometry {
+                    bucket_size: 0,
+                    ..g
+                },
+                GeomError::InvalidBucketSize,
+            ),
+            (
+                Geometry {
+                    num_buckets: 0,
+                    ..g
+                },
+                GeomError::InvalidNumBuckets(0),
+            ),
+            (
+                Geometry {
+                    num_buckets: 7,
+                    ..g
+                },
+                GeomError::InvalidNumBuckets(7),
+            ),
+            (
+                Geometry {
+                    plaintext_bits: 0,
+                    ..g
+                },
+                GeomError::InvalidPlaintextBits,
+            ),
+        ];
+        for (geometry, want) in bad {
+            assert_eq!(geometry.try_sizes(Backend::Simple, 0).unwrap_err(), want);
+        }
+        // Overflow, not a panic: `fingerprint_bits + value_bits` and
+        // `bucket_size * cells_per_slot` both exceed `u32`.
+        let huge = Geometry {
+            fingerprint_bits: u32::MAX,
+            value_bits: 2,
+            ..g
+        };
+        assert_eq!(
+            huge.try_sizes(Backend::Simple, 0).unwrap_err(),
+            GeomError::Overflow
+        );
+        let wide = Geometry {
+            bucket_size: u32::MAX,
+            plaintext_bits: 1,
+            ..g
+        };
+        assert_eq!(
+            wide.try_sizes(Backend::Simple, 0).unwrap_err(),
+            GeomError::Overflow
+        );
+    }
+
+    #[test]
+    fn try_simple_max_plaintext_bits_matches_the_derivation_and_rejects_bad_input() {
+        let g = deployed_like();
+        // At the default sigma it is exactly what `for_num_buckets` derives.
+        let derived = Geometry::for_num_buckets(
+            g.num_buckets,
+            g.arity,
+            g.bucket_size,
+            g.fingerprint_bits,
+            &ValueCodec {
+                key_tag_bits: 32,
+                balance_bits: 96,
+                checksum_bits: 16,
+            },
+            Backend::Simple,
+        )
+        .unwrap();
+        assert_eq!(
+            Geometry::try_simple_max_plaintext_bits(
+                g.num_buckets,
+                g.arity,
+                g.bucket_size,
+                g.fingerprint_bits,
+                g.value_bits,
+                SimpleParams::DEFAULT_SIGMA
+            )
+            .unwrap(),
+            derived.plaintext_bits
+        );
+        // A larger sigma can only lower it.
+        let wide = Geometry::try_simple_max_plaintext_bits(
+            g.num_buckets,
+            g.arity,
+            g.bucket_size,
+            g.fingerprint_bits,
+            g.value_bits,
+            32.0,
+        )
+        .unwrap();
+        assert!(wide <= derived.plaintext_bits);
+
+        let t = |nb, ar, bs, fp, vb, sg| {
+            Geometry::try_simple_max_plaintext_bits(nb, ar, bs, fp, vb, sg).unwrap_err()
+        };
+        assert_eq!(t(0, 2, 4, 32, 144, 6.4), GeomError::InvalidNumBuckets(0));
+        assert_eq!(t(8, 0, 4, 32, 144, 6.4), GeomError::InvalidArity(0));
+        assert_eq!(t(8, 2, 0, 32, 144, 6.4), GeomError::InvalidBucketSize);
+        assert_eq!(t(8, 2, 4, 0, 144, 6.4), GeomError::InvalidFieldWidth);
+        assert_eq!(t(8, 2, 4, 32, 0, 6.4), GeomError::InvalidFieldWidth);
+        assert_eq!(t(8, 2, 4, 32, 144, 0.0), GeomError::InvalidSigma);
+        assert_eq!(t(8, 2, 4, 32, 144, f64::NAN), GeomError::InvalidSigma);
+        assert_eq!(t(8, 2, 4, 32, 144, f64::INFINITY), GeomError::InvalidSigma);
+        assert_eq!(t(8, 2, u32::MAX, 32, 144, 6.4), GeomError::Overflow);
     }
 }

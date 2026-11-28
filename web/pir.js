@@ -364,18 +364,28 @@ function blockFromEtag(etag) {
   return m ? Number(m[1]) : null;
 }
 
-/// A crude sanity bound on any byte-length read back from IndexedDB before
-/// it is ever used to size a wasm allocation (`risepir_in_reserve`) — this
-/// project's "validate every length before allocating" discipline
-/// (`CLAUDE.md`), applied here to a store that is nominally trusted
-/// (written by this same code) but not immune to disk corruption or a
-/// curious user editing it by hand in DevTools. 16 GiB is arbitrary but
-/// generous: comfortably above any hint this project has ever measured
-/// (553.82 MB at the complete mainnet set, `docs/numbers.md` §4c) with
-/// headroom for years of account growth, while still catching a clearly-
-/// impossible value before it reaches a wasm call that would otherwise
-/// attempt to honour it literally.
-const MAX_SANE_CACHE_BYTES = 16 * 1024 * 1024 * 1024;
+/// The largest `/setup` body this client will accept: 2 GiB + 4 KiB. It
+/// mirrors the Rust client policy (`ClientPolicy::max_setup_body_bytes`, ADR-0062):
+/// `MAX_FOOTPRINT_BYTES` (2^31, the most hint-plus-`A` a client agrees to hold)
+/// plus 4 KiB of header slack, since the hints are at most the whole footprint.
+/// Keep the two in step.
+///
+/// It bounds two things, both before anything is sized from the number:
+///   - the live `/setup` `Content-Length`, before `#reserveInput` hands it to
+///     `risepir_in_reserve` — a hostile server could otherwise declare tens of
+///     gigabytes and make the page allocate (or trap) before a single byte of
+///     the bundle, let alone its parameters, has been checked;
+///   - any byte-length read back from IndexedDB before it sizes a wasm
+///     allocation — this project's "validate every length before allocating"
+///     discipline (`CLAUDE.md`), applied to a store that is nominally trusted
+///     (written by this same code) but not immune to disk corruption or a
+///     curious user editing it by hand in DevTools.
+///
+/// The deployed bundle is 553.82 MB (`docs/numbers.md` §4c): this is 3.9x that,
+/// and it sits under wasm32's 4 GiB address space, which the 16 GiB it replaces
+/// did not.
+const MAX_SETUP_BYTES = 2 * 1024 * 1024 * 1024 + 4096;
+const MAX_SANE_CACHE_BYTES = MAX_SETUP_BYTES;
 
 function isSaneByteLength(n) {
   return Number.isInteger(n) && n > 0 && n <= MAX_SANE_CACHE_BYTES;
@@ -752,6 +762,14 @@ export class PirSession {
 
         if (dest === null) {
           const contentLength = Number(resp.headers.get("content-length") ?? 0);
+          // Refuse an absurd declared length before it reaches
+          // `risepir_in_reserve` (ADR-0062). Not retried: a server that
+          // declares this much is not going to declare less.
+          if (!Number.isFinite(contentLength) || contentLength > MAX_SETUP_BYTES) {
+            throw new PirError(
+              `GET /setup: declared length ${resp.headers.get("content-length")} exceeds the ${MAX_SETUP_BYTES}-byte ceiling`,
+            );
+          }
           if (contentLength > 0) {
             total = contentLength;
             dest = this.#reserveInput(total);
@@ -765,6 +783,9 @@ export class PirSession {
             // against this project's own server.
             const buf = new Uint8Array(await resp.arrayBuffer());
             total = buf.length;
+            if (total > MAX_SETUP_BYTES) {
+              throw new PirError(`GET /setup: body of ${total} bytes exceeds the ${MAX_SETUP_BYTES}-byte ceiling`);
+            }
             dest = this.#reserveInput(total);
             dest.set(buf, 0);
             off = buf.length;

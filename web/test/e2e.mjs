@@ -775,6 +775,44 @@ check(
   }
 }
 
+// ── 10. an absurd /setup Content-Length is refused before any allocation ──
+//
+// ADR-0062: the declared length goes straight to `risepir_in_reserve`, so a
+// hostile server could make the page allocate gigabytes (or trap) before one
+// byte of the bundle — let alone its parameters — has been checked. The stub
+// declares 3 GiB and hands over a body whose stream must never be locked by a
+// reader (a `pull` count is no evidence: streams pre-fill their queue).
+{
+  let setupResponse = null;
+  const hostileFetch = async (input, init) => {
+    const url = String(input);
+    if (!url.includes("/setup")) return fetch(url, init);
+    if ((init?.method ?? "GET") === "HEAD") {
+      return new Response(null, { status: 200, headers: { "content-length": String(3 * 1024 ** 3) } });
+    }
+    setupResponse = new Response(new ReadableStream({}), {
+      status: 200,
+      headers: { "content-length": String(3 * 1024 ** 3), "x-risepir-mode": "1", etag: '"setup-0000000000000000-1"' },
+    });
+    return setupResponse;
+  };
+  let err = null;
+  try {
+    await connect(base, { wasmBytes, fetchImpl: hostileFetch, onProgress: () => {} });
+  } catch (e) {
+    err = e;
+  }
+  check(
+    "a /setup declaring 3 GiB is refused with a PirError naming the ceiling",
+    err instanceof PirError && /ceiling/.test(err.message),
+    `${err?.constructor?.name}: ${err?.message}`,
+  );
+  check(
+    "...without ever opening a reader on its body",
+    setupResponse !== null && setupResponse.body.locked === false && setupResponse.bodyUsed === false,
+  );
+}
+
 console.log(
   `\n${failures === 0 ? "PASS" : "FAIL"}: ${failures} failing check${failures === 1 ? "" : "s"}\n`,
 );

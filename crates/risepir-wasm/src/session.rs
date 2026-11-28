@@ -53,14 +53,11 @@ pub fn parse_mode(mode_bytes: &[u8]) -> Result<bool, SessionError> {
 /// ADR-0009). Must match the server's, which `risepir-rpc` builds from the
 /// same three widths; they are protocol constants, not tunables a client
 /// gets to pick, and a mismatch would decode a valid balance into garbage.
-/// Kept here rather than imported so this crate does not depend on the
-/// binary crate.
+/// Taken from the client policy rather than repeated, so the codec the
+/// setup bundle's `value_bits` is checked against (ADR-0062) and the one
+/// that decodes the cells cannot drift apart.
 fn value_codec() -> ValueCodec {
-    ValueCodec {
-        key_tag_bits: 32,
-        balance_bits: 96,
-        checksum_bits: 16,
-    }
+    wire::ClientPolicy::deployed().value_codec
 }
 
 /// What a completed lookup resolved to. The distinction between [`Zero`]
@@ -282,9 +279,16 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// [`SessionError::Wire`] as on [`Self::new`].
+    /// [`SessionError::Wire`] as on [`Self::new`] — including
+    /// [`wire::WireError::PolicyViolation`] when the bundle's LWE parameters
+    /// are weaker than the client's floor or its geometry is not the one
+    /// derived from its cuckoo parameters (ADR-0062). The check runs before any
+    /// hint is read.
     pub fn decode(setup_bytes: &[u8]) -> Result<SetupBundle<SimplePirBackend>, SessionError> {
-        Ok(wire::decode_setup(setup_bytes)?)
+        Ok(wire::decode_setup_checked(
+            setup_bytes,
+            &wire::ClientPolicy::deployed(),
+        )?)
     }
 
     /// Step two of [`Self::new`]: build the session from an

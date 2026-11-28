@@ -29,6 +29,7 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 
+use ikpir_common::backend::simple::SimpleParams;
 use ikpir_common::{SimpleConfig, SimplePirBackend};
 use risepir_http::{NodeState, PirHttpClient};
 use risepir_proto::{keccak256, AddressHash, Backend, BlockUpdate, Geometry, ValueCodec};
@@ -39,10 +40,10 @@ use segmented_cuckoo::{Segmented2aryCuckooKVStore, Segmented2aryScheme};
 const ARITY: u32 = 2;
 const BUCKET_SIZE: u32 = 4;
 const FINGERPRINT_BITS: u32 = 32;
-// Small on purpose, for test speed — the same trade-off `demo.rs` and
-// every other in-process test suite in this workspace makes; security is
-// not the point of these tests, the retry wiring is.
-const LWE_DIM: u32 = 512;
+// The deployed dimension: `PirHttpClient::setup` refuses any bundle below the
+// client policy's LWE floor (ADR-0062), which is this default. The geometry
+// here is a few thousand accounts, so the matrices stay small regardless.
+const LWE_DIM: u32 = SimpleParams::DEFAULT_LWE_DIM;
 
 /// A deterministic, distinctive chain id (never Ethereum mainnet's `1`),
 /// mirroring `tests/rpc.rs`'s own convention.

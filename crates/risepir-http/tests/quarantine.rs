@@ -21,6 +21,7 @@ use axum::routing::get;
 use axum::Router;
 use ikpir_common::{SimpleConfig, SimplePirBackend};
 use risepir_client::{Lookup, RisePirClient};
+use risepir_http::wire::ClientPolicy;
 use risepir_http::wire::{self, HEADER_QUARANTINE};
 use risepir_http::{ClientError, HaltKind, NodeState, PirHttpClient};
 use risepir_proto::{AddressHash, Backend, BlockUpdate, Geometry, ValueCodec, QUARANTINE_CAP};
@@ -42,6 +43,17 @@ fn codec() -> ValueCodec {
     }
 }
 
+/// The deployed policy, widened to this file's deliberately weak geometry
+/// (8-bit fingerprints, no `key_tag`) — the one thing these tests need from
+/// the client that the deployed policy refuses. The LWE floor is untouched.
+fn weak_geometry_policy() -> ClientPolicy {
+    ClientPolicy {
+        min_fingerprint_bits: FP_BITS,
+        value_codec: codec(),
+        ..ClientPolicy::deployed()
+    }
+}
+
 fn new_server() -> Server {
     let codec = codec();
     let geom = Geometry::for_accounts(300, 2, 4, FP_BITS, &codec, Backend::Simple).unwrap();
@@ -53,7 +65,9 @@ fn new_server() -> Server {
         geom.plaintext_bits,
     )
     .unwrap();
-    RisePirServer::new(store, SimpleConfig::with_lwe_dim(256), codec, 0)
+    // The deployed dimension (`SimpleConfig::default()`): the client policy
+    // refuses a smaller one (ADR-0062).
+    RisePirServer::new(store, SimpleConfig::default(), codec, 0)
 }
 
 fn addr(i: u64) -> AddressHash {
@@ -179,7 +193,11 @@ async fn setup_head_sync_and_answer_carry_the_quarantine_header() {
     assert_eq!(header_of(&resp).as_deref(), Some("2"), "/sync");
 
     // /answer: build a real query from the served setup.
-    let bundle = PirHttpClient::new(&base).setup().await.unwrap();
+    let bundle = PirHttpClient::new(&base)
+        .with_policy(weak_geometry_policy())
+        .setup()
+        .await
+        .unwrap();
     let mut client: RisePirClient<SimplePirBackend> = RisePirClient::from_setup(bundle, codec());
     let (queries, _ctx) = client.build_query(&addr(1));
     let resp = reqwest::Client::new()
@@ -247,7 +265,7 @@ async fn healthz_degrades_and_metrics_count_the_quarantine() {
 #[tokio::test]
 async fn client_fetches_with_setup_and_refreshes_on_a_changed_count() {
     let (base, state) = serve_node(quarantined(&[key(1)])).await;
-    let pir = PirHttpClient::new(&base);
+    let pir = PirHttpClient::new(&base).with_policy(weak_geometry_policy());
     assert!(!pir.is_quarantined(&key(1)), "nothing learned yet");
     pir.setup().await.unwrap();
     assert!(pir.is_quarantined(&key(1)));
@@ -293,7 +311,7 @@ async fn alias_quarantine_reads_error_not_other_accounts_balance() {
         .await
         .unwrap();
 
-    let pir = PirHttpClient::new(&base);
+    let pir = PirHttpClient::new(&base).with_policy(weak_geometry_policy());
     let bundle = pir.setup().await.unwrap();
     let reshape: Vec<u32> = bundle
         .backend_params

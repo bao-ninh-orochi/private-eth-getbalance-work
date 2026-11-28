@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ikpir_common::backend::simple::SimpleParams;
 use ikpir_common::{SimpleConfig, SimplePirBackend};
 use risepir_feed::{Feed, MockConfig, MockFeed};
 use risepir_http::{NodeState, PirHttpClient};
@@ -37,18 +38,20 @@ use segmented_cuckoo::{Segmented2aryCuckooKVStore, Segmented2aryScheme};
 use crate::private_eth::PrivateEth;
 use risepir_proto::keccak256;
 
-/// SCF geometry constants for the demo deployment. `LWE_DIM` is well
-/// below `SimpleConfig::default()`'s 1275: this deployment is a few
-/// thousand accounts (`DemoConfig::num_genesis_keys`), so the reshaped
-/// per-segment matrices are already small, and a smaller `lwe_dim` keeps
-/// every `/answer` call (and the background follow loop's per-block hint
-/// patch) fast enough for an interactive demo — the same trade-off
-/// `risepir-http`'s own test suite makes (`tests/http.rs`'s `LWE_DIM`).
-/// Security is not the point of Stage 0.4's demo; wiring correctness is.
+/// SCF geometry constants for the demo deployment. `LWE_DIM` is
+/// `SimpleParams::DEFAULT_LWE_DIM` (1275), the deployed dimension, not a
+/// reduced one: the mock server's clients — the native front end and the
+/// browser `risepir_init` — refuse any setup bundle below the client policy's
+/// LWE floor (`risepir_http::wire::ClientPolicy`, ADR-0062), which is exactly
+/// that default. The deployment is a few thousand accounts
+/// (`DemoConfig::num_genesis_keys`), so the reshaped per-segment matrices
+/// are small and the full dimension still keeps every `/answer` call (and
+/// the background follow loop's per-block hint patch) fast enough for an
+/// interactive demo.
 const ARITY: u32 = 2;
 const BUCKET_SIZE: u32 = 4;
 const FINGERPRINT_BITS: u32 = 32;
-const LWE_DIM: u32 = 512;
+const LWE_DIM: u32 = SimpleParams::DEFAULT_LWE_DIM;
 
 fn value_codec() -> ValueCodec {
     ValueCodec {

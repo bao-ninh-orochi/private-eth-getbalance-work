@@ -62,7 +62,11 @@ immutable per epoch pin) are documented follow-ups, not present.
 The same discipline runs in the *other* direction: the client transport
 (`risepir-http/src/client.rs`) caps every response body per endpoint before
 buffering and bounds connect/stall time, so a hostile or wedged **server**
-cannot OOM or hang a front end. The state-file loader applies it to disk
+cannot OOM or hang a front end through `/setup` (the setup bundle's own
+dimensions are checked against the client policy before any is used to size
+an allocation, and the Rust and browser clients both cap its body at that
+policy's ceiling — ADR-0062; the `/sync` delta half is still open, §8). The
+state-file loader applies it to disk
 input too (`setup_len` bounded by the file's own size before allocation,
 `RPST2` whole-file checksum) — "validate every length before allocating"
 holds on every input path, not just the listener.
@@ -102,6 +106,24 @@ increasing strength, are future work: a signed per-block store digest (makes
 serving different histories to different clients), full verifiable PIR
 (VeriSimplePIR-style — a research effort, and none of the weaker rungs stop
 *targeted* lying to one user; anything describing them must say so).
+
+**An active operator choosing weak LWE parameters is closed (ADR-0062).**
+The privacy of a query rests on two numbers the server supplies in `/setup`: the
+LWE dimension `n` and the error width `sigma`. With a near-zero `sigma` or a
+small `n` the operator (or an on-path party) can solve for the client's secret
+and read which account was queried, while every balance still decodes correctly
+and nothing looks wrong. Every client now refuses a bundle below a compile-time
+**floor** (`n >= 1275`, `sigma >= 6.4`, the deployed parameter set, and
+ceilings `n <= 4096`, `sigma <= 64`), checks every segment, and recomputes the
+geometry from the cuckoo parameters instead of trusting the server's copy, all
+before any hint is read. The floor is code, not configuration: there is no flag
+or setting that weakens it, so a downgrade needs a client release and an ADR.
+`epoch` deliberately does **not** cover the parameters: it identifies a hint
+lineage for `/sync` and `/answer`, and widening it would invalidate every cached
+bundle for no gain over the floor. Two limits: the floor equals the deployed
+parameters and its bit-security has not been re-estimated in this change (an
+operator/author follow-up, ADR-0062), and `q = 2^32` is fixed in the pinned
+primitive, not carried on the wire, so it is not a runtime check.
 
 **Without TLS this assumption silently widens.** Plain HTTP means anyone
 on-path can *be* the operator (swap `/setup`, serve their own answers).
@@ -474,7 +496,7 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | The reference is behind, or its block fetches fail | the cross-check is dark for that checkpoint — logged, `degraded=reference_behind` / `crosscheck_dark` on `/healthz`, never a halt (§6, ADR-0060) |
 | Feed + reconcile providers collude | undetected (§6) |
 | Volumetric DoS | partially mitigated (§3) |
-| Hostile server OOMs/hangs a client | bounded: per-endpoint body caps + stall timeouts (§3) |
+| Hostile server OOMs/hangs/panics a client | **`/setup`: closed** for the Rust and browser clients — body capped at the policy's resource ceiling (2 GiB + 4 KiB), every dimension checked against the geometry derived from the cuckoo parameters and a footprint ceiling before it sizes an allocation or an index (ADR-0062), `rewind_response` bounds-checks every delta coordinate. **`/sync`: still open** — delta row/offset/count and the browser's per-endpoint body caps are a separate change; until it lands the Rust client's 1 GiB `/sync` cap and a bounds-checked (error, not panic) rewind are the only bounds |
 | Disk corruption of the state file silently loads | detected at load: `RPST2` whole-file checksum |
 | Cuckoo false positive answers garbage for an absent account | ~2⁻⁶⁰ (ADR-0009), bounded by conformance sampling |
 | Adversary grinds colliding account keys to stop following (#54) | the cheap `Shadowed` pair (~2^28.5) is harmless (ADR-0055); an identity-collision pair (~2^44.5) or `TableFull` (≥2^49) is quarantined and following continues (ADR-0056, §7); past 1024 keys following stops (`QuarantineFull`, fail-closed, loud) |

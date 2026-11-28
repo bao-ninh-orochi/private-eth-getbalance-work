@@ -231,6 +231,11 @@ where
         let (_fp, indices) = self.params.candidate_buckets(key);
         let arity = self.params.arity();
         let segment_size = self.params.segment_size();
+        // `indices[j] % segment_size` below divides by it. A client built from
+        // a setup bundle that passed `ClientPolicy` cannot have 0 (the policy
+        // requires `num_buckets > 0`); this pins the invariant for any other
+        // constructor.
+        debug_assert!(segment_size > 0, "build_query: segment_size is 0");
 
         let mut to_send = Vec::with_capacity(arity);
         let mut ctx_queries = Vec::with_capacity(arity);
@@ -392,7 +397,12 @@ impl<B: IncrementalPirBackend + ResponseRewind> RisePirClient<B> {
                 &ctx.queries[j],
                 &mut resp[j],
                 self.delta.segment(j),
-            );
+            )
+            .map_err(|e| ClientError::CellOutOfRange {
+                segment: j,
+                row: e.row,
+                offset: e.offset,
+            })?;
             obs.mark(FinishPhase::Rewind);
 
             // Step 3: decode against the STALE (pinned) hint — the bucket AS OF block₀.
@@ -626,7 +636,8 @@ mod tests {
                 &ctx.queries[j],
                 &mut resp[j],
                 client.delta.segment(j),
-            );
+            )
+            .expect("test deltas are in range");
             let mut cells: Vec<u32> = B::client_decode(&client.states[j], &resp[j]);
 
             if apply_step4 {
@@ -1123,6 +1134,51 @@ mod tests {
             Lookup::DecodeFailed,
             "a corrupted value cell must be caught by the checksum, never returned as a number"
         );
+    }
+
+    // ── 6b. hostile delta coordinates ───────────────────────────────────
+
+    /// A delta whose `(row, offset)` lies outside the segment's geometry
+    /// (what a hostile server's `/sync` can send until delta ingestion
+    /// validates it) makes `finish` return an error. Before the rewind was
+    /// bounds-checked each of these indexed out of range and panicked — a
+    /// wasm trap in the browser — and an `offset >= row_width` silently
+    /// rewound a neighbouring bucket's column.
+    #[test]
+    fn finish_rejects_out_of_range_delta_coordinates() {
+        let geom = geometry::<SimplePirBackend>();
+        let sizes = geom.sizes(risepir_proto::Backend::Simple, 0);
+        let mut srv: RisePirServer<Segmented2aryScheme, SimplePirBackend> =
+            server::<SimplePirBackend>(&geom);
+        srv.apply_block(&BlockUpdate {
+            block: 1,
+            changes: vec![(addr(1), 5u128)],
+            credits: vec![],
+        })
+        .unwrap();
+        let key = addr(1);
+
+        let cases: [(&str, u32, u16); 3] = [
+            ("row past n_rows", u32::MAX, 0),
+            ("offset past row_width", 0, sizes.row_width as u16),
+            ("offset far past row_width", 0, u16::MAX),
+        ];
+        for (name, row, off) in cases {
+            let mut client: RisePirClient<SimplePirBackend> =
+                RisePirClient::from_setup(srv.setup(), value_codec());
+            let hostile = BlockDelta {
+                block: 2,
+                per_segment: vec![vec![(row, vec![(off, 1i64)])]; ARITY as usize],
+            };
+            client.ingest_delta(&hostile).unwrap();
+            let (queries, ctx) = client.build_query(&key);
+            let (resp, _) = srv.answer(&queries).unwrap();
+            let err = client.finish(&key, &ctx, resp, 2).unwrap_err();
+            assert!(
+                matches!(err, ClientError::CellOutOfRange { .. }),
+                "{name}: got {err:?}"
+            );
+        }
     }
 
     // ── 7. send_sync ─────────────────────────────────────────────────────

@@ -16,6 +16,7 @@
 //! `web/test/e2e.mjs`, which drives this same ABI through
 //! `WebAssembly.instantiate` against a running server.
 
+use ikpir_common::backend::simple::SimpleParams;
 use ikpir_common::{SimpleConfig, SimplePirBackend};
 use risepir_http::wire;
 use risepir_proto::{codec, keccak256, Backend, BlockUpdate, Geometry, ValueCodec};
@@ -32,7 +33,9 @@ const BUCKET_SIZE: u32 = 4;
 const FINGERPRINT_BITS: u32 = 32;
 /// Small enough to keep the whole suite quick; the geometry, codecs, and
 /// rewind logic under test are dimension-independent.
-const LWE_DIM: u32 = 512;
+// The deployed dimension: `risepir_init` refuses any bundle below the client
+// policy's LWE floor (ADR-0062), which is this default.
+const LWE_DIM: u32 = SimpleParams::DEFAULT_LWE_DIM;
 const ACCOUNTS: u64 = 1_500;
 
 fn value_codec() -> ValueCodec {
@@ -362,6 +365,74 @@ fn malformed_setup_is_rejected_without_panicking() {
         let n = put_input(body);
         assert_eq!(risepir_init(n), STATUS_ERROR, "case {i} was accepted");
         assert!(!last_error().is_empty(), "case {i} gave no reason");
+    }
+}
+
+/// ADR-0062: the browser client refuses a bundle whose LWE parameters are
+/// weaker than its floor. The balances such a bundle decodes are correct, so
+/// nothing but this check tells the user their queries are no longer private.
+#[test]
+fn weak_sigma_setup_is_rejected_by_init() {
+    let server = build_server();
+    let mut bundle: SetupBundle<SimplePirBackend> = server.setup();
+    for sp in &mut bundle.backend_params {
+        let p = &sp.params;
+        sp.params = SimpleParams::new(p.lwe_dim, p.plaintext_bits, 1e-300, p.seed);
+    }
+    let weak = wire::encode_setup(&bundle);
+    // The structural decoder accepts it; only the client policy refuses.
+    assert!(wire::decode_setup(&weak).is_ok());
+
+    let n = put_input(&[1u8]);
+    assert_eq!(risepir_set_mode(n), 0);
+    let n = put_input(&weak);
+    assert_eq!(risepir_init(n), STATUS_ERROR);
+    let err = last_error();
+    assert!(err.contains("sigma") && err.contains("policy"), "{err}");
+}
+
+#[test]
+fn low_lwe_dim_setup_is_rejected_by_init() {
+    let server = build_server();
+    let mut bundle: SetupBundle<SimplePirBackend> = server.setup();
+    for sp in &mut bundle.backend_params {
+        let p = &sp.params;
+        sp.params = SimpleParams::new(512, p.plaintext_bits, p.sigma, p.seed);
+    }
+    let n = put_input(&[1u8]);
+    assert_eq!(risepir_set_mode(n), 0);
+    let n = put_input(&wire::encode_setup(&bundle));
+    assert_eq!(risepir_init(n), STATUS_ERROR);
+    assert!(last_error().contains("LWE dimension"), "{}", last_error());
+}
+
+/// A few-hundred-byte bundle that, before the policy, made the client
+/// allocate `reshape_rows * lwe_dim` words (terabytes, a wasm trap) or divide
+/// by zero. Each must be a clean `risepir_init` error — and the call returning
+/// at all is the no-abort, no-panic half of the assertion.
+#[test]
+fn hostile_geometry_setup_is_rejected_by_init() {
+    type Mutation = fn(&mut SetupBundle<SimplePirBackend>);
+    let cases: [(&str, Mutation); 4] = [
+        ("huge reshape_rows, one-column hint", |b| {
+            for sp in &mut b.backend_params {
+                sp.reshape_rows = u32::MAX;
+                sp.reshape_row_width = 1;
+            }
+        }),
+        ("k = 0", |b| b.backend_params[0].k = 0),
+        ("num_buckets = 0", |b| b.params.num_buckets = 0),
+        ("value_bits = 8", |b| b.params.value_bits = 8),
+    ];
+    for (name, mutate) in cases {
+        let server = build_server();
+        let mut bundle: SetupBundle<SimplePirBackend> = server.setup();
+        mutate(&mut bundle);
+        let n = put_input(&[1u8]);
+        assert_eq!(risepir_set_mode(n), 0);
+        let n = put_input(&wire::encode_setup(&bundle));
+        assert_eq!(risepir_init(n), STATUS_ERROR, "{name} was accepted");
+        assert!(last_error().contains("policy"), "{name}: {}", last_error());
     }
 }
 

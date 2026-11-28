@@ -189,6 +189,17 @@ const DEFERRED_RESERVOIR_CAP: usize = 256;
 /// the very request storm ADR-0036 exists to stop.
 const RESERVOIR_DRAIN_PER_CHECKPOINT: usize = 2;
 
+/// Wall-clock budget for one reconcile checkpoint's reference fetches
+/// (ADR-0057). Reconcile runs inline on the follow loop, so a slow or
+/// trickling reference provider would otherwise stall following (and
+/// autosave) for up to `2 × samples` requests plus the reservoir drain. The
+/// deadline is checked **between** attempts, never by cancelling the
+/// checkpoint future: [`reconcile`] mutates the [`DeferredReservoir`] across
+/// awaits, so a cancelled drain would silently lose popped addresses. Worst
+/// case inline stall is this budget plus one request (each capped by the
+/// feed client's own per-request total timeout).
+const RECONCILE_CHECKPOINT_DEADLINE: Duration = Duration::from_secs(60);
+
 /// Hard ceiling on `--prefetch` (ADR-0047): how many block fetches the
 /// follow loop may have in flight at once.
 ///
@@ -2282,7 +2293,9 @@ impl DeferredReservoir {
 
 /// Attempt reference-balance fetches for `candidates` in order, stopping
 /// once either `samples` fetches have **succeeded** or `budget` fetches
-/// have been **attempted** — whichever comes first (ADR-0036 §1). Returns
+/// have been **attempted** — whichever comes first (ADR-0036 §1) — or
+/// `deadline` has passed (ADR-0057; checked between attempts, so an
+/// in-flight fetch is never cancelled). Returns
 /// every attempted outcome, in the order attempted, index-aligned with
 /// `candidates`' own prefix.
 ///
@@ -2302,11 +2315,15 @@ async fn sample_reference<C: ConfirmSource>(
     candidates: &[Address],
     samples: usize,
     budget: usize,
+    deadline: tokio::time::Instant,
 ) -> Vec<Result<Balance, FeedError>> {
     let mut succeeded = 0usize;
     let mut outcomes = Vec::new();
     for addr in candidates {
-        if succeeded >= samples || outcomes.len() >= budget {
+        if succeeded >= samples
+            || outcomes.len() >= budget
+            || tokio::time::Instant::now() >= deadline
+        {
             break;
         }
         let outcome = confirm.balance_at(addr, block).await;
@@ -2619,7 +2636,8 @@ async fn reconcile<C: ConfirmSource>(
     }
 
     let budget = samples.saturating_mul(2);
-    let outcomes = sample_reference(confirm, n, &candidates, samples, budget).await;
+    let deadline = tokio::time::Instant::now() + RECONCILE_CHECKPOINT_DEADLINE;
+    let outcomes = sample_reference(confirm, n, &candidates, samples, budget, deadline).await;
 
     let mut failures = FailureLogger::new();
     let mut results: Vec<SampleResult> = Vec::with_capacity(outcomes.len());
@@ -2676,7 +2694,22 @@ async fn reconcile<C: ConfirmSource>(
     // normally (not deferred), so a couple of backlog addresses from an
     // earlier blind spell get a chance to verify at *this* block's height.
     let had_entries = !reservoir.is_empty();
+    let mut deadline_logged = false;
     for addr in reservoir.pop_front_up_to(RESERVOIR_DRAIN_PER_CHECKPOINT) {
+        // Past the checkpoint deadline (ADR-0057): put the address back
+        // untouched instead of fetching — nothing popped is ever lost.
+        if tokio::time::Instant::now() >= deadline {
+            if !deadline_logged {
+                logln!(
+                    "risepir-rpc mainnet: reconcile: block {n}: checkpoint deadline ({}s) reached; \
+                     deferring the rest of the reservoir drain",
+                    RECONCILE_CHECKPOINT_DEADLINE.as_secs()
+                );
+                deadline_logged = true;
+            }
+            reservoir.requeue(addr);
+            continue;
+        }
         match confirm.balance_at(&addr, n).await {
             Err(e) => {
                 logln!(
@@ -2983,6 +3016,11 @@ mod tests {
         a
     }
 
+    /// A deadline that never matters to the test using it.
+    fn far_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_secs(3600)
+    }
+
     struct AlwaysFails;
     impl ConfirmSource for AlwaysFails {
         async fn balance_at(&self, _addr: &Address, _block: u64) -> Result<Balance, FeedError> {
@@ -3010,7 +3048,15 @@ mod tests {
         let candidates: Vec<Address> = (0..300u32).map(addr_for).collect();
         let samples = 8usize;
         let budget = samples.saturating_mul(2);
-        let outcomes = sample_reference(&AlwaysFails, 1, &candidates, samples, budget).await;
+        let outcomes = sample_reference(
+            &AlwaysFails,
+            1,
+            &candidates,
+            samples,
+            budget,
+            far_deadline(),
+        )
+        .await;
         assert_eq!(
             outcomes.len(),
             budget,
@@ -3027,7 +3073,15 @@ mod tests {
         let candidates: Vec<Address> = (0..300u32).map(addr_for).collect();
         let samples = 8usize;
         let budget = samples.saturating_mul(2);
-        let outcomes = sample_reference(&AlwaysSucceeds, 1, &candidates, samples, budget).await;
+        let outcomes = sample_reference(
+            &AlwaysSucceeds,
+            1,
+            &candidates,
+            samples,
+            budget,
+            far_deadline(),
+        )
+        .await;
         assert_eq!(
             outcomes.len(),
             samples,
@@ -3036,12 +3090,46 @@ mod tests {
         assert!(outcomes.iter().all(Result::is_ok));
     }
 
+    /// A slow reference provider must not stall the follow loop: once the
+    /// checkpoint deadline passes, sampling stops between attempts even
+    /// though neither `samples` nor `budget` is reached (ADR-0057, #62).
+    /// Paused tokio time makes each stub fetch cost exactly 20 virtual
+    /// seconds, so a 50 s deadline admits attempts at t=0, 20, 40 and stops
+    /// before the one at t=60.
+    #[tokio::test(start_paused = true)]
+    async fn sample_reference_stops_at_deadline() {
+        struct Slow;
+        impl ConfirmSource for Slow {
+            async fn balance_at(&self, _addr: &Address, _block: u64) -> Result<Balance, FeedError> {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                Err(FeedError::Rpc {
+                    method: "eth_getBalance".to_string(),
+                    detail: "stub: slow failure".to_string(),
+                })
+            }
+        }
+        let candidates: Vec<Address> = (0..300u32).map(addr_for).collect();
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(50);
+        let outcomes = sample_reference(&Slow, 1, &candidates, 8, 16, deadline).await;
+        assert_eq!(
+            outcomes.len(),
+            3,
+            "must stop between attempts once the deadline passes, well under the budget of 16"
+        );
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(60),
+            "an in-flight attempt is finished, never cancelled"
+        );
+    }
+
     /// Fewer candidates than either bound: sampling stops when candidates
     /// run out, attempting neither `samples` successes nor the full budget.
     #[tokio::test]
     async fn attempt_budget_stops_early_when_candidates_run_out() {
         let candidates: Vec<Address> = (0..3u32).map(addr_for).collect();
-        let outcomes = sample_reference(&AlwaysFails, 1, &candidates, 8, 16).await;
+        let outcomes = sample_reference(&AlwaysFails, 1, &candidates, 8, 16, far_deadline()).await;
         assert_eq!(outcomes.len(), 3);
     }
 

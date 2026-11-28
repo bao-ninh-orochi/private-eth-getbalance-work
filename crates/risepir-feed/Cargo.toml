@@ -33,8 +33,9 @@ serde_json = "1"
 # mock -> apply_block -> DeltaRing -> client pipeline end-to-end. The crate
 # itself depends only on `risepir-proto`.
 [dev-dependencies]
-# The `rpc` module's live tests (`--ignored`) are async.
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# The `rpc` module's live tests (`--ignored`) are async; its transport-limit
+# tests run stub TCP servers (`net`, `io-util`) and assert on deadlines (`time`).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 risepir-server   = { path = "../risepir-server" }
 risepir-client   = { path = "../risepir-client" }
 ikpir-common = { workspace = true }

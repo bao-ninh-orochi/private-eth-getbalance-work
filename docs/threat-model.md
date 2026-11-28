@@ -303,6 +303,16 @@ unconditionally, exactly as above — and the cost of that is now explicit: an
 availability hit (503 until re-bootstrap, hours at the complete-set scale),
 chosen over serving a store known to disagree with an independent provider.
 
+**Availability of the feed itself (ADR-0057):** the feed and reconcile providers
+are also a denial-of-service surface. A provider (or an on-path party) that
+trickles bytes, or answers with an enormous body, used to freeze chain-following
+or exhaust memory. Every feed request now carries a per-method total deadline and
+a hard response-size cap, a breach falls through to the next endpoint like any
+other failure, and a reconcile checkpoint is bounded to 60 s of fetching, so such
+a provider costs freshness for the attempt and not the process. The caps are
+deliberately far above any observed response (a too-low cap would wedge
+following on a legitimate block); the memory bound is cap times `--prefetch`.
+
 **Planned strengthening (A3):** an N-provider quorum on each block's effects
 before apply — prevention rather than detection — extends the
 never-wrong-answer contract to ingest. Blocked today on the shortage of

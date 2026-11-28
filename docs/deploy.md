@@ -1232,6 +1232,15 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   the binary.
 - **Transient feed errors** (rate limits, truncated bodies) retry the same block
   forever and are routine on keyless tiers; only evidence of *drift* halts.
+  Every feed request is bounded (ADR-0057): a total deadline (trace 120 s, block
+  60 s, everything else 15 s) and a body cap (trace 128 MiB, block 32 MiB,
+  everything else 256 KiB). A trickling provider logs `timed out (total
+  deadline ...)`; an oversized one logs `response exceeded N bytes`. Either
+  falls through to the next configured endpoint like any other failure. A
+  trace body over 10 MB also logs its size (`risepir-feed: debug_traceBlockByNumber
+  body from <url> was N bytes`): if you see that line, check it against the cap before
+  raising `--prefetch`. A reconcile checkpoint stops fetching after 60 s
+  (a slow reference provider shows up as a dark checkpoint).
 - **Replay safety**: tx-derived changes are absolute post-state values, so
   re-applying an already-included block is harmless — with one exception:
   withdrawal credits are relative, which is why `--snapshot-block` must not

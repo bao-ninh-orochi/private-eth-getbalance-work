@@ -1767,7 +1767,7 @@ re-measured on a quiet machine, and §7's complete-set rebuild figure re-measure
 box after the re-bootstrap; both are `(3,4)`-lineage or slow-machine numbers today and
 are labelled as such.
 
-### ADR-0035 — Every wait a client makes is bounded, and a stall costs the attempt, not the session **[NEW — completes ADR-0029's "not covered: the browser front end", for stalls]**
+### ADR-0035 — Every wait a client makes is bounded, and a stall costs the attempt, not the session **[NEW — completes ADR-0029's "not covered: the browser front end", for stalls]** **[AMENDED IN PART by ADR-0057 — the feed's `reqwest` client also gets a per-method total deadline and a response-size cap, reversing this ADR's rejection of a total deadline for the feed only; the browser watchdog, the 10 s connect and 60 s read-stall bounds, and the rest stand]**
 
 **Chosen:** every request `web/pir.js` issues carries an `AbortSignal` from a
 stall watchdog — 45 s of *no progress*, re-armed on every chunk received — and a
@@ -4341,3 +4341,38 @@ The hard constraint: PIR hides which key a client asks about, so the server cann
 - **Refusing the block** (the previous behaviour): it is exactly the availability loss this ADR removes.
 
 **Status:** implemented for #54 (Tier 2).
+
+
+### ADR-0057 — Feed transport bounds: a total deadline and a size cap per request **[NEW]**
+
+**Context:** issue #62. The feed's `reqwest` client (`crates/risepir-feed/src/rpc.rs`) had a 10 s connect timeout and a 60 s *idle* read timeout (ADR-0035) and nothing else. A provider, an on-path party or a compromised keyless endpoint that sends one byte every 59 s is never idle for 60 s and never finishes, so the call, and the follow loop awaiting it, hangs for good with no error, no retry and no log line. A provider that returns a huge body is buffered whole (`resp.bytes()`) and then expanded into a `serde_json::Value` tree several times that size, in a process already near 26 GB RSS on a 30 GB host. The unit's `StartLimitBurst=3` per hour turns an OOM-kill into an outage. `reqwest` is built without decompression features, so there is no compression amplification; the exposure is the raw body size times the JSON expansion. Reconcile (`mainnet.rs`) awaits the same client inline on the follow loop, so a slow reference provider stalled following and autosave too.
+
+**Chosen:**
+- **Per-method limits** in `limits_for(method)`, applied per request with `RequestBuilder::timeout(total)` (connect through the last body byte) plus a streamed body read with a hard cap:
+
+  | Method | Body cap | Total deadline |
+  |---|---|---|
+  | `debug_traceBlockByNumber` | 128 MiB | 120 s |
+  | `eth_getBlockByNumber` | 32 MiB | 60 s |
+  | everything else (`eth_getBalance`, `eth_chainId`) | 256 KiB | 15 s |
+
+  The connect and idle bounds stay. A declared `Content-Length` over the cap is refused before a byte is read; a body with no or a lying length is cut at the cap mid-stream. The cap is a distinct error, `response exceeded N bytes (ADR-0057 cap for <method>)`, so the operator can tell it from a transport failure, and like every other failure it falls through to the next endpoint in the chain.
+- **A non-2xx body is read only up to 64 KiB** and never fails the call: the status is already known, and the head is all `looks_like_depth_refusal` and `extract_json_rpc_code_message` need, so a `403` with an endless body is still classified `DepthRefused`.
+- **Reconcile is bounded inline, not moved off the loop.** Each checkpoint has a 60 s deadline (`RECONCILE_CHECKPOINT_DEADLINE`) checked **between** attempts in `sample_reference` and in the reservoir drain, which requeues what it did not reach. Worst case inline stall is 60 s plus one request (at most 15 s), once per `reconcile_every` blocks, down from unbounded. A checkpoint that stops at the deadline with no successful sample is an ordinary dark checkpoint (ADR-0027).
+- **Evidence for tuning:** a trace body above 10 MB logs its size (`risepir-feed: debug_traceBlockByNumber body from <url> was N bytes (cap ...)`), because the heaviest recorded block is 7.2 MB and nobody has measured a worse one.
+
+**Why these numbers:** the heaviest block on record is 7.2 MB (`eth.merkle.io`, 200, 1.04 s, ADR-0024); the 128 MiB trace cap is about 18x that, and 120 s is over 100x the observed latency. The costs are asymmetric. A cap or deadline that is too low wedges the follow loop permanently on that block, because it may never skip one (the 2026-07-26 incident class). One that is too high only loosens the OOM and stall bound. So the limits sit far above anything observed, and the bound that matters is "finite", not "tight".
+
+**Memory note:** peak memory for one trace is roughly the raw bytes plus the `Value` tree, about 5-6x. At the 128 MiB cap that is about 0.7 GB worst case at the default `--prefetch 1`, and up to `prefetch` fetches can be in flight (ADR-0047), so about 5.6 GB at `--prefetch 8`. Live following has no lookahead. Measure RSS headroom before raising `--prefetch` against this cap, and lower the trace cap if the log line above never shows a body near 10 MB.
+
+**Amends ADR-0035:** it rejected a total per-request deadline because a complete-set `GET /setup` legitimately runs for minutes. That reasoning stands for the PIR client and the browser, which this ADR does not touch. It does not hold for the feed: a trace is a bounded JSON-RPC result with a recorded worst case of about a second, so a deadline two orders of magnitude above it still preserves the intent ("never cut off a legitimately slow trace") while ending a trickle.
+
+**Rejected:**
+- **A tight deadline for the trace** (e.g. 30 s): the wedge risk above for no extra protection.
+- **Wrapping `reconcile(..)` in `tokio::time::timeout`:** it holds `&mut DeferredReservoir` across awaits, so cancelling mid-drain would lose popped addresses and leave `reservoir_len` stale.
+- **Moving reconcile off the follow loop:** it compares the store at its current head against the reference at height `n`, which is only valid while the loop is the sole writer and the store is exactly at `n`. A background task would report false mismatches (false halts) and needs a halt channel back. Not worth it now that the inline cost is bounded.
+- **Env-var limits:** the limits are constants; tests inject them through a test-only constructor.
+
+**Not covered:** the `--proxy-upstream` client in `private_eth.rs` has the same gap and is hardened separately (#73).
+
+**Status:** implemented for #62.

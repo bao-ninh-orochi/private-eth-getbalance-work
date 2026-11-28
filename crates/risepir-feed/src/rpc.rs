@@ -57,6 +57,53 @@ pub type Address = [u8; 20];
 pub struct RpcClient {
     url: String,
     http: reqwest::Client,
+    /// Test-only: forces one [`Limits`] for every method, in place of
+    /// [`limits_for`].
+    #[cfg(test)]
+    limits_override: Option<Limits>,
+}
+
+/// The per-request transport bounds of one JSON-RPC call (ADR-0057): a
+/// hard cap on the response body and a deadline on the whole exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Limits {
+    /// Largest response body accepted, in bytes.
+    max_body: usize,
+    /// Deadline from sending the request to the last body byte.
+    total: std::time::Duration,
+}
+
+/// The method whose result is the heavy one (ADR-0024's 7.2 MB block).
+const TRACE_METHOD: &str = "debug_traceBlockByNumber";
+
+/// Trace bodies above this are logged with their size: evidence for
+/// tuning [`limits_for`] if a real block ever approaches the cap.
+const TRACE_SIZE_LOG_THRESHOLD: usize = 10_000_000;
+
+/// Largest non-2xx body read. Only the head matters — the status, plus the
+/// `{"code","message"}` of a refusal, feed the depth-refusal classifier.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Per-method bounds (ADR-0057). Generous on purpose: a cap or deadline
+/// that is too low wedges the follow loop on that block for good (it may
+/// never skip one), while one that is too high only loosens the memory
+/// bound. The heaviest block on record is 7.2 MB (ADR-0024).
+fn limits_for(method: &str) -> Limits {
+    use std::time::Duration;
+    match method {
+        TRACE_METHOD => Limits {
+            max_body: 128 * 1024 * 1024,
+            total: Duration::from_secs(120),
+        },
+        "eth_getBlockByNumber" => Limits {
+            max_body: 32 * 1024 * 1024,
+            total: Duration::from_secs(60),
+        },
+        _ => Limits {
+            max_body: 256 * 1024,
+            total: Duration::from_secs(15),
+        },
+    }
 }
 
 /// What this client identifies itself as. **Load-bearing, not cosmetic:**
@@ -86,9 +133,12 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// would be the front end's own "stalled at block N" (`web/app.js`) 15
 /// minutes later.
 ///
-/// It bounds *silence*, not total duration, so a legitimately slow
-/// `trace_block` on an archive endpoint is never cut off mid-answer — only
-/// one that has gone quiet. 60 s rather than the Rust PIR client's 30 s
+/// It bounds *silence*, not total duration — the total duration is bounded
+/// separately, per method, by [`limits_for`] (ADR-0057: an endpoint that
+/// trickles one byte a minute is never silent for 60 s yet never finishes).
+/// A legitimately slow `trace_block` on an archive endpoint is still not cut
+/// off mid-answer: its total deadline is orders of magnitude above any
+/// observed latency. 60 s rather than the Rust PIR client's 30 s
 /// (`READ_STALL_TIMEOUT`, crates/risepir-http/src/client.rs) because these
 /// are heavy archive calls against a keyless public endpoint, and a false
 /// timeout here is cheap anyway: the loop re-asks for the same finalized
@@ -112,7 +162,26 @@ impl RpcClient {
                 .read_timeout(READ_STALL_TIMEOUT)
                 .build()
                 .expect("reqwest client with a static user-agent"),
+            #[cfg(test)]
+            limits_override: None,
         }
+    }
+
+    /// [`Self::new`] with one [`Limits`] forced for every method.
+    #[cfg(test)]
+    fn with_limits(url: impl Into<String>, limits: Limits) -> Self {
+        Self {
+            limits_override: Some(limits),
+            ..Self::new(url)
+        }
+    }
+
+    fn limits_for_call(&self, method: &str) -> Limits {
+        #[cfg(test)]
+        if let Some(l) = self.limits_override {
+            return l;
+        }
+        limits_for(method)
     }
 
     /// The endpoint URL this client talks to.
@@ -152,31 +221,49 @@ impl RpcClient {
             }
         };
 
+        let limits = self.limits_for_call(method);
         let resp = self
             .http
             .post(&self.url)
+            .timeout(limits.total)
             .json(&body)
             .send()
             .await
-            .map_err(|e| rpc_err(format!("transport: {e}")))?;
+            .map_err(|e| rpc_err(io_detail("transport", &e, limits.total)))?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| rpc_err(format!("body read: {e}")))?;
         if !status.is_success() {
-            // Best-effort: publicnode's own archive-depth refusal is a
-            // bare `{"code":...,"message":...}` body on a `403`, which
+            // Best-effort and bounded: the status is already known, so a
+            // failing or oversized body only costs the body-based half of
+            // the classification. Publicnode's own archive-depth refusal is
+            // a bare `{"code":...,"message":...}` body on a `403`, which
             // `extract_json_rpc_code_message` reads directly; the `403`
             // alone is already sufficient for `looks_like_depth_refusal`
             // even when a *different* endpoint's non-2xx body is not JSON
             // at all.
+            let bytes = read_error_head(resp).await;
             let (code, message) = extract_json_rpc_code_message(&bytes);
             let detail = format!(
                 "HTTP {status}: {}",
                 String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
             );
             return Err(classified_err(status.as_u16(), code, &message, detail));
+        }
+        let bytes = read_capped(resp, limits.max_body)
+            .await
+            .map_err(|e| match e {
+                BodyError::TooLarge => rpc_err(format!(
+                    "response exceeded {} bytes (ADR-0057 cap for {method})",
+                    limits.max_body
+                )),
+                BodyError::Read(e) => rpc_err(io_detail("body read", &e, limits.total)),
+            })?;
+        if method == TRACE_METHOD && bytes.len() > TRACE_SIZE_LOG_THRESHOLD {
+            eprintln!(
+                "risepir-feed: {method} body from {} was {} bytes (cap {})",
+                self.url,
+                bytes.len(),
+                limits.max_body
+            );
         }
         let mut envelope: Value =
             serde_json::from_slice(&bytes).map_err(|e| rpc_err(format!("invalid JSON: {e}")))?;
@@ -236,6 +323,61 @@ impl RpcClient {
             .ok_or_else(|| parse_err("eth_getBalance", "result is not a string"))?;
         let value = parse_hex_u128(s).map_err(|e| parse_err("eth_getBalance", &e))?;
         Ok((value, s.to_string()))
+    }
+}
+
+/// Why a bounded body read stopped.
+enum BodyError {
+    /// The declared or streamed size passed the cap.
+    TooLarge,
+    /// The transport failed (including the total deadline firing).
+    Read(reqwest::Error),
+}
+
+/// Streamed body accumulation with a hard byte cap (ADR-0057): refuses a
+/// declared `Content-Length` over `max_len` before reading anything, then
+/// streams chunk by chunk so a body with no (or a lying) length is cut at
+/// the cap rather than buffered whole.
+async fn read_capped(mut resp: reqwest::Response, max_len: usize) -> Result<Vec<u8>, BodyError> {
+    if resp.content_length().is_some_and(|n| n > max_len as u64) {
+        return Err(BodyError::TooLarge);
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(BodyError::Read)? {
+        if out.len().saturating_add(chunk.len()) > max_len {
+            return Err(BodyError::TooLarge);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// The first [`MAX_ERROR_BODY_BYTES`] of a non-2xx body. Never fails: the
+/// body only refines a classification the status already made, so a read
+/// error or an oversized body just ends the read early with what arrived.
+async fn read_error_head(mut resp: reqwest::Response) -> Vec<u8> {
+    let mut out = Vec::new();
+    while out.len() < MAX_ERROR_BODY_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => out.extend_from_slice(&chunk),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    out.truncate(MAX_ERROR_BODY_BYTES);
+    out
+}
+
+/// Error text for a failed send or body read; a timeout names the total
+/// deadline so an operator can tell it from a refused connection.
+fn io_detail(what: &str, e: &reqwest::Error, total: std::time::Duration) -> String {
+    if e.is_timeout() {
+        format!(
+            "{what}: timed out (total deadline {}s, idle {}s): {e}",
+            total.as_secs_f32(),
+            READ_STALL_TIMEOUT.as_secs()
+        )
+    } else {
+        format!("{what}: {e}")
     }
 }
 
@@ -1161,6 +1303,281 @@ mod block_selection_tests {
             msg.contains('4') && msg.contains("100"),
             "error should name the bound and the finalized block it started from: {msg}"
         );
+    }
+}
+
+/// Transport bounds (ADR-0057, #62): each test runs the real `RpcClient`
+/// against a local stub server that misbehaves in one way. Every call is
+/// wrapped in a test-level timeout so a regression fails the test instead
+/// of hanging the suite.
+#[cfg(test)]
+mod transport_limit_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// Longest any test waits for a call that should already have failed.
+    const TEST_GUARD: Duration = Duration::from_secs(20);
+
+    /// Serves every connection with `handler` (after draining the request).
+    async fn spawn_stub<F, Fut>(handler: F) -> String
+    where
+        F: Fn(TcpStream) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    drain_request(&mut sock).await;
+                    handler(sock).await;
+                });
+            }
+        });
+        url
+    }
+
+    /// Reads one HTTP request (headers plus `Content-Length` body).
+    async fn drain_request(sock: &mut TcpStream) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let Ok(n) = sock.read(&mut tmp).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            let want = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + want {
+                return;
+            }
+        }
+    }
+
+    fn chunk(data: &[u8]) -> Vec<u8> {
+        let mut out = format!("{:x}\r\n", data.len()).into_bytes();
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\r\n");
+        out
+    }
+
+    /// `limits` applied to every method by the client under test.
+    fn client(url: &str, max_body: usize, total: Duration) -> RpcClient {
+        RpcClient::with_limits(url, Limits { max_body, total })
+    }
+
+    async fn guarded(c: &RpcClient, method: &str) -> Result<Value, FeedError> {
+        tokio::time::timeout(TEST_GUARD, c.call(method, json!([])))
+            .await
+            .expect("call hung past the test guard: the transport bound did not fire")
+    }
+
+    #[test]
+    fn limits_for_pins_the_adr_0057_numbers() {
+        let mib = 1024 * 1024;
+        let secs = Duration::from_secs;
+        assert_eq!(
+            limits_for("debug_traceBlockByNumber"),
+            Limits {
+                max_body: 128 * mib,
+                total: secs(120)
+            }
+        );
+        assert_eq!(
+            limits_for("eth_getBlockByNumber"),
+            Limits {
+                max_body: 32 * mib,
+                total: secs(60)
+            }
+        );
+        for m in ["eth_getBalance", "eth_chainId", "anything_else"] {
+            assert_eq!(
+                limits_for(m),
+                Limits {
+                    max_body: 256 * 1024,
+                    total: secs(15)
+                }
+            );
+        }
+    }
+
+    /// One byte every 50 ms never trips the 60 s idle `read_timeout`; only
+    /// the total deadline can end it.
+    #[tokio::test]
+    async fn slow_trickle_is_cut_by_total_timeout() {
+        let url = spawn_stub(|mut s| async move {
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if s.write_all(head).await.is_err() {
+                return;
+            }
+            loop {
+                if s.write_all(&chunk(b" ")).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        let c = client(&url, 1 << 20, Duration::from_millis(600));
+        let t0 = Instant::now();
+        let err = guarded(&c, "eth_chainId").await.expect_err("must be cut");
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            t0.elapsed()
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("timed out"), "unexpected error: {msg}");
+        assert!(!err.is_depth_refusal());
+    }
+
+    /// An endless chunked body is cut at the cap, with the distinct error,
+    /// and the client hangs up so the server stops sending.
+    #[tokio::test]
+    async fn endless_body_is_cut_at_the_cap() {
+        const CAP: usize = 1 << 20;
+        let sent = Arc::new(AtomicUsize::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (sent_s, stopped_s) = (Arc::clone(&sent), Arc::clone(&stopped));
+        let url = spawn_stub(move |mut s| {
+            let (sent, stopped) = (Arc::clone(&sent_s), Arc::clone(&stopped_s));
+            async move {
+                let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+                if s.write_all(head).await.is_err() {
+                    stopped.store(true, Ordering::SeqCst);
+                    return;
+                }
+                let block = chunk(&vec![b' '; 64 * 1024]);
+                loop {
+                    if s.write_all(&block).await.is_err() {
+                        stopped.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    sent.fetch_add(block.len(), Ordering::SeqCst);
+                }
+            }
+        })
+        .await;
+        let c = client(&url, CAP, Duration::from_secs(15));
+        let err = guarded(&c, "eth_chainId").await.expect_err("must be cut");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("response exceeded {CAP} bytes")),
+            "unexpected error: {msg}"
+        );
+        // The client dropped the connection: the server's writes fail soon
+        // after (bounded by kernel socket buffers, not by the body).
+        let t0 = Instant::now();
+        while !stopped.load(Ordering::SeqCst) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "server never saw the hang-up"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            sent.load(Ordering::SeqCst) < CAP + 32 * 1024 * 1024,
+            "server kept sending: {} bytes",
+            sent.load(Ordering::SeqCst)
+        );
+    }
+
+    /// A declared `Content-Length` over the cap is refused from the headers
+    /// alone: the stub never sends a body byte, so reading would hang.
+    #[tokio::test]
+    async fn declared_content_length_over_cap_is_refused_before_reading() {
+        let url = spawn_stub(|mut s| async move {
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10000000\r\n\r\n";
+            let _ = s.write_all(head).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        })
+        .await;
+        let c = client(&url, 1024, Duration::from_secs(15));
+        let t0 = Instant::now();
+        let err = guarded(&c, "eth_chainId")
+            .await
+            .expect_err("must be refused");
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            err.to_string().contains("response exceeded 1024 bytes"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A non-2xx body is read only up to 64 KiB (the stub's is endless) and
+    /// the status still classifies the refusal.
+    #[tokio::test]
+    async fn non_2xx_body_is_capped_and_still_classifies_depth_refusal() {
+        let url = spawn_stub(|mut s| async move {
+            let head = b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if s.write_all(head).await.is_err() {
+                return;
+            }
+            let mut first =
+                br#"{"code":-32602,"message":"Archive requests require a personal token"}"#
+                    .to_vec();
+            first.resize(64 * 1024, b' ');
+            let block = chunk(&first);
+            while s.write_all(&block).await.is_ok() {}
+        })
+        .await;
+        // Default limits: the real per-method path, not the override.
+        let c = RpcClient::new(&url);
+        let err = guarded(&c, "eth_getBalance")
+            .await
+            .expect_err("403 is an error");
+        assert!(err.is_depth_refusal(), "must stay classified: {err}");
+        assert!(err.to_string().contains("HTTP 403"), "unexpected: {err}");
+    }
+
+    /// A 7.2 MB trace (ADR-0024's heaviest block) passes under the real
+    /// per-method cap: guards against an accidentally tiny limit.
+    #[tokio::test]
+    async fn legit_7mb_trace_is_accepted() {
+        let url = spawn_stub(|mut s| async move {
+            let entry = format!("\"{}\"", "a".repeat(1000));
+            let n = 7_200;
+            let mut body = String::from(r#"{"jsonrpc":"2.0","id":1,"result":["#);
+            for i in 0..n {
+                if i > 0 {
+                    body.push(',');
+                }
+                body.push_str(&entry);
+            }
+            body.push_str("]}");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(body.as_bytes()).await;
+        })
+        .await;
+        let c = RpcClient::new(&url);
+        let result = guarded(&c, "debug_traceBlockByNumber")
+            .await
+            .expect("a 7.2 MB trace must be accepted");
+        assert_eq!(result.as_array().map(Vec::len), Some(7_200));
     }
 }
 

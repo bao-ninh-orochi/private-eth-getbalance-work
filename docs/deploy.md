@@ -1325,6 +1325,8 @@ Three things about this are load-bearing:
   versus eleven). Threat model §4.2 carries the full accounting.
 - **DNSSEC is on** at the zone, published to the `.org` registry by Cloudflare
   as both registrar and DNS.
+- **Mail records** (SPF, DMARC and a null MX that make the domain hard-fail all
+  mail) are an operator step, §3.10 (#82).
 
 The static address costs **~$3.60/mo**, billed at the in-use rate even while
 the VM is stopped (GCP counts an address attached to a stopped instance as in
@@ -1372,7 +1374,8 @@ that go with it (none of them can be done from the repo):
 `caddy version` on the host first; the repo does not record what is installed.
 If it is older, upgrade (`sudo apt-get install --only-upgrade caddy`), which
 also picks up security fixes; the current stable release is 2.11.9 and the
-shipped file was validated with it. A one-line `request_body max_size 2MB` is
+shipped file was validated with it. The install
+method, the build check and the other host-baseline items are in §3.10. A one-line `request_body max_size 2MB` is
 silently accepted by the adapter *without* setting any limit, which is why the
 file uses the block form; check the adapted JSON (`caddy adapt`) if you edit it.
 
@@ -1772,6 +1775,371 @@ change through a PR.
 - **Advisories between PRs:** `nightly.yml` runs `cargo deny --locked check
   advisories` every night once Actions is on. Until then, run it by hand
   weekly.
+
+## 3.10 Host and account baseline (operator steps, #68 #72 #76 #82)
+
+Nothing in this section is a file in the repo or a code change: each item is a
+setting on the workstation, the AWS account, the host, or the Cloudflare zone.
+Every block is marked with where it runs. **OPERATOR** means a human runs it
+there; no one else (no agent, no CI) has run any of it, and each block ends
+with a one-line `# verify` you can paste to confirm the result. Region is
+`us-east-1` throughout. The `Host pegb-aws` name is the operator's own
+`~/.ssh/config` alias for the demo host; substitute yours.
+
+State of the audit (2026-11): the live host is a spot instance in `us-east-1`
+behind an Elastic IP, serving `demo.risepir.org` (§3.7). The items below are
+what the audit found open on it.
+
+### #68: no SSH agent forwarding to the demo host
+
+The demo host needs no credentials of its own. It builds from public
+repositories over HTTPS (§3.5 step 3) and takes its code through the verified
+deploy recipe (§3.8, ADR-0070: a read-only HTTPS fetch of a merged,
+signature-checked commit). So there is nothing for an agent to do on it, and a
+forwarded agent is pure exposure: while you are connected, anyone with root on
+the host can use the socket to sign as every key in your agent, including the
+key that has write access to your GitHub account and the repositories that
+protect the release tags (agent hijack, the 2019 matrix.org incident pattern).
+A compromise of the public host would become a compromise of your GitHub
+account.
+
+**OPERATOR, on the workstation.** In `~/.ssh/config`, the host block must come
+*before* any `Host *` block (OpenSSH uses the first value it finds), and no
+`Host *` block may set `ForwardAgent yes`:
+
+```
+Host pegb-aws
+    HostName demo.risepir.org
+    User ubuntu
+    IdentityFile ~/.ssh/<host-only-key>
+    IdentitiesOnly yes
+    ForwardAgent no
+```
+
+```bash
+# OPERATOR (workstation)
+ssh -G pegb-aws | grep -i '^forwardagent'          # verify: prints "forwardagent no"
+ssh pegb-aws 'echo "agent socket: ${SSH_AUTH_SOCK:-none}"'   # verify: prints "agent socket: none"
+```
+
+If you need to reach the host through another machine, use `ProxyJump`, never
+agent forwarding. If a key must live on the host (it should not), make it a
+**read-only deploy key scoped to one repository**, never an account key:
+
+```bash
+# OPERATOR (host): generate a key that exists only here
+ssh-keygen -t ed25519 -N '' -C 'risepir-host-readonly' -f ~/.ssh/deploy_readonly
+# OPERATOR (workstation, after copying the .pub over): read-only is the default
+gh repo deploy-key add ./deploy_readonly.pub -R bao-ninh-orochi/private-ETH-getBalance -t risepir-host-readonly
+gh repo deploy-key list -R bao-ninh-orochi/private-ETH-getBalance   # verify: read-only (not "allow write") entry present
+```
+
+Review what is registered on the account, and make your GitHub key ask before
+each use:
+
+```bash
+# OPERATOR (workstation)
+gh api user/keys --jq '.[]|[.id,.title,.created_at]'     # verify: every row is a key you recognise
+ssh-add -c ~/.ssh/<github-key>                            # verify: ssh-add -l shows it; each use now prompts
+```
+
+If the host was ever treated as possibly compromised while a forwarded agent
+was connected, rotate the GitHub key (add the new one, then delete the old with
+`gh api -X DELETE user/keys/<id>`).
+
+- [ ] `ForwardAgent no` for the demo host; `ssh -G` verified
+- [ ] GitHub account keys reviewed; confirm-on-use enabled for the GitHub key
+
+### #72: cloud hygiene
+
+**1. Delete open and unused security groups.** `launch-wizard-1` allows
+`tcp/22` from `0.0.0.0/0`. It is not attached today, but it invites an attach by
+accident. A stale `/32` group lingers too.
+
+```bash
+# OPERATOR (AWS): find any group that opens 22 to the world
+aws ec2 describe-security-groups --region us-east-1 \
+  --query "SecurityGroups[?IpPermissions[?FromPort==\`22\` && contains(IpRanges[].CidrIp,'0.0.0.0/0')]].[GroupId,GroupName]" --output text
+# list every group, and the groups actually in use, to spot the stale /32 one
+aws ec2 describe-security-groups --region us-east-1 --query 'SecurityGroups[].[GroupId,GroupName]' --output text
+aws ec2 describe-network-interfaces --region us-east-1 --query 'NetworkInterfaces[].Groups[].GroupId' --output text
+# delete each unused one (AWS refuses, harmlessly, if it is still attached)
+aws ec2 delete-security-group --region us-east-1 --group-id <sg-id of launch-wizard-1>
+aws ec2 delete-security-group --region us-east-1 --group-id <sg-id of the stale /32 group>
+# verify: prints nothing
+aws ec2 describe-security-groups --region us-east-1 --filters Name=group-name,Values=launch-wizard-1 --query 'SecurityGroups[].GroupId' --output text
+```
+
+The live instance's group must stay as it is: inbound 80 and 443 for the
+public origin, and 22 only from your own address.
+
+**2. Remove the stale GitHub key `risepir-gcp-vm`.** It belongs to the deleted
+GCP VM and is still registered with write access.
+
+```bash
+# OPERATOR (workstation)
+gh auth refresh -s admin:public_key
+gh api user/keys --jq '.[]|select(.title=="risepir-gcp-vm")|.id'
+gh api -X DELETE user/keys/<id from the line above>
+# verify: prints nothing
+gh api user/keys --jq '.[]|select(.title=="risepir-gcp-vm")|.id'
+```
+
+**3. Encrypt storage, and keep secrets out of images.** The root volume, the
+AMI `ami-012ec4258803cf881` and its snapshot are unencrypted, and they contain
+the TLS private key, the ACME account key, the SSH host keys and the DuckDNS
+token. Turn on default encryption first, so nothing new is created unencrypted:
+
+```bash
+# OPERATOR (AWS)
+aws ec2 enable-ebs-encryption-by-default --region us-east-1
+aws ec2 get-ebs-encryption-by-default --region us-east-1 --query EbsEncryptionByDefault --output text   # verify: True
+```
+
+Then delete the old image and its snapshot. Look the snapshot up from the image
+before deregistering it, and rotate the DuckDNS token regardless (§3.7: that
+name is retired, but the token was on the image):
+
+```bash
+# OPERATOR (AWS)
+aws ec2 describe-images --region us-east-1 --image-ids ami-012ec4258803cf881 \
+  --query 'Images[].BlockDeviceMappings[].Ebs.SnapshotId' --output text    # note the snap-... id
+aws ec2 deregister-image --region us-east-1 --image-id ami-012ec4258803cf881
+aws ec2 delete-snapshot --region us-east-1 --snapshot-id <snap-id from above>
+# verify: both report "does not exist" / InvalidAMIID.NotFound / InvalidSnapshot.NotFound
+aws ec2 describe-images --region us-east-1 --image-ids ami-012ec4258803cf881
+```
+
+The **live root volume stays unencrypted until the host is rebuilt**
+(encryption cannot be switched on in place). Do that rebuild when applying the
+host changes of #67 and #76: launch the replacement with the flag below and
+restore the state from an encrypted copy of a snapshot. Budget the lazy
+hydration time: the first load from a snapshot volume took 77 minutes on
+2026-11-07.
+
+```bash
+# OPERATOR (AWS): the encryption flag on a launch, in addition to your usual run-instances arguments
+#   --block-device-mappings '[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":100,"VolumeType":"gp3","Encrypted":true,"DeleteOnTermination":false}}]'
+# an encrypted copy of a snapshot you need to restore from:
+aws ec2 copy-snapshot --region us-east-1 --source-region us-east-1 --source-snapshot-id <snap-id> --encrypted --description 'risepir state, encrypted'
+# verify: Encrypted is True on the new volume
+aws ec2 describe-volumes --region us-east-1 --volume-ids <new-vol-id> --query 'Volumes[].Encrypted' --output text
+```
+
+Prefer not to image the host at all: the state file is the only thing worth
+keeping (§4 backups), and everything else is rebuilt from the repo (§3.8). If an
+image is unavoidable, make it encrypted *and* strip the secrets first:
+
+```bash
+# OPERATOR (host), before creating an image
+sudo systemctl stop caddy risepir          # risepir stops gracefully and saves
+sudo rm -rf /var/lib/caddy/.local/share/caddy   # TLS keys and the ACME account key; reissued on next start
+sudo rm -f /etc/ssh/ssh_host_*                  # host keys; cloud-init regenerates them on a new instance
+sudo cloud-init clean --logs
+# remove the DuckDNS token from wherever it was kept (crontab, a script, ~/.bash_history), then:
+history -c
+# verify: nothing is left
+sudo ls /var/lib/caddy/.local/share/caddy /etc/ssh/ssh_host_* 2>&1 | head
+```
+
+**4. Replace the long-lived static IAM key.** The IAM user `cans-bench-agent`
+uses a static access key that is months old on the workstation. If it were
+stolen the attacker could run instances (cost abuse) and, worse, re-point the
+demo's Elastic IP to a host they control, which passes HTTP-01 for
+`demo.risepir.org` and then serves a malicious client under the name. Rotate it,
+move to short-lived credentials, and scope what the identity may do to the
+address:
+
+```bash
+# OPERATOR (workstation): rotate now
+aws iam list-access-keys --user-name cans-bench-agent
+aws iam create-access-key --user-name cans-bench-agent        # put the new pair in ~/.aws/credentials
+aws sts get-caller-identity                                   # verify: succeeds with the NEW key
+aws iam update-access-key --user-name cans-bench-agent --access-key-id <old-key-id> --status Inactive
+# after a day with nothing broken:
+aws iam delete-access-key --user-name cans-bench-agent --access-key-id <old-key-id>
+aws iam list-access-keys --user-name cans-bench-agent --query 'AccessKeyMetadata[].[AccessKeyId,Status]' --output text   # verify: one active key
+```
+
+Then stop using a static key at all on any workstation that can re-point the
+address: use `aws configure sso` (or `aws sts assume-role` into a role with a
+one-hour session) and delete the user's access keys. Scope the identity so that
+only the demo's address and instance can be associated, disassociated or
+released (fill in the two ARNs; an administrator attaches it, because the key
+cannot read its own policy):
+
+```bash
+# OPERATOR (AWS, as an administrator)
+aws iam put-user-policy --user-name cans-bench-agent --policy-name deny-eip-except-demo --policy-document '{
+  "Version":"2012-10-17",
+  "Statement":[{"Effect":"Deny",
+    "Action":["ec2:AssociateAddress","ec2:DisassociateAddress","ec2:ReleaseAddress"],
+    "NotResource":["arn:aws:ec2:us-east-1:<account-id>:elastic-ip/<demo-eipalloc-id>",
+                   "arn:aws:ec2:us-east-1:<account-id>:instance/<demo-instance-id>"]}]}'
+# verify: the demo allocation is allowed, any other is explicitly denied
+aws iam simulate-principal-policy --policy-source-arn arn:aws:iam::<account-id>:user/cans-bench-agent \
+  --action-names ec2:AssociateAddress --resource-arns arn:aws:ec2:us-east-1:<account-id>:elastic-ip/eipalloc-0000000000000000 \
+  --query 'EvaluationResults[].EvalDecision' --output text
+```
+
+**5. Detection.** Confirm CloudTrail and GuardDuty are on; if either list is
+empty, enable it (the first CloudTrail trail of management events is free;
+GuardDuty has a 30-day trial).
+
+```bash
+# OPERATOR (AWS)
+aws cloudtrail describe-trails --region us-east-1 --query 'trailList[].[Name,IsMultiRegionTrail]' --output text
+aws guardduty list-detectors --region us-east-1
+# only if empty:
+aws cloudtrail create-trail --name mgmt-events --s3-bucket-name <log-bucket> --is-multi-region-trail --region us-east-1
+aws cloudtrail start-logging --name mgmt-events --region us-east-1
+aws guardduty create-detector --enable --region us-east-1
+# verify: logging is on, and a detector id is listed
+aws cloudtrail get-trail-status --name mgmt-events --region us-east-1 --query IsLogging
+```
+
+**6. Teardown order for the address and the name.** If the Elastic IP is
+released while a DNS record still points at it, the next holder of that IP can
+answer Let's Encrypt's HTTP-01 challenge and obtain a certificate for the name
+(a dangling-record takeover). So the order is fixed: **DNS first, then the
+address, then the instance, then the data.**
+
+```bash
+# 1. OPERATOR (Cloudflare dashboard, zone risepir.org, DNS): delete the A record "demo"
+#    (or repoint it at the replacement host's address first). Note the TTL it had.
+dig +short A demo.risepir.org @1.1.1.1                 # verify: empty (or the replacement address)
+
+# 2. OPERATOR (workstation): clear and delete the DuckDNS name (retired, ADR-0066)
+read -rs DUCKDNS_TOKEN && export DUCKDNS_TOKEN         # not in your shell history
+curl -fsS "https://www.duckdns.org/update?domains=private-eth-getbalance&token=${DUCKDNS_TOKEN}&clear=true"; echo
+unset DUCKDNS_TOKEN                                    # then delete the name in the DuckDNS web UI and rotate the token
+dig +short A private-eth-getbalance.duckdns.org @1.1.1.1   # verify: empty or NXDOMAIN
+
+# 3. wait one full TTL (resolver caches), then OPERATOR (AWS):
+aws ec2 describe-addresses --region us-east-1 --query 'Addresses[].[AllocationId,AssociationId,PublicIp,InstanceId]' --output text
+aws ec2 disassociate-address --region us-east-1 --association-id <eipassoc-...>
+aws ec2 release-address --region us-east-1 --allocation-id <eipalloc-...>
+aws ec2 describe-addresses --region us-east-1 --query 'Addresses[].PublicIp' --output text   # verify: the address is gone
+
+# 4. only then: terminate the instance, then delete its volumes and snapshots
+aws ec2 terminate-instances --region us-east-1 --instance-ids <i-...>
+aws ec2 describe-instances --region us-east-1 --instance-ids <i-...> --query 'Reservations[].Instances[].State.Name' --output text   # verify: terminated
+```
+
+The state file is the one thing to copy off (to encrypted storage) before step
+4; it is not secret, but it is hours of replay.
+
+- [ ] Open and unused security groups deleted
+- [ ] `risepir-gcp-vm` GitHub key removed
+- [ ] EBS default encryption on; old AMI and snapshot deleted; DuckDNS token rotated
+- [ ] Live host rebuilt on an encrypted volume (together with #67 and #76)
+- [ ] Static IAM key replaced by short-lived credentials; address actions scoped
+- [ ] CloudTrail and GuardDuty confirmed on
+- [ ] Teardown order known and followed for any future host move
+
+### #76: keep Caddy, the SSM agent and the OS patched
+
+**Caddy.** Install it from Caddy's own signed apt repository, not from a
+distribution-frozen package or a hand-copied binary, so that
+`unattended-upgrades` (below) keeps it current. The repository requires
+**Caddy >= 2.10** for the `request_body { max_size }` block (ADR-0066, §3.7);
+the audit found 2.11.7 deployed and **2.11.9** (2026-11-05) the current
+release. Treat 2.11.9 as the floor today and re-check
+`gh release list --repo caddyserver/caddy` when you touch the host; this paragraph
+records the method plus a last-verified date (2026-11-22), not a version to
+keep forever.
+
+```bash
+# OPERATOR (host): first time only, install from the official apt repository
+sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
+sudo apt-get update && sudo apt-get install -y caddy
+# already apt-installed: just upgrade
+sudo apt-get update && sudo apt-get install --only-upgrade -y caddy
+sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl restart caddy
+# verify: installed by dpkg (not a stray binary), version >= 2.11.9, and the Go it was built with
+dpkg -S "$(command -v caddy)"
+dpkg --compare-versions "$(caddy version | awk '{print $1}' | tr -d v)" ge 2.11.9 && echo "caddy ok"
+caddy build-info | grep -E '^(go|path|mod)\b' | head
+systemctl is-active caddy
+```
+
+If `dpkg -S` reports no owning package, the binary was copied by hand: the apt
+install above replaces it. A host whose Caddy was built with a Go release that
+predates the HTTP/2 server fixes is the case this check exists for; compare the
+`go` line with the current stable Go and rebuild or upgrade if it is behind.
+
+**SSM agent.** `amazon-ssm-agent` runs as a snap on the Ubuntu image. The
+instance has no IAM instance profile, so the agent has no role and nothing uses
+it. Remove it; if you want Session Manager later, attach a role scoped to
+`AmazonSSMManagedInstanceCore` first and keep the snap current.
+
+```bash
+# OPERATOR (host)
+snap list amazon-ssm-agent
+sudo snap remove --purge amazon-ssm-agent
+snap list amazon-ssm-agent                  # verify: "no matching snaps installed"
+# or, if you are keeping it with a role attached: sudo snap refresh amazon-ssm-agent
+```
+
+**OS updates.** The audit found 21 pending updates with `unattended-upgrades`
+enabled, which means security updates may not be applying.
+
+```bash
+# OPERATOR (host)
+systemctl is-enabled unattended-upgrades                    # verify: enabled
+sudo unattended-upgrade --dry-run -d 2>&1 | tail -20
+sudo tail -50 /var/log/unattended-upgrades/unattended-upgrades.log
+apt list --upgradable 2>/dev/null | head -30
+sudo apt-get update && sudo apt-get upgrade -y              # apply the pending updates now
+apt list --upgradable 2>/dev/null | grep -ci security       # verify: 0 pending security updates
+# a kernel or libc update asks for a reboot; save the state first, then reboot:
+test -f /var/run/reboot-required && echo "reboot needed: sudo systemctl stop risepir (graceful save), then sudo reboot"
+```
+
+**Rust toolchain.** `rust-toolchain.toml` pins `1.96.0`, and its comment says to
+bump deliberately in its own commit because `docs/numbers.md` is
+toolchain-sensitive. Later point releases carry miscompilation fixes, so a bump
+to the latest stable patch is recommended; it is a separate repo PR (re-run the
+gates and the conformance check, and note whether any number moves), not part of
+this section.
+
+- [ ] Caddy >= 2.11.9 from the official apt repository; `caddy build-info` checked
+- [ ] SSM agent removed (or given a scoped role)
+- [ ] `unattended-upgrades` verified; pending security updates applied
+- [ ] Rust toolchain patch bump scheduled as its own PR
+
+### #82: `risepir.org` publishes no mail records
+
+The domain sends and receives no mail, but publishes no SPF, DMARC or MX, so
+anyone can send mail claiming to be `@risepir.org` and it will not fail sender
+authentication. For a project that asks readers to trust its domain, spoofed
+mail "from" it is a phishing aid. Publish hard-fail records.
+
+**OPERATOR (Cloudflare dashboard, zone `risepir.org`, DNS, Add record; all DNS
+only):**
+
+| type | name | content |
+|---|---|---|
+| `TXT` | `@` | `"v=spf1 -all"` |
+| `TXT` | `_dmarc` | `"v=DMARC1; p=reject; sp=reject; adkim=s; aspf=s"` |
+| `MX` | `@` | priority `0`, mail server `.` (the null MX, RFC 7505: "this domain accepts no mail") |
+
+```bash
+# OPERATOR (workstation)
+dig +short TXT risepir.org @1.1.1.1            # verify: "v=spf1 -all"
+dig +short TXT _dmarc.risepir.org @1.1.1.1     # verify: "v=DMARC1; p=reject; sp=reject; adkim=s; aspf=s"
+dig +short MX risepir.org @1.1.1.1             # verify: 0 .
+```
+
+Add `rua=mailto:<address>` to the DMARC record only if you have a mailbox that
+will read the reports. If Cloudflare Email Routing (or any real mail) is ever
+enabled for this domain, revise all three records together, or you will reject
+your own mail. The security contact in `SECURITY.md` is on a different domain
+(`orochi.network`), whose mail authentication is not controlled from this zone.
+
+- [ ] SPF, DMARC and null MX published; the three `dig` checks pass
 
 ## 4. Operational notes (the never-wrong-answer contract, operationally)
 

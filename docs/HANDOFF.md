@@ -227,6 +227,17 @@ the superseded `(3,4)` lineage is stale.
   replaced by an explicit Bernstein tail. **Every SimplePIR pin held** —
   which is the backend this repo deploys (ADR-0002), and why the geometry
   survived.
+- **Host and account baseline: operator steps not yet run (#68, #72, #76,
+  #82).** None of it is a code change; the commands are in `docs/deploy.md`
+  §3.10, each with a verify line. In order of exposure: `ForwardAgent no` for
+  the demo host and review of the GitHub keys; delete the stale
+  `risepir-gcp-vm` key and the open `launch-wizard-1` group; EBS default
+  encryption and deleting the unencrypted AMI/snapshot (rotate the DuckDNS
+  token); rotate `cans-bench-agent`'s static key and scope its address actions;
+  Caddy >= 2.11.9 from the official apt repository, remove the SSM agent,
+  apply pending apt updates; SPF, DMARC and a null MX at Cloudflare. The live
+  root volume can only be encrypted by a rebuild, to be combined with the #67
+  and #76 host changes. Update this item as each box in §3.10 is ticked.
 - **Web front end, remaining deferrals** (ADR-0019 records why, and what each
   needs): ~~public exposure~~ (shipped, PR #5); and serving the page from a
   *different* party than the PIR server, which is the stronger arrangement for

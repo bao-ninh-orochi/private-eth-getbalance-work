@@ -286,7 +286,7 @@ fingerprint drops that to ~2⁻⁶⁰; the conformance run includes nonexistent 
 bound it. Nonzero-only storage removes the *systematic* gap; ADR-0009 handles the
 *probabilistic* one.
 
-### ADR-0017 — Revisit of ADR-0015 (user request): keep nonzero-only; close the delete hazard with *verified* store ops **[NEW]**
+### ADR-0017 — Revisit of ADR-0015 (user request): keep nonzero-only; close the delete hazard with *verified* store ops **[NEW]** **[AMENDED IN PART by ADR-0055 — a `Shadowed` key is no longer a loud write error; it is written slot-addressed. `DuplicateTag` and `Corrupt` still reject the block]**
 
 **Context:** the user flagged ADR-0015 ("store only nonzero balances") as possibly
 wrong, proposing to store **all** account-balance pairs instead. The unease is
@@ -3185,7 +3185,7 @@ decode) is strictly more conservative than what actually matters here:
 | foreign slot collides on fp **and** `key_tag` | both 32-bit tests pass | foreign balance returned | **yes** — 2⁻⁶¹·⁴² |
 | noise corrupts a balance or checksum cell | `checksum` mismatch on a `key_tag`-matching slot | `DecodeFailed` | no |
 | noise corrupts an fp or `key_tag` cell of the real slot | scan misses | `NotFound` → `0x0` for a *complete* set | **yes** — ADR-0009's residual |
-| foreign fp-match shadows the key at *write* time | server's verified scan (ADR-0017) | loud `FingerprintAmbiguity`, block rejected | no |
+| foreign fp-match shadows the key at *write* time | server's verified scan (ADR-0017); the located slot is written directly (ADR-0055) | write lands in the key's own slot, foreign entry untouched | no |
 | stored slot fails its checksum at write time | verified scan | loud `CorruptStoredValue` | no |
 
 Only rows 2 and 4 are wrong answers, and row 4 is *complete-set-only* — partial
@@ -4282,3 +4282,24 @@ from either side.
 - **Halting on a single mismatch observation.** See the re-confirm above.
 
 **Status:** implemented for #56.
+
+### ADR-0055 — Slot-addressed writes for shadowed keys **[NEW — amends ADR-0017: a `Shadowed` key is written in place instead of rejecting the block]**
+
+**Context:** issue #54. `verified::locate` classified a key whose own entry (fingerprint and `key_tag` both match) sat behind a foreign slot with the same 32-bit fingerprint as `Shadowed`, and `apply_change` turned that into `FingerprintAmbiguity { shadowed: true }`: the block was rejected and the follow loop stopped. The reason was that writes were delegated to `CuckooKVStore::update`/`delete`, which match on the fingerprint alone, first match in probe order, so they would have written the foreign slot. `locate` knew the own entry's `(bucket, slot)` and threw it away.
+
+That made the halt cheap. Account keys are attacker-chosen (a 1-wei transfer to any 20-byte string needs no private key), so an adversary grinds a pair of keys that share a candidate set and a fingerprint. The candidate set is fixed by `(idx0, fp)`: a 25-bit segment index and a 32-bit fingerprint at the deployed geometry, a 57-bit class, so a birthday search takes about 2^28.5 keccak256 + xxh3 evaluations. Then block n funds A, block n+1 funds B (an insert, which is fine; B lands behind A), block n+2 touches B again, and the apply fails. Three one-wei transfers stop following for good until an operator re-bootstraps. The issue's "~2^29" is this number; the earlier "~2^-60, years apart" framing is the figure for random keys only.
+
+**Chosen:** `Located::Own { balance, bucket, slot, shadowed }` carries the slot (the `Shadowed` variant is folded into it). In `apply_change`, an unshadowed key takes exactly the old path (`update`/`delete`/`insert`, byte for byte unchanged). A shadowed key is written by hand: `verified::slot_mutation` reads the slot's current fingerprint and value cells, builds a `SlotMutation` (an update keeps the fingerprint and replaces the value cells; a delete sets fingerprint `0` and zeroes the value cells, as the store does, because the PIR matvec needs freed slots all-zero), `CuckooKVStore::apply_mutation` writes it, and the mutation is appended to the block's ordered undo log after whatever the store itself had buffered. A delete takes one off `items_adjust`, since `apply_mutation` does not touch the store's counter. The store's own `pack_value_bytes_to_cells` is private, so `verified::value_bytes_to_cells` reimplements the documented layout (value cell `i` = bits `[i·pb, i·pb + n)` of the little-endian value bytes, `n = min(pb, value_bits − i·pb)`); tests pin it against `pack_slot_cells`/`unpack_slot_cells`, against the cells a real `insert` logged, and against what the store's own `update`/`delete` log.
+
+**Why widening the identity does not help:** the client's joint mask and `locate` use the same identity already (candidate set, 32-bit fingerprint, `key_tag`), so a shadowed key is unambiguous to both and reads were never wrong (`verified::get` ignores position). The defect was only the write path. A longer key tag would change the record layout and force a re-bootstrap for no effect on this failure.
+
+**Consequences:**
+- No wire, state-file, journal or cell-layout change. The mutation is an ordinary `SlotMutation` in the block's log, so the row-delta fold, the hint patch, the delta ring, the journal and ADR-0052's rollback treat it like any other write. Rollback's accounting (`new_fp != 0` minus `old_fp != 0` per undone mutation) reverses the `-1` of a slot-addressed delete exactly as it does an upstream delete; a test rolls back a block holding both.
+- The Shadowed halt costs the adversary nothing more than it did, and now achieves nothing. `ServerError::FingerprintAmbiguity { shadowed: true }` is kept in the enum and is no longer produced.
+- Residuals, restated for an adversary who grinds, with the work factors above: a **targeted** collision against a chosen victim account is 2^57 per victim, not practical. An **identity-collision (alias) pair** (same candidate set, fingerprint and `key_tag`; an 89-bit class) is about 2^44.5: the second key is indistinguishable from the first (`Own`), so it overwrites the first's slot, and a block touching both makes reconcile disagree. `DuplicateTag` is reachable from bootstrap, where `snapshot::ingest` inserts raw. **`TableFull`**: nine members of one `(idx0, fp)` class saturate the bucket pair and exhaust the kick budget, at least 2^49 work. All of these stay errors, and since ADR-0052 and ADR-0054 they fail closed: the block is rolled back (the store stays consistent at its head), following stops as a `Dead` stop, and `/healthz` returns 503. They cost the adversary far more than the 2^28.5 attack did. Quarantining the key that cannot be placed, with a client-visible signal, is a later change and needs its own ADR because it adds protocol surface.
+
+**Rejected:**
+- **Widening the identity** (a longer `key_tag`, or a key-bound checksum). See above; it changes record semantics and forces a re-bootstrap of the 24 GB store and a lockstep client. It would raise the alias cost (2^44.5 toward 2^52.5) and give the server an alias detector, so it stays a candidate for a future ADR.
+- **Patching upstream's `update`/`delete` to match on fingerprint and tag.** Closable in this layer with public API only, per the ADR-0001 posture.
+
+**Status:** implemented for #54 (Tier 1). Tier 2 (quarantine) is not part of this change.

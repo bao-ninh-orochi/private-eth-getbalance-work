@@ -64,16 +64,30 @@ pub enum ServerError {
         got: usize,
     },
     /// The verified candidate-bucket scan (ADR-0017,
-    /// `crate::verified`) found this key's entry sitting *behind* a
-    /// foreign fingerprint-colliding slot in probe order
-    /// (`shadowed: true`), or found more than one slot matching both the
-    /// fingerprint and the `key_tag` (`shadowed: false`). Either way the
-    /// store's key-addressed first-match ops would act on the wrong slot,
-    /// so the block is rejected loudly instead — never a silent
-    /// corruption of a colliding account's entry. Recovery: re-bootstrap
-    /// from the authoritative snapshot source (ADR-0011); at 32-bit
-    /// fingerprints this is a ~2⁻³²-per-colliding-pair event, expected
-    /// years apart even at mainnet change rates.
+    /// `crate::verified`) found an ambiguity it cannot resolve to one slot.
+    ///
+    /// `shadowed: false` — more than one slot matches both the fingerprint
+    /// and the `key_tag` (an ingest bug, or an *identity-collision pair*: two
+    /// keys with the same candidate set, fingerprint and `key_tag`). The
+    /// server cannot tell which slot belongs to the key, so the block is
+    /// rejected (and rolled back, ADR-0052) rather than guessed. Recovery:
+    /// re-bootstrap from the authoritative snapshot source (ADR-0011).
+    ///
+    /// `shadowed: true` is **no longer produced** (ADR-0055, #54). A key
+    /// whose own entry sits behind a foreign fingerprint-colliding slot is
+    /// not ambiguous — the client and `locate` already identify it by
+    /// fingerprint *and* `key_tag` — and its writes are now addressed to the
+    /// located slot, not delegated to the store's fp-only first-match ops.
+    /// The variant stays so the error type and its match sites do not change.
+    ///
+    /// The odds are *not* "~2⁻⁶⁰, years apart": that holds for random keys
+    /// only. Account addresses are attacker-chosen (sending 1 wei to a
+    /// 20-byte string needs no private key), so a grinding adversary pays a
+    /// birthday search on the class, not 2⁶⁰: ~2²⁸·⁵ hashes for a pair that
+    /// shares a candidate set and fingerprint (the old halt, now harmless),
+    /// 2⁵⁷ to collide with a chosen victim, ~2⁴⁴·⁵ for an identity-collision
+    /// pair (this error, still reachable by an adversary who grinds that
+    /// far; it fails closed). See `docs/threat-model.md` §7.
     FingerprintAmbiguity {
         /// `true`: the key's own entry exists but is preceded by a
         /// foreign fp-match. `false`: two slots matched fp + `key_tag`.
@@ -113,11 +127,12 @@ impl fmt::Display for ServerError {
                     "malformed query: expected {expected} segments, got {got}"
                 )
             }
+            // Not produced since ADR-0055; kept for the unchanged error type.
             Self::FingerprintAmbiguity { shadowed: true } => write!(
                 f,
                 "fingerprint ambiguity: the key's entry is shadowed by a foreign \
-                 fingerprint-colliding slot earlier in probe order; refusing a write that \
-                 would corrupt the colliding account (re-bootstrap from the snapshot source)"
+                 fingerprint-colliding slot earlier in probe order (no longer a write \
+                 error: shadowed keys are written slot-addressed, ADR-0055)"
             ),
             Self::FingerprintAmbiguity { shadowed: false } => write!(
                 f,

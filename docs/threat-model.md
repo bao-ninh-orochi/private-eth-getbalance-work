@@ -325,6 +325,27 @@ the address and undoes the system. It is an operator audit tool, full stop.
 - **Fail loudly.** `NotFound` / `DecodeFailed` / `FingerprintAmbiguity` /
   `CorruptStoredValue` / strict-partial errors all exist so that no doubt is
   ever resolved by answering a number.
+- **Colliding keys are written in their own slot (ADR-0055).** Account keys
+  are attacker-chosen: a 1-wei transfer to any 20-byte string needs no
+  private key, so the "~2⁻⁶⁰ for random keys" estimate does not bound an
+  adversary who grinds. At the deployed geometry the candidate set is fixed
+  by `(idx0, fp)`, a 25 + 32 = 57-bit class. A pair of attacker keys in one
+  class costs about 2^28.5 hashes (birthday), and an attacker-vs-attacker
+  pair is all the old `Shadowed` halt needed: fund A, fund B, touch B again,
+  and the apply refused the write and stopped following. That is now
+  harmless. A key whose own entry (fp ∧ `key_tag`, the client's own
+  identity) sits behind a foreign same-fp slot is written *in place* through
+  the located `(bucket, slot)`, never through the store's fp-only first-match
+  `update`/`delete`, so the foreign entry is untouched and the delta, ring,
+  journal and rollback see an ordinary mutation (no format change).
+  What a grinding adversary still reaches, all fail-closed (the block is
+  rolled back, following stops as `Dead`, `/healthz` returns 503):
+  an identity-collision pair (same candidate set, fp and `key_tag`, an 89-bit
+  class, about 2^44.5) — the second key is indistinguishable from the first,
+  overwrites its slot, and reconcile disagrees on a block that touches both;
+  and `TableFull` (nine members of one class saturate the bucket pair; at
+  least 2^49). A targeted collision against a chosen victim is 2^57 per
+  victim. Quarantining a key that cannot be placed is a later change.
 - **A rejected block changes nothing (ADR-0052).** `apply_block` is
   all-or-nothing: if any change or credit fails (`TableFull`,
   `FingerprintAmbiguity`, `CorruptStoredValue`, an unencodable balance),
@@ -350,5 +371,6 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | Hostile server OOMs/hangs a client | bounded: per-endpoint body caps + stall timeouts (§3) |
 | Disk corruption of the state file silently loads | detected at load: `RPST2` whole-file checksum |
 | Cuckoo false positive answers garbage for an absent account | ~2⁻⁶⁰ (ADR-0009), bounded by conformance sampling |
+| Adversary grinds colliding account keys to stop following (#54) | the cheap `Shadowed` pair (~2^28.5) is harmless (ADR-0055); an identity-collision pair (~2^44.5) or `TableFull` (≥2^49) still stops following, fail-closed and loud (§7) — **undefended against availability**, quarantine pending |
 | LWE noise corrupts an SCF fingerprint cell → silent `0x0` | inherent to the filter layer, documented (ADR-0009 residual) |
 | Side channels in client decode | best-effort branchless scan upstream; a constant-time audit is out of scope (upstream SECURITY.md) |

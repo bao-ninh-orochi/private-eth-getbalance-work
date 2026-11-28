@@ -270,7 +270,7 @@ apply time, answer latency, and setup time.
 | hazard | enforcement |
 |---|---|
 | balance ≥ 2^balance_bits | hard-fail at ingest, never truncate (ADR-0009) |
-| fp-only store op hits a colliding foreign entry | verified fp ∧ `key_tag` scan before every update/delete; absent-delete = no-op; shadowed/duplicate → loud `FingerprintAmbiguity` (ADR-0017) |
+| fp-only store op hits a colliding foreign entry | verified fp ∧ `key_tag` scan before every update/delete; absent-delete = no-op; shadowed key → written slot-addressed (ADR-0055); duplicate fp ∧ tag → loud `FingerprintAmbiguity` (ADR-0017) |
 | cuckoo false positive | 64-bit effective fingerprint → ~2⁻⁶⁰ (§3.5); conformance includes nonexistent addrs |
 | decode corrupts a balance cell | value checksum → `DecodeFailed` (error), never a number |
 | step-4/5 ordering | `ordering_trap_is_real`; conformance includes created-during-run accounts |

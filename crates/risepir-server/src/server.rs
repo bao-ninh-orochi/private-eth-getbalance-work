@@ -80,9 +80,11 @@ impl<B: IndexPirBackend> Clone for SetupBundle<B> {
 enum ChangeKind {
     /// `Located::Absent` + nonzero balance ⇒ [`CuckooKVStore::insert`].
     Insert,
-    /// `Located::Own` + nonzero balance ⇒ [`CuckooKVStore::update`].
+    /// `Located::Own` + nonzero balance ⇒ [`CuckooKVStore::update`] (or,
+    /// for a shadowed key, the equivalent slot-addressed write).
     Update,
-    /// `Located::Own` + zero balance ⇒ [`CuckooKVStore::delete`].
+    /// `Located::Own` + zero balance ⇒ [`CuckooKVStore::delete`] (or, for
+    /// a shadowed key, the equivalent slot-addressed write).
     Delete,
     /// `Located::Absent` + zero balance ⇒ no store op at all (ADR-0017's
     /// load-bearing no-op arm — see [`RisePirServer::apply_change`]).
@@ -182,8 +184,18 @@ pub struct RisePirServer<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> 
     /// touch the store's private `num_items`; this field carries the net
     /// inserts-minus-deletes of every undone log so [`Self::num_items`]
     /// stays exact (it is persisted in the state file and every journal
-    /// record). Zero at construction and after [`Self::from_parts`].
+    /// record). It also carries the `-1` of every slot-addressed delete
+    /// (ADR-0055): that write goes through `apply_mutation` too, so the
+    /// store's counter never sees it; rollback's accounting
+    /// (`new_fp != 0` vs `old_fp != 0` per undone mutation) reverses it
+    /// exactly like an upstream delete. Zero at construction and after
+    /// [`Self::from_parts`].
     items_adjust: i64,
+    /// Test-only: route every `Own` write through the slot-addressed path
+    /// (normally taken only for shadowed keys), so the differential test
+    /// can compare it against the upstream key-addressed path.
+    #[cfg(test)]
+    force_slot_addressed: bool,
 }
 
 impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> {
@@ -262,6 +274,8 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
             block: genesis_block,
             value_codec,
             items_adjust: 0,
+            #[cfg(test)]
+            force_slot_addressed: false,
         }
     }
 
@@ -329,6 +343,8 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
             block,
             value_codec,
             items_adjust: 0,
+            #[cfg(test)]
+            force_slot_addressed: false,
         }
     }
 
@@ -449,10 +465,20 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
     /// "per-change handling"), reporting which [`ChangeKind`] it performed.
     /// Leaves the store's mutation log for the caller to drain — on failure
     /// the caller funnels every error through [`Self::rollback`].
+    ///
+    /// A **shadowed** own entry (a foreign fp-colliding slot precedes it in
+    /// probe order) cannot go through the store's fp-only first-match
+    /// `update`/`delete`; it is written slot-addressed instead (ADR-0055):
+    /// the [`SlotMutation`] is built from the located `(bucket, slot)`,
+    /// applied with `CuckooKVStore::apply_mutation`, and pushed straight
+    /// into `log` (the block's ordered undo/delta log) — apply_mutation does
+    /// not log, and the store's own buffer is drained into `log` first so
+    /// commit order is preserved. Every other path is the upstream call.
     fn apply_change(
         &mut self,
         addr: &AddressHash,
         balance: Balance,
+        log: &mut Vec<SlotMutation>,
     ) -> Result<ChangeKind, ServerError> {
         let located = verified::locate(&self.store, &self.value_codec, addr);
 
@@ -461,7 +487,16 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
             // balances — a lookup that misses answers `0x0` by absence —
             // so zero is a **deletion**, never a stored zero.
             return match located {
-                Located::Own(_) => match self.store.delete(addr) {
+                Located::Own {
+                    bucket,
+                    slot,
+                    shadowed,
+                    ..
+                } if self.slot_addressed(shadowed) => {
+                    self.write_slot(bucket, slot, None, log);
+                    Ok(ChangeKind::Delete)
+                }
+                Located::Own { .. } => match self.store.delete(addr) {
                     Ok(()) => Ok(ChangeKind::Delete),
                     // `locate` just proved the first fp-match is ours, so
                     // `delete` cannot miss; surfaced defensively.
@@ -473,7 +508,6 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
                 // foreign fp-matches exist — upstream's fp-only delete
                 // would have destroyed one of them.
                 Located::Absent { .. } => Ok(ChangeKind::NoopDelete),
-                Located::Shadowed => Err(ServerError::FingerprintAmbiguity { shadowed: true }),
                 Located::DuplicateTag => Err(ServerError::FingerprintAmbiguity { shadowed: false }),
                 Located::Corrupt => Err(ServerError::CorruptStoredValue),
             };
@@ -485,7 +519,16 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
             .map_err(ServerError::Encode)?;
 
         match located {
-            Located::Own(_) => match self.store.update(addr, &encoded) {
+            Located::Own {
+                bucket,
+                slot,
+                shadowed,
+                ..
+            } if self.slot_addressed(shadowed) => {
+                self.write_slot(bucket, slot, Some(&encoded), log);
+                Ok(ChangeKind::Update)
+            }
+            Located::Own { .. } => match self.store.update(addr, &encoded) {
                 Ok(()) => Ok(ChangeKind::Update),
                 Err(e) => Err(ServerError::Store(format!(
                     "update failed after verified locate said Own: {e:?}"
@@ -501,10 +544,52 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
                         .to_string(),
                 )),
             },
-            Located::Shadowed => Err(ServerError::FingerprintAmbiguity { shadowed: true }),
             Located::DuplicateTag => Err(ServerError::FingerprintAmbiguity { shadowed: false }),
             Located::Corrupt => Err(ServerError::CorruptStoredValue),
         }
+    }
+
+    /// Whether an `Own` write goes through [`Self::write_slot`]: always for
+    /// a shadowed key, and (test builds only) for every key when the
+    /// differential test forces it.
+    #[cfg(not(test))]
+    fn slot_addressed(&self, shadowed: bool) -> bool {
+        shadowed
+    }
+
+    #[cfg(test)]
+    fn slot_addressed(&self, shadowed: bool) -> bool {
+        shadowed || self.force_slot_addressed
+    }
+
+    /// Slot-addressed write of the occupied slot `(bucket, slot)` found by
+    /// `verified::locate` (ADR-0055): `Some(value)` rewrites its value
+    /// cells, `None` empties it (fp `0`, zeroed value cells) and takes one
+    /// off [`Self::num_items`] through `items_adjust`.
+    ///
+    /// The mutation is applied through `CuckooKVStore::apply_mutation` and
+    /// appended to `log` **after** whatever the store itself has buffered,
+    /// so `log` stays in exact commit order for the fold, the delta, the
+    /// journal and [`Self::rollback`]. Same bytes as the upstream
+    /// `update`/`delete` would have written had they targeted this slot.
+    fn write_slot(
+        &mut self,
+        bucket: u32,
+        slot: u32,
+        new_value: Option<&[u8]>,
+        log: &mut Vec<SlotMutation>,
+    ) {
+        log.extend(self.store.drain_mutations());
+        let m = verified::slot_mutation(&self.store, bucket, slot, new_value);
+        self.store.apply_mutation(&m);
+        if m.new_fingerprint == 0 {
+            // The store's counter is not touched by `apply_mutation`.
+            self.items_adjust = self
+                .items_adjust
+                .checked_sub(1)
+                .expect("item adjustment cannot overflow i64");
+        }
+        log.push(m);
     }
 
     /// Verified read of the balance currently stored for `addr` —
@@ -543,20 +628,26 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
     /// For each `(address_hash, balance)` in `update.changes`, in order:
     /// 0. **`balance == 0` ⇒ delete** (`docs/plan.md` ADR-0015): only if
     ///    `locate` proves the key's own entry is the first fp-match
-    ///    (`Own`) is [`CuckooKVStore::delete`] called; `Absent` — even
-    ///    with foreign fp-matches present, exactly the case upstream
-    ///    would have mis-deleted — is a **no-op** (an absent account
-    ///    already answers `0x0`).
+    ///    (`Own`, not shadowed) is [`CuckooKVStore::delete`] called (a
+    ///    shadowed own entry is emptied in place instead, step 2);
+    ///    `Absent` — even with foreign fp-matches present, exactly the
+    ///    case upstream would have mis-deleted — is a **no-op** (an
+    ///    absent account already answers `0x0`).
     /// 1. Otherwise [`risepir_proto::ValueCodec::encode`] — hard-fails
     ///    rather than truncating an overflowing balance (ADR-0009).
-    /// 2. `Own` ⇒ [`CuckooKVStore::update`] (provably hits our slot);
-    ///    `Absent` ⇒ [`CuckooKVStore::insert`] (writes only empty slots,
-    ///    cannot corrupt anyone; kick-budget exhaustion maps to
+    /// 2. `Own` ⇒ [`CuckooKVStore::update`] when the entry is the first
+    ///    fp-match (provably hits our slot). When a foreign fp-colliding
+    ///    slot precedes it in probe order (*shadowed*), the located slot is
+    ///    written directly instead — `CuckooKVStore::apply_mutation` on a
+    ///    [`SlotMutation`] built from it, logged in commit order — so the
+    ///    foreign entry is never touched and the delta, ring, journal and
+    ///    rollback see an ordinary mutation (ADR-0055). `Absent` ⇒
+    ///    [`CuckooKVStore::insert`] (writes only empty slots, cannot
+    ///    corrupt anyone; kick-budget exhaustion maps to
     ///    [`ServerError::TableFull`]).
-    /// 3. `Shadowed` / `DuplicateTag` ⇒
-    ///    [`ServerError::FingerprintAmbiguity`] and `Corrupt` ⇒
-    ///    [`ServerError::CorruptStoredValue`] — the block is rejected
-    ///    loudly; there is no safe key-addressed write in those states.
+    /// 3. `DuplicateTag` ⇒ [`ServerError::FingerprintAmbiguity`] and
+    ///    `Corrupt` ⇒ [`ServerError::CorruptStoredValue`] — the block is
+    ///    rejected loudly; there is no safe write in those states.
     ///
     /// Duplicate addresses within one block are allowed, matching
     /// [`BlockUpdate`]'s own documented contract: each occurrence is
@@ -694,7 +785,7 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
 
         let store_t0 = Instant::now();
         for (addr, balance) in &update.changes {
-            match self.apply_change(addr, *balance) {
+            match self.apply_change(addr, *balance, &mut block_log) {
                 Ok(kind) => {
                     block_log.extend(self.store.drain_mutations());
                     match kind {
@@ -737,7 +828,7 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
                     ServerError::Encode(risepir_proto::ValueError::BalanceOverflow),
                 ));
             };
-            match self.apply_change(addr, credited) {
+            match self.apply_change(addr, credited, &mut block_log) {
                 Ok(kind) => {
                     block_log.extend(self.store.drain_mutations());
                     match kind {
@@ -1969,48 +2060,259 @@ mod verified_apply_tests {
         assert_eq!(s.balance_of(&a).unwrap(), None);
     }
 
-    /// Both colliding keys can coexist (insert only writes empty slots),
-    /// verified reads disambiguate them, and a write to the *shadowed* one
-    /// fails loudly with `FingerprintAmbiguity` instead of corrupting the
-    /// foreign entry — then succeeds once the shadow is gone.
+    /// The slot range `(bucket, slot)` covers in the flat cell array.
+    fn slot_range(s: &TinyServer, bucket: u32, slot: u32) -> std::ops::Range<usize> {
+        s.params().slot_cell_range(bucket, slot)
+    }
+
+    /// Where `k`'s own entry sits, and whether it is shadowed.
+    fn own_slot(s: &TinyServer, k: &AddressHash) -> (u32, u32, bool) {
+        match verified::locate(&s.store, &s.value_codec, k) {
+            Located::Own {
+                bucket,
+                slot,
+                shadowed,
+                ..
+            } => (bucket, slot, shadowed),
+            other => panic!("expected Own, got {other:?}"),
+        }
+    }
+
+    /// **#54 (ADR-0055).** Both colliding keys coexist (insert only writes
+    /// empty slots); a write to the *shadowed* one used to be refused with
+    /// `FingerprintAmbiguity` (a cheap, attacker-forced halt). It now goes
+    /// to the key's own slot, byte-for-byte what the store's `update` /
+    /// `delete` would write there, and never touches the foreign neighbour.
     #[test]
-    fn shadowed_write_fails_loudly_then_recovers() {
+    fn shadowed_write_updates_own_slot_and_leaves_foreign_untouched() {
         let mut s = tiny_server();
         let (a, b) = colliding_pair(&s.params());
-        let b_balance: Balance = 7_000_000_000u128;
-        let a_balance: Balance = 9_999_999_999u128;
+        let (b0, a0) = (7_000_000_000u128, 9_999_999_999u128);
 
-        s.apply_block(&block(1, vec![(b, b_balance)])).unwrap();
-        // A is Absent (foreign fp-match present) → verified dispatch takes
-        // the insert path; both now coexist in the shared bucket.
-        s.apply_block(&block(2, vec![(a, a_balance)])).unwrap();
-        assert_eq!(s.balance_of(&a).unwrap(), Some(a_balance));
-        assert_eq!(s.balance_of(&b).unwrap(), Some(b_balance));
+        s.apply_block(&block(1, vec![(b, b0)])).unwrap();
+        s.apply_block(&block(2, vec![(a, a0)])).unwrap();
+        let (bk, a_slot, a_shadowed) = own_slot(&s, &a);
+        let (bk_b, b_slot, b_shadowed) = own_slot(&s, &b);
+        assert!(a_shadowed && !b_shadowed, "fixture: A behind B");
+        assert_eq!(bk, bk_b, "same bucket by construction");
+        let a_range = slot_range(&s, bk, a_slot);
+        let b_range = slot_range(&s, bk, b_slot);
+        assert_eq!(s.num_items(), 2);
+        assert_hints_match_cells(&s, "fixture");
 
-        // A is Shadowed (B sits earlier in probe order): update and delete
-        // must both reject the block loudly, changing nothing.
-        let err = s.apply_block(&block(3, vec![(a, 1u128)])).unwrap_err();
-        assert_eq!(err, ServerError::FingerprintAmbiguity { shadowed: true });
-        let err = s.apply_block(&block(3, vec![(a, 0)])).unwrap_err();
-        assert_eq!(err, ServerError::FingerprintAmbiguity { shadowed: true });
-        assert_eq!(s.block(), 2, "rejected blocks must not advance the head");
-        assert_eq!(
-            s.balance_of(&a).unwrap(),
-            Some(a_balance),
-            "A untouched after rejects"
+        // ── update the shadowed A ──
+        let before = s.cells().to_vec();
+        let delta = s.apply_block(&block(3, vec![(a, 1u128)])).unwrap();
+        assert_eq!(s.block(), 3);
+        assert_eq!(s.balance_of(&a).unwrap(), Some(1));
+        assert_eq!(s.balance_of(&b).unwrap(), Some(b0), "B unchanged");
+        assert_eq!(s.num_items(), 2);
+        let after = s.cells().to_vec();
+        for (i, (x, y)) in before.iter().zip(&after).enumerate() {
+            if !a_range.contains(&i) {
+                assert_eq!(x, y, "cell {i} outside A's slot must not move");
+            }
+        }
+        assert!(
+            before[b_range.clone()] == after[b_range.clone()],
+            "B's slot is byte-identical"
         );
-        assert_eq!(
-            s.balance_of(&b).unwrap(),
-            Some(b_balance),
-            "B untouched after rejects"
-        );
+        // A's slot is exactly an encode of the new balance under A's fp.
+        let (fp_a, _) = s.params().candidate_buckets(&a);
+        let (slot_fp, bytes) =
+            segmented_cuckoo::unpack_slot_cells(&s.params(), &after[a_range.clone()]);
+        assert_eq!(slot_fp, fp_a, "update keeps the fingerprint");
+        assert_eq!(bytes, codec().encode(&a, 1).unwrap());
+        // The delta is non-empty, confined to A's bucket row, and the hint
+        // still equals A·D (so the delta was exactly the cell difference).
+        let rows: Vec<u32> = delta
+            .per_segment
+            .iter()
+            .flat_map(|seg| seg.iter().map(|(row, _)| *row))
+            .collect();
+        assert_eq!(rows.len(), 1, "one slot ⇒ one touched row");
+        assert_hints_match_cells(&s, "after shadowed update");
 
-        // B is Own (first match) — deleting it is safe, and un-shadows A.
-        s.apply_block(&block(3, vec![(b, 0)])).unwrap();
-        assert_eq!(s.balance_of(&b).unwrap(), None);
-        assert_eq!(s.balance_of(&a).unwrap(), Some(a_balance));
+        // ── delete the shadowed A ──
+        let before = s.cells().to_vec();
         s.apply_block(&block(4, vec![(a, 0)])).unwrap();
-        assert_eq!(s.balance_of(&a).unwrap(), None);
+        assert_eq!(s.balance_of(&a).unwrap(), None, "A is gone");
+        assert_eq!(s.balance_of(&b).unwrap(), Some(b0), "B intact");
+        assert_eq!(
+            s.num_items(),
+            1,
+            "num_items exact after slot-addressed delete"
+        );
+        let after = s.cells().to_vec();
+        assert!(
+            after[a_range.clone()].iter().all(|&c| c == 0),
+            "a freed slot is all-zero (PIR matvec requires it)"
+        );
+        assert!(before[b_range.clone()] == after[b_range.clone()]);
+        assert_hints_match_cells(&s, "after shadowed delete");
+
+        // A can come back (first empty slot) and is shadowed again; a no-op
+        // delete of the already-absent A touches nothing.
+        s.apply_block(&block(5, vec![(a, 0)])).unwrap();
+        s.apply_block(&block(6, vec![(a, 55u128)])).unwrap();
+        assert_eq!(s.balance_of(&a).unwrap(), Some(55));
+        assert_eq!(s.num_items(), 2);
+        assert!(own_slot(&s, &a).2);
+        // And the foreign B (Own, not shadowed) still takes the upstream path.
+        s.apply_block(&block(7, vec![(b, 0)])).unwrap();
+        assert_eq!(s.balance_of(&b).unwrap(), None);
+        assert_eq!(s.balance_of(&a).unwrap(), Some(55));
+        assert_eq!(s.num_items(), 1);
+        assert_hints_match_cells(&s, "end");
+    }
+
+    /// The #54 attack at tiny geometry: an adversary who controls two
+    /// colliding keys funds one, funds the other, then touches one again —
+    /// three one-wei-class blocks that halted the follower. Both orders
+    /// (the shadowed key touched, the shadowing key touched) must apply
+    /// cleanly with the right balances, including in-block repeats, a
+    /// delete-then-reinsert and a credit to the shadowed key.
+    #[test]
+    fn grinding_a_colliding_pair_cannot_halt_apply() {
+        for a_first in [true, false] {
+            let mut s = tiny_server();
+            let (x, y) = colliding_pair(&s.params());
+            let (first, second) = if a_first { (x, y) } else { (y, x) };
+            // `second` is inserted behind `first` ⇒ `second` is shadowed.
+            s.apply_block(&block(1, vec![(first, 1)])).unwrap();
+            s.apply_block(&block(2, vec![(second, 1)])).unwrap();
+            assert!(own_slot(&s, &second).2, "fixture: second is shadowed");
+
+            // Touch the shadowed key again (the block that used to halt).
+            s.apply_block(&block(3, vec![(second, 2)])).unwrap();
+            assert_eq!(s.balance_of(&second).unwrap(), Some(2));
+            assert_eq!(s.balance_of(&first).unwrap(), Some(1));
+
+            // Repeats, delete + reinsert, mixed with the foreign key, and a
+            // credit to the shadowed key, all in one block.
+            s.apply_block(&BlockUpdate {
+                block: 4,
+                changes: vec![
+                    (second, 3),
+                    (second, 0),
+                    (second, 4),
+                    (first, 10),
+                    (second, 0),
+                    (second, 5),
+                ],
+                credits: vec![(second, 100)],
+            })
+            .unwrap();
+            assert_eq!(s.balance_of(&second).unwrap(), Some(105));
+            assert_eq!(s.balance_of(&first).unwrap(), Some(10));
+            assert_eq!(s.num_items(), 2);
+
+            // A zero-change for the shadowed key, then back again.
+            s.apply_block(&block(5, vec![(second, 0)])).unwrap();
+            assert_eq!(s.balance_of(&second).unwrap(), None);
+            assert_eq!(s.num_items(), 1);
+            s.apply_block(&block(6, vec![(second, 9), (first, 0)]))
+                .unwrap();
+            assert_eq!(s.balance_of(&second).unwrap(), Some(9));
+            assert_eq!(s.balance_of(&first).unwrap(), None);
+            assert_eq!(s.num_items(), 1);
+            assert_hints_match_cells(&s, "grind");
+        }
+    }
+
+    /// Differential: on keys that do NOT collide, the slot-addressed write
+    /// path (forced) must be indistinguishable from the upstream
+    /// key-addressed path — same cells, same per-block delta, same
+    /// `num_items` — over random inserts, updates, deletes and credits.
+    #[test]
+    fn slot_addressed_path_equals_upstream_path_on_plain_keys() {
+        let mut rng = Rng(0x54A7_D1FF_0000_0001);
+        let mut up = tiny_server();
+        let mut slot = tiny_server();
+        slot.force_slot_addressed = true;
+        let mut slot_writes = 0;
+        for round in 0..80u64 {
+            let mut changes = Vec::new();
+            let mut credits = Vec::new();
+            for _ in 0..1 + (rng.next() % 6) as usize {
+                let k = addr(rng.next() % 20);
+                match rng.next() % 4 {
+                    0 => changes.push((k, 0)),
+                    1 => credits.push((k, u128::from(rng.next() % 1_000))),
+                    _ => changes.push((k, 1 + u128::from(rng.next() % 1_000_000))),
+                }
+            }
+            let upd = BlockUpdate {
+                block: round + 1,
+                changes,
+                credits,
+            };
+            let (d1, r1) = up.apply_block_reporting(&upd).unwrap();
+            let (d2, r2) = slot.apply_block_reporting(&upd).unwrap();
+            assert_eq!(d1.per_segment, d2.per_segment, "round {round}: delta");
+            assert!(up.cells() == slot.cells(), "round {round}: cells");
+            assert_eq!(up.num_items(), slot.num_items(), "round {round}: num_items");
+            assert_eq!(r1.updates + r1.deletes, r2.updates + r2.deletes);
+            slot_writes += r2.updates + r2.deletes;
+        }
+        assert!(slot_writes > 30, "the loop must exercise the slot path");
+        assert_hints_match_cells(&slot, "slot path hints");
+    }
+
+    /// Rollback composes with slot-addressed writes: a block whose prefix
+    /// holds slot-addressed updates and a slot-addressed delete (which
+    /// takes one off `items_adjust`) and then fails must restore cells,
+    /// hints and `num_items` exactly, and the next block must equal an
+    /// oracle that never saw it.
+    #[test]
+    fn rollback_of_slot_addressed_writes_restores_cells_and_num_items() {
+        let (a, b) = colliding_pair(&tiny_server().params());
+        let overflow = 1u128 << BALANCE_BITS;
+        let mk_shadow = || {
+            let mut s = tiny_server();
+            s.apply_block(&block(1, vec![(addr(1), 100), (b, 7_000)]))
+                .unwrap();
+            s.apply_block(&block(2, vec![(a, 9_000)])).unwrap();
+            s
+        };
+        assert!(own_slot(&mk_shadow(), &a).2, "fixture: A shadowed");
+        let next = block(3, vec![(addr(1), 111), (a, 3), (b, 0)]);
+        let watched = [addr(1), a, b];
+
+        // delete A (slot-addressed), then fail.
+        assert_atomic_rejection(
+            mk_shadow,
+            &block(
+                3,
+                vec![(addr(1), 150), (a, 0), (addr(2), 5), (addr(9), overflow)],
+            ),
+            &ServerError::Encode(ValueError::BalanceOverflow),
+            &next,
+            &watched,
+            "slot-addressed delete then overflow",
+        );
+        // update A, delete A, re-insert A (all in one slot), then fail.
+        assert_atomic_rejection(
+            mk_shadow,
+            &block(3, vec![(a, 1), (a, 0), (a, 2), (b, 0), (addr(9), overflow)]),
+            &ServerError::Encode(ValueError::BalanceOverflow),
+            &next,
+            &watched,
+            "slot-addressed update+delete+insert then overflow",
+        );
+        // a credit that ends in a slot-addressed write, then overflow.
+        assert_atomic_rejection(
+            mk_shadow,
+            &BlockUpdate {
+                block: 3,
+                changes: vec![(a, 0)],
+                credits: vec![(a, 5), (a, overflow - 1)],
+            },
+            &ServerError::Encode(ValueError::BalanceOverflow),
+            &next,
+            &watched,
+            "slot-addressed credit then overflow",
+        );
     }
 
     // ── #57: apply_block is all-or-nothing ──────────────────────────────
@@ -2268,7 +2570,8 @@ mod verified_apply_tests {
             "TableFull",
         );
 
-        // (d) a state-dependent failure: Shadowed, created by earlier blocks.
+        // (d) a failure after slot-addressed writes to a Shadowed key
+        // (created by earlier blocks): they must be undone with the rest.
         let (a, b) = colliding_pair(&tiny_server().params());
         let mk_shadow = || {
             let mut s = mk_basic();
@@ -2278,15 +2581,17 @@ mod verified_apply_tests {
         };
         let mut changes = prefix.clone();
         changes.push((a, 1u128));
+        changes.push((a, 0u128));
+        changes.push((k6, overflow));
         let bad = block(4, changes);
         let next = block(4, vec![(k1, 111u128), (k2, 0u128), (k6, 600u128)]);
         assert_atomic_rejection(
             mk_shadow,
             &bad,
-            &ServerError::FingerprintAmbiguity { shadowed: true },
+            &overflow_err,
             &next,
             &[k1, k2, k3, k4, k5, k6, a, b],
-            "Shadowed",
+            "Shadowed (slot-addressed) then overflow",
         );
     }
 

@@ -761,10 +761,11 @@ complete-set deployment would lose its fast restart).
 **Supervision (preferred over tmux):** [`ops/systemd/risepir.service`](../ops/systemd/risepir.service)
 runs the same command under systemd — survives reboots, restarts on failure,
 and encodes the graceful stop above as `KillSignal=SIGINT` +
-`TimeoutStopSec=300`, so `systemctl stop risepir` *is* the
+`TimeoutStopSec=900`, so `systemctl stop risepir` *is* the
 wait-for-`state saved; exiting` recipe with no wrapper shell to mis-signal.
-Edit the `User=`/path lines to the VM login, `cp` to `/etc/systemd/system/`,
-`systemctl enable --now risepir`; logs via `journalctl -u risepir -f`. The
+The unit runs as a dedicated non-login user with read-only code and a strict
+sandbox (ADR-0071); install it as in "Hardened systemd install" below, not by
+editing a login name into it. Logs via `journalctl -u risepir -f`. The
 tmux recipe stays valid for throwaway runs; anything that should outlive a
 reboot belongs under the unit. A health probe is served at
 `GET /healthz` on `:8645`: `200` with first line `ok <head-block>` when
@@ -783,6 +784,189 @@ routes, writes no more state, and leaves a `<state>.halted` marker that makes
 the next start refuse with **exit status 78** — which the unit lists under
 `RestartPreventExitStatus=78`, so systemd does not spin on it (§4 has the
 recovery).
+
+### Hardened systemd install (ADR-0071, #67)
+
+The server used to run as the sudo-capable login user, owning the binary, the
+`web/` assets it serves and its own `~/.ssh` and shell files, under a unit with
+two sandbox directives (`systemd-analyze security`: **8.7 EXPOSED**). Any bug
+that gave code execution or an arbitrary file write inside `risepir-rpc` then
+reached the served client (rewrite it and every visitor runs the attacker's
+page), persistence (`authorized_keys`, `.bashrc`) and root at the operator's
+next `sudo`. The shipped unit now runs as a dedicated `risepir` account with no
+login shell, no home and no sudo, and lets it write exactly one directory.
+
+**Layout.**
+
+| path | owner, mode | what | service can |
+|---|---|---|---|
+| `/opt/risepir/bin/risepir-rpc` | `root:root` 0755 | the binary | read, execute |
+| `/opt/risepir/web/**` | `root:root` 0644 (dirs 0755) | the served client: the 11 files of `risepir-http/src/web.rs` plus `fonts/*.woff2` | read |
+| `/var/lib/risepir/` | `risepir:risepir` 0700 (`StateDirectory=risepir`) | the state file and every sibling the server writes next to `--state` | read and write |
+| `/etc/risepir/state.key` | `root:root` 0400 | the optional state key (ADR-0069), handed over by `LoadCredential=` | nothing directly |
+
+Everything else is read-only or invisible to the process: `ProtectSystem=strict`
+makes the whole file system read-only except the state directory, `ProtectHome=yes`
+hides `/home` and `/root`, `PrivateTmp`/`PrivateDevices` give it its own `/tmp`
+and a minimal `/dev`.
+
+**What the server writes (the sandbox allows exactly this).** All of it is next
+to `--state` (here `/var/lib/risepir/risepir-state.bin`), and each name replaces
+the `.bin` extension, so for the live file name they are `risepir-state.tmp`,
+`.journal`, `.journal.tmp`, `.lock`, `.audit`, `.audit.tmp`, `.halted`,
+`.halted.tmp`, `.quarantine`, `.quarantine.tmp`, `.mac` and `.mac.tmp`, plus the
+state file itself. Files are created and renamed in that directory (atomic
+tmp+rename, then an `fsync` of the directory), which is why the *directory*, not
+one file, is the writable unit. The one optional output besides these is
+`--block-metrics-csv <path>` (off by default): put it inside `/var/lib/risepir`.
+`--web <dir>` is read once at startup into memory from a fixed list of files;
+nothing under `/opt/risepir` is ever written. A re-bootstrap (`--snapshot`,
+`--hard-refresh`) and the offline tools (`state-sign`, `state-verify`,
+`time-setup`, `probe`) are operator runs, not part of the service: run them as
+the operator or as root, and `chown -R risepir:risepir /var/lib/risepir` after
+any that wrote there.
+
+**What the sandbox does not do.** The process still holds its assets in memory
+once started, so an attacker already executing inside it can alter what *that
+process* serves until the next restart; read-only assets stop the persistent
+version (a rewritten file that every later start and every `Restart=` would
+serve) and the escalation through the login files. Outbound network is not
+restricted (the server must reach its providers). Hardening shrinks the blast
+radius; it does not make the client delivery tamper-proof (TLS and the
+DNS/CA row in `docs/threat-model.md` §8 are what protect that).
+
+**Fresh install (a new host).**
+
+```bash
+# as the normal operator user, build from a verified main commit (§3.8), then:
+sudo useradd --system --user-group --no-create-home \
+     --home-dir /var/lib/risepir --shell /usr/sbin/nologin risepir
+sudo install -d -m 0755 /opt/risepir/bin /opt/risepir/web/fonts
+sudo install -m 0755 target/release/risepir-rpc /opt/risepir/bin/
+sudo install -m 0644 web/index.html web/app.js web/pir.js web/style.css web/client.wasm \
+     web/status.html web/status.css web/status.js /opt/risepir/web/
+sudo install -m 0644 web/fonts/*.woff2 /opt/risepir/web/fonts/
+sudo cp ops/systemd/risepir.service /etc/systemd/system/risepir.service
+# edit ExecStart's flags if needed, then:
+systemd-analyze verify /etc/systemd/system/risepir.service
+sudo systemctl daemon-reload && sudo systemctl enable --now risepir
+```
+
+Check the asset list against `risepir-http/src/web.rs` (`WebAssets::load`) for the
+commit you built; a file the server expects and cannot read is a startup error,
+not a silent omission. `StateDirectory=` creates `/var/lib/risepir` itself.
+
+**Migrating the live host (operator runbook; the live unit is the sudo-capable
+`ubuntu` one).** Do it in this order. Nothing before step 4 touches the running
+service; a sandbox mistake shows up as `EPERM` or a restart loop, never as state
+damage (saves are atomic tmp+rename).
+
+```bash
+# 0. Pre-flight, no downtime. Copy the live flags and any ExecStartPre guards:
+systemctl cat risepir
+sudo useradd --system --user-group --no-create-home \
+     --home-dir /var/lib/risepir --shell /usr/sbin/nologin risepir
+getent passwd risepir          # shell /usr/sbin/nologin
+sudo -l -U risepir             # "User risepir is not allowed to run sudo"
+
+# 1. Install the code, root-owned, from a verified main commit (§3.8):
+sudo install -d -m 0755 /opt/risepir/bin /opt/risepir/web/fonts
+sudo install -m 0755 target/release/risepir-rpc /opt/risepir/bin/
+sudo install -m 0644 web/index.html web/app.js web/pir.js web/style.css web/client.wasm \
+     web/status.html web/status.css web/status.js /opt/risepir/web/
+sudo install -m 0644 web/fonts/*.woff2 /opt/risepir/web/fonts/
+sha256sum /opt/risepir/bin/risepir-rpc /opt/risepir/web/client.wasm   # record in the deploy notes
+
+# 2. Put the new unit in a scratch location and merge the live flags into it
+#    (only the three paths change: binary, --state, --web):
+cp ops/systemd/risepir.service /tmp/risepir.service
+$EDITOR /tmp/risepir.service
+systemd-analyze verify /tmp/risepir.service
+```
+
+*Step 3, the side-by-side smoke test (still no downtime).* It runs a small
+partial-mode copy of the new unit on other ports and another state directory,
+next to the live server, so the sandbox is exercised against the real network
+and file system before the cutover:
+
+```bash
+sudo sed -e 's#^Description=.*#Description=RisePIR sandbox smoke test#' \
+     -e 's#^StateDirectory=risepir$#StateDirectory=risepir-test#' \
+     -e 's#^WorkingDirectory=.*#WorkingDirectory=/var/lib/risepir-test#' \
+     -e 's#^ExecStart=.*#ExecStart=/opt/risepir/bin/risepir-rpc mainnet --partial --partial-capacity 10000 --state /var/lib/risepir-test/s.bin --web /opt/risepir/web --pir-port 18645 --rpc-port 18545#' \
+     /tmp/risepir.service | sudo tee /etc/systemd/system/risepir-test.service >/dev/null
+sudo systemctl daemon-reload && sudo systemctl start risepir-test
+curl -fsS http://127.0.0.1:18645/healthz   # "ok <head>": provider HTTPS and DNS work under the filter
+sudo systemctl stop risepir-test           # the graceful path: save, journal, lock, rename in the state dir
+sudo ls -l /var/lib/risepir-test           # s.bin, s.journal, s.lock ... all owned by risepir
+journalctl -u risepir-test | grep -i -E 'denied|permission|syscall|SIGSYS|not permitted'   # expect nothing
+sudo systemctl disable --now risepir-test; sudo rm -r /var/lib/risepir-test /etc/systemd/system/risepir-test.service
+sudo systemctl daemon-reload
+```
+
+If the smoke test fails, the log names the denial; fix the unit (the likeliest
+edits are `AF_NETLINK` in `RestrictAddressFamilies=`, or dropping `ProcSubset=pid`)
+and repeat. Do not go on to step 4 with a failing smoke test.
+
+*Step 4, cutover (the only downtime is the state load: about 190 s on a warm
+volume, up to ~77 min the first time a volume restored from a snapshot is read).*
+
+```bash
+sudo systemctl stop risepir                 # waits for "state saved; exiting"
+sudo cp /etc/systemd/system/risepir.service /root/risepir.service.pre-hardening   # rollback copy
+sudo install -d -o risepir -g risepir -m 0700 /var/lib/risepir
+findmnt -T /home/ubuntu -o TARGET; findmnt -T /var/lib/risepir -o TARGET   # same file system => mv is an instant rename
+# the state file and every sidecar that exists (note: the sidecars REPLACE the .bin extension):
+for x in bin journal quarantine mac audit halted; do
+  f=/home/ubuntu/risepir-state.$x; [ -e "$f" ] && sudo mv -v "$f" /var/lib/risepir/
+done
+sudo rm -f /home/ubuntu/risepir-state.tmp /home/ubuntu/risepir-state.lock   # never carry a .tmp or .lock
+sudo chown -R risepir:risepir /var/lib/risepir
+sudo chmod 0700 /var/lib/risepir; sudo chmod 0600 /var/lib/risepir/*
+sudo cp /tmp/risepir.service /etc/systemd/system/risepir.service
+sudo systemd-analyze verify /etc/systemd/system/risepir.service
+sudo systemctl daemon-reload && sudo systemctl start risepir
+journalctl -u risepir -f                    # "state loaded in ..." then block following
+```
+
+If the old `<state>.halted` marker is among the files, the server refuses to
+start with exit 78 and stays down (`RestartPreventExitStatus=78`); that is the
+documented behaviour (§4), not a migration fault. If the live unit passes
+`--state-key-file`, uncomment the `LoadCredential=` line and the flag in the new unit
+(step 2) before this step.
+
+*Step 5, verify.*
+
+```bash
+ps -o user=,comm= -C risepir-rpc                      # risepir risepir-rpc
+grep -E 'CapEff|NoNewPrivs|Seccomp:' /proc/$(pgrep -x risepir-rpc)/status   # CapEff 0, NoNewPrivs 1, Seccomp 2
+systemd-analyze security risepir.service              # record the score; target below 4.0 (was 8.7)
+sudo -u risepir touch /opt/risepir/web/x              # must FAIL: read-only to the service
+sudo -u risepir sh -c 'cat /home/ubuntu/.ssh/authorized_keys'   # must FAIL
+sudo -l -U risepir                                    # not allowed to run sudo
+curl -fsS https://demo.risepir.org/healthz            # ok <head>
+```
+
+then run the usual live check (the byte-exact comparison script) and record the
+score and the SHA-256 values from step 1 in the deploy notes.
+
+*Rollback (a file copy).* `sudo systemctl stop risepir`, copy
+`/root/risepir.service.pre-hardening` back to `/etc/systemd/system/risepir.service`,
+move the state and its sidecars back to the old directory, `chown ubuntu:ubuntu` them,
+`sudo systemctl daemon-reload && sudo systemctl start risepir`. The old build
+directory and the old start scripts stay in place for a soak week; remove them
+(and `/etc/logrotate.d/risepir`, if it was installed) only afterwards. The
+`ubuntu` account keeps its own sudo: that is the operator account; the finding
+is about the *service* identity.
+
+**The first operator step is `systemd-analyze verify`.** `systemd-analyze` is
+Linux-only, and the unit was checked here by hand against `systemd.exec(5)` and
+`systemd.service(5)`, not by running it; the verify and the smoke test above are
+what proves it on the host. Once installed, logs are in the journal: the file
+log, `~/server-complete.log`, and its `logrotate` stanza are obsolete.
+
+After the move, the backup and transfer commands below act on
+`/var/lib/risepir/` (read it as root, or `sudo -u risepir`) instead of `~`.
 
 **State-file backup & restore (drill it once before trusting it):** the
 state file is atomic-by-rename and, as of `RPST2`, carries a whole-file
@@ -1834,7 +2018,8 @@ the server — an ungraceful stop, which at the complete set means a journal
 replay on the way back up.
 
 If you run the systemd unit (`ops/systemd/risepir.service`) instead, none of
-this applies: journald rotates on its own.
+this applies: journald rotates on its own, and the service user cannot write
+`~/server-complete.log` anyway (ADR-0071).
 
 ### Migration: the `xxh3_128` pin bump — REQUIRED, and NOT YET RUN
 

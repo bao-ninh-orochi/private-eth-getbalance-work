@@ -145,6 +145,32 @@ only against accidents; that is the default, and the live deployment has no key
 until the operator enables one (deploy.md, "Authenticating the persisted
 state").
 
+**Host compromise: what a code-execution bug in the server reaches (#67, ADR-0071).**
+The assumption is a memory-safety or logic bug reachable from the network that
+gives an attacker code execution, or an arbitrary file write, inside
+`risepir-rpc`. Before this change the process ran as `ubuntu`, a login user with
+passwordless sudo that owned the served `web/` assets, its own `~/.ssh` and
+shell files, and had no sandbox beyond `NoNewPrivileges` and `PrivateTmp`
+(`systemd-analyze security` 8.7 EXPOSED), so that one bug also reached the
+served client, persistence over SSH and, at the next `sudo`, root. The
+shipped unit (`ops/systemd/risepir.service`) now runs the server as `risepir`: a system account
+with no login shell, no home and no sudo; the binary and the served client are
+root-owned and read-only to it under `/opt/risepir`; `/home` is invisible; the
+only writable path is its own state directory `/var/lib/risepir`; it has no
+capabilities, cannot gain privileges, and is confined by a syscall filter, an
+address-family allowlist and `MemoryDenyWriteExecute`. *Closed:* rewriting the
+binary or the client on disk (so a restart cannot serve a planted page),
+persistence through login files, reaching the operator's sudo from the service,
+and touching any file outside the state directory. *Not closed:* the process
+still serves its assets from memory, so an attacker already executing in it can
+alter what that process serves until it is restarted (the delivered client is
+protected only by TLS and the DNS/CA controls, §4.2); it can overwrite the state
+directory (which only the keyed MAC of ADR-0069 makes detectable, and not with a
+key the process can read); it can use the provider network access the server
+needs; and the host kernel and the operator account are outside this boundary.
+Sandbox score and the live migration are operator-verified, not asserted by the
+repo (deploy.md "Hardened systemd install").
+
 **Drive-by web pages and DNS rebinding (the local JSON-RPC port, #73).**
 `127.0.0.1:8545` is reachable by any page the user visits, so loopback is not
 a boundary by itself. Two attacks: a page `POST`s `Content-Type: text/plain`
@@ -692,6 +718,7 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | Feed + reconcile providers collude | undetected (§6) |
 | Volumetric DoS | partially mitigated (§3, ADR-0066, ADR-0068); per-client quotas and egress cost open |
 | Hostile server OOMs/hangs/panics a client | **Closed for `/setup`, `/sync` and `/answer`, on the Rust and browser clients** (ADR-0062). `/setup`: body capped at the policy's resource ceiling (2 GiB + 4 KiB) and every dimension checked against the geometry derived from the cuckoo parameters. `/sync`: the delta's block must equal the requested `to`; every row must be `< segment_size` and every offset `< row_width` (an offset at the row width used to rewind a neighbouring bucket's column silently); the pending delta holds at most 9,830,400 cells, beyond which the host re-bootstraps; the whole delta is validated first, so a rejected one changes nothing; the body is capped at 78.7 MB. `/answer`: capped at its exact derived length. `/head`, `/mode`, `/recent`, `/quarantine`: 64 B, 64 B, 64 KiB, `4 + 32 * 1024` B. In the browser a cap hit is a `PirError`, never an out-of-memory crash. **Not closed:** a server can still make a client re-bootstrap (a 409, or a delta that would pass the cap) and can still stall or refuse, which is availability, not safety |
+| A code-execution or arbitrary-file-write bug in `risepir-rpc` escalates to the host: rewrites the served client or the binary, persists via SSH/login files, reaches the operator's sudo (#67) | **blast radius cut, not eliminated** (§3, ADR-0071): a dedicated non-login, non-sudo `risepir` user; root-owned read-only binary and `web/`; one writable directory (`/var/lib/risepir`); no capabilities; `NoNewPrivileges`, syscall filter, `RestrictAddressFamilies`, `MemoryDenyWriteExecute`. **Open:** the process serves its assets from memory, so an attacker inside it can change what it serves until restart; it can still write (and, without a key it cannot read, forge) the state directory and use the provider network access; verified on the host by `systemd-analyze security` and the smoke test, an operator step |
 | Disk corruption of the state file silently loads | detected at load: `RPST3` whole-file checksum |
 | A substituted, tampered or fabricated state file, journal or quarantine sidecar (a compromised transfer, a shared bucket, a local process) loads and persists forged balances (#78) | **closed when a state key is configured** (§3, ADR-0069): HMAC-SHA256 over the state file (`<state>.mac`), per-record tags in `RPJL2`, a tagged quarantine sidecar; a key with a missing or mismatched tag is a hard error. **Open without a key** (the default): the unkeyed xxh3 authenticates nothing against a forger. Not covered even with a key: a process that reads the key, a malicious operator, rollback to an older genuine set |
 | `<state>.halted` is deleted to make the next start resume a store that failed an integrity check | **undefended** (§3, ADR-0069): the marker is not authenticated, and deleting it needs the file access that could replace the state file anyway. Detection is the operator's: the halt is logged and `/healthz` was `503` |

@@ -24,6 +24,7 @@
 //! outage, and the honest response to finding a problem in the input data
 //! is disclosure with a number, not a self-inflicted denial of service.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -362,16 +363,32 @@ pub fn write_sidecar(path: &Path, record: &AuditRecord) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Most bytes [`read_sidecar`] will read: the record is four short lines.
+const MAX_SIDECAR_BYTES: u64 = 64 * 1024;
+
 /// Reads and validates the sidecar at `path`. Any problem at all — the
 /// file does not exist, cannot be read, or fails to validate —
 /// collapses to [`AuditSidecar::Unknown`]; only the "present but corrupt"
 /// sub-case is worth a log line (an absent file is the ordinary case and
 /// would be pure noise to warn about every restart).
 pub fn read_sidecar(path: &Path) -> AuditSidecar {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    // A real sidecar is four short lines; never read more than a few KiB of
+    // an operator-adjacent file before deciding it is not one.
+    let mut text = String::new();
+    let read = std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_SIDECAR_BYTES + 1).read_to_string(&mut text));
+    match read {
+        Ok(n) if n as u64 <= MAX_SIDECAR_BYTES => {}
+        Ok(_) => {
+            logln!(
+                "risepir-rpc: WARNING: snapshot audit sidecar {} is larger than {MAX_SIDECAR_BYTES} \
+                 bytes; reporting unknown",
+                path.display()
+            );
+            return AuditSidecar::Unknown;
+        }
         Err(_) => return AuditSidecar::Unknown,
-    };
+    }
     match parse_sidecar(&text) {
         Ok(record) => AuditSidecar::Known(record),
         Err(e) => {
@@ -884,6 +901,20 @@ mod tests {
     fn corrupt_sidecar_reads_as_unknown_not_an_error() {
         let path = tmp_path("corrupt.audit");
         std::fs::write(&path, "checked=oops\ndisagreed=0\nblock=5\nseed=9\n").unwrap();
+        assert_eq!(read_sidecar(&path), AuditSidecar::Unknown);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A valid record followed by padding past the cap is not a sidecar:
+    /// the read stops at the cap and reports unknown rather than slurping an
+    /// arbitrarily large file.
+    #[test]
+    fn overlong_sidecar_reads_as_unknown() {
+        let path = tmp_path("overlong.audit");
+        let mut text = String::from("checked=1\ndisagreed=0\nblock=5\nseed=9\n");
+        assert!(parse_sidecar(&text).is_ok());
+        text.push_str(&"#".repeat(MAX_SIDECAR_BYTES as usize));
+        std::fs::write(&path, &text).unwrap();
         assert_eq!(read_sidecar(&path), AuditSidecar::Unknown);
         std::fs::remove_file(&path).unwrap();
     }

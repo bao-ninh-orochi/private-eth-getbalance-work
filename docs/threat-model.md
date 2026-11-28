@@ -101,9 +101,17 @@ size an allocation, a delta is checked against the geometry and a cell cap
 before any of it is applied, and the caps are derived, not guessed; limits in
 ADR-0062). The
 state-file loader applies it to disk
-input too (`setup_len` bounded by the file's own size before allocation,
-`RPST2` whole-file checksum) — "validate every length before allocating"
-holds on every input path, not just the listener.
+input too: every in-file size is bounded by the bytes the file really has
+left before anything is allocated (`setup_len`, and `cells_len`, which must
+make the tail exactly cells plus the checksum), every stored backend
+parameter and the item count is cross-checked against the geometry (the
+reshape dimensions are re-derived, `lwe_dim` has a hard ceiling), and a
+journal header or record cannot overflow a height or claim more items than
+slots — "validate every length before allocating" holds on every input path,
+not just the listener. What this does **not** add is authenticity: the file
+is still authenticated only by an unkeyed `RPST3` whole-file xxh3, which
+anyone who can write the file can recompute, so a forged but well-formed file
+still loads (#78; the optional keyed MAC is a separate change).
 
 **Drive-by web pages and DNS rebinding (the local JSON-RPC port, #73).**
 `127.0.0.1:8545` is reachable by any page the user visits, so loopback is not

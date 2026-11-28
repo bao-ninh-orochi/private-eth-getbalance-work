@@ -196,11 +196,16 @@ fn uvarint_len(mut value: u64) -> usize {
     n
 }
 
-/// Caps `count` at the number of bytes remaining in the input — see the
-/// module-level "untrusted-input discipline" note. Returns `count` as a
-/// `usize`, which is always safe once this check passes.
+/// Caps `count` at half the number of bytes remaining in the input — see
+/// the module-level "untrusted-input discipline" note. Every counted item
+/// (a row: gap + cell count; a cell: offset gap + zigzag delta) takes at
+/// least two varint bytes, so a count above `remaining / 2` can never be
+/// satisfied; capping there keeps the `Vec::with_capacity` it sizes to at
+/// most half the input in item slots instead of a full input's worth.
+/// Returns `count` as a `usize`, which is always safe once this check
+/// passes.
 fn check_count(count: u64, remaining: usize) -> Result<usize, CodecError> {
-    if count > remaining as u64 {
+    if count > (remaining / 2) as u64 {
         return Err(CodecError::CountExceedsInput);
     }
     Ok(count as usize)

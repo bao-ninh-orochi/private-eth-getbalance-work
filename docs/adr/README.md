@@ -3359,6 +3359,33 @@ one's analysis and corrects one of its consequences.
   anything this ADR decided moved, but because the artifact predates the hash
   switch. `docs/deploy.md` carries the migration and its measured cost.
 
+**Outcome note (#78) — the loader now bounds and cross-checks what the lineage
+guard did not.** `check_geometry_lineage` compares three `CuckooParams` fields
+and nothing else, so a state file's remaining in-file values were trusted as
+written. The loader now also, with no format change:
+
+- requires the cells section to be exactly what is left of the file
+  (`cells_len * 4 + 8` bytes, using checked arithmetic) *before* the cell
+  array is allocated, bounds `setup_len` by the remaining bytes, and reserves
+  with `try_reserve_exact` so a refused allocation is a `StateError`, not an
+  abort;
+- `check_store_params`: `params.value_bits` equals the codec's, `num_buckets` is
+  a power of two `>= 2`, and `num_items <= num_buckets * bucket_size`;
+- `check_backend_params`: per segment, `n_rows`, `row_width`, the segment
+  `plaintext_bits` and the reshape `(k, R, C)` equal what the file's own
+  geometry derives (the reshape via `risepir_proto::try_reshape_dims`, pinned
+  against real `server_setup` output by a test), and `lwe_dim <= 2^16`.
+  `lwe_dim` and `sigma` are deliberately not compared with the runtime
+  `SimpleConfig`: `time-setup` loads with the default config, and the file's
+  values are authoritative. This also closes a second unbounded allocation
+  that sat behind the checksum: `Server::from_parts` sized the public matrix
+  `A` (`R x lwe_dim`) from the file's own numbers;
+- on the journal side, refuses `base_block == u64::MAX` and a record whose
+  `num_items_after` exceeds the slot count, and the `.audit` sidecar read is
+  capped.
+
+None of this authenticates the file: the whole-file checksum is unkeyed.
+
 ### ADR-0043 — An always-on static apex page at `risepir.org`, served by a party other than the PIR origin **[NEW — closes `docs/roadmap.md`'s C2 remaining item; is not ADR-0019's stronger "different party" code-delivery mitigation, and must not be read as such]**
 
 **The problem.** The VM costs **$8.60/day** running (deploy.md §2.3) and is

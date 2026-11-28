@@ -852,3 +852,78 @@ async fn row_straddling_offset_is_an_apply_failure() {
     std::fs::remove_file(&base_path).unwrap();
     std::fs::remove_file(&journal_path).unwrap();
 }
+
+/// A record's `num_items_after` is covered only by the unkeyed record
+/// checksum, so it is as attacker-chosen as the rest of the file: one above
+/// the base's slot count (here 128 buckets x 4 slots) is an apply failure,
+/// never an item count the store could not hold.
+#[tokio::test]
+async fn num_items_after_above_capacity_is_an_apply_failure() {
+    let base_path = tmp("numitems-base.bin");
+    let server = small_server();
+    let plaintext_bits = server.params().plaintext_bits;
+    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let journal_path = journal_path_for(&base_path);
+
+    let mut writer =
+        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits).unwrap();
+    writer
+        .append(
+            &BlockDelta {
+                block: 1,
+                per_segment: vec![vec![(0, vec![(0, 1)])], vec![]],
+            },
+            128 * 4 + 1,
+        )
+        .unwrap();
+    drop(writer);
+
+    match state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+    ) {
+        Err(RestoreError::ApplyFailure(msg)) => {
+            assert!(msg.contains("slots"), "{msg}");
+        }
+        Err(other) => panic!("expected ApplyFailure, got: {other}"),
+        Ok(_) => panic!("a record claiming more items than slots must not load"),
+    }
+
+    std::fs::remove_file(&base_path).unwrap();
+    std::fs::remove_file(&journal_path).unwrap();
+}
+
+/// A header at `base_block = u64::MAX` (valid, unkeyed checksum; the real
+/// base digest) is a journal that cannot be read: the restore path ignores
+/// it and loads the base alone, instead of overflowing.
+#[tokio::test]
+async fn journal_header_at_u64_max_base_block_is_ignored() {
+    let base_path = tmp("maxbase-base.bin");
+    let server = small_server();
+    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let journal_path = journal_path_for(&base_path);
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RPJL1");
+    bytes.extend_from_slice(&report.digest.to_le_bytes());
+    bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    hasher.update(&bytes);
+    bytes.extend_from_slice(&hasher.digest().to_le_bytes());
+    std::fs::write(&journal_path, &bytes).unwrap();
+
+    let restored =
+        state::load_with_journal_restore(&base_path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
+            .unwrap();
+    assert_eq!(restored.replayed, 0);
+    assert!(
+        restored.adopt_at.is_none(),
+        "the journal must not be adopted"
+    );
+    assert_eq!(restored.loaded.server.block(), 0);
+
+    std::fs::remove_file(&base_path).unwrap();
+    std::fs::remove_file(&journal_path).unwrap();
+}

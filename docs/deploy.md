@@ -1598,6 +1598,18 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   (`web/client.wasm: No such file`) until `cargo run -p xtask --release --
   web` runs once (needs the `wasm32` target; the deployed VM's pinned
   toolchain already carries it).
+- **Before deploying a binary that tightens the state-file loader (#78), prove
+  it accepts the real file.** The loader now cross-checks the stored backend
+  parameters against the geometry (it re-derives the reshape dimensions), and
+  requires the file length to equal exactly what its own header implies. No
+  byte on disk changes and a good file passes, but a too-strict check would
+  refuse the live state at the next restart, so test it first: with the server
+  **stopped**, run the new binary's `risepir-rpc time-setup --state <live file>`
+  (it loads exactly as `mainnet --state` does, then recomputes and compares the
+  hints, so budget its usual 10+ minutes at the deployed size). If it loads and
+  reports `persisted_hints_exact_match: true`, deploy; if it refuses the file,
+  keep running the previous binary and report the message. Keep the previous
+  binary in place for rollback either way.
 
 ### Log timestamps and rotation
 

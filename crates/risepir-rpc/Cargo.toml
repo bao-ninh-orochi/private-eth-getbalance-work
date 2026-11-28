@@ -83,3 +83,11 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # dependency above — only the extra feature — and dev-dependencies are not
 # built for `cargo build`, so `test-util` never reaches the release binary.
 tokio = { version = "1", features = ["full", "test-util"] }
+
+# `tests/state_alloc.rs`: a `#[global_allocator]` that records the largest
+# single allocation, to prove the state-file loader rejects a hostile file
+# before sizing anything from it (#78). A path dependency on this
+# workspace's own dev-only crate, so `unsafe` stays out of this crate
+# (`unsafe_code = "forbid"`); the same use as `risepir-server`'s
+# `tests/full_rebuild_alloc.rs`.
+alloc-tracker = { path = "../alloc-tracker" }

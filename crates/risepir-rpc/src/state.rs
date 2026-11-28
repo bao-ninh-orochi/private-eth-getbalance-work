@@ -166,11 +166,22 @@ impl<W: Write> Write for HashingWriter<W> {
 struct HashingReader<R: Read> {
     inner: R,
     hasher: xxhash_rust::xxh3::Xxh3,
+    /// Bytes consumed so far, hashed or not — what [`parse_raw`] subtracts
+    /// from the file's real length to bound every in-file size field by
+    /// the bytes that are actually left.
+    consumed: u64,
 }
 
 impl<R: Read> HashingReader<R> {
     fn read_unhashed(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
-        self.inner.read_exact(buf)
+        self.inner.read_exact(buf)?;
+        self.consumed += buf.len() as u64;
+        Ok(())
+    }
+
+    /// Bytes of the input not yet consumed, given its real total length.
+    fn remaining(&self, total_len: u64) -> u64 {
+        total_len.saturating_sub(self.consumed)
     }
 }
 
@@ -178,6 +189,7 @@ impl<R: Read> Read for HashingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.hasher.update(&buf[..n]);
+        self.consumed += n as u64;
         Ok(n)
     }
 }
@@ -469,6 +481,143 @@ fn check_geometry_lineage(params: &CuckooParams, codec: &ValueCodec) -> Result<(
     )))
 }
 
+/// Ceiling on a persisted `lwe_dim`. A parameter, not a count, so there is
+/// no file-derived bound to compare it with; `2^16` is 50x the deployed 1275
+/// and 128x the largest the tests use. `lwe_dim` is deliberately **not**
+/// compared with the runtime `SimpleConfig`: `time-setup` loads with the
+/// default config whatever the file was written with, and the file's value
+/// is the authoritative one.
+const MAX_LWE_DIM: u32 = 1 << 16;
+
+fn alloc_err(bytes: usize, what: &str) -> StateError {
+    StateError::Io(format!("cannot allocate {bytes} bytes for the {what}"))
+}
+
+/// Reads exactly `len` bytes into a fresh `Vec`, reserving with
+/// `try_reserve_exact` and filling chunk by chunk, so an allocation the
+/// allocator refuses is a [`StateError`] rather than an abort and every
+/// byte is written once. `len` must already be bounded by the caller.
+fn read_exact_bytes(r: &mut impl Read, len: usize, what: &str) -> Result<Vec<u8>, StateError> {
+    let mut v: Vec<u8> = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| alloc_err(len, what))?;
+    let mut chunk = [0u8; 64 * 1024];
+    while v.len() < len {
+        let take = (len - v.len()).min(chunk.len());
+        r.read_exact(&mut chunk[..take]).map_err(io_err)?;
+        v.extend_from_slice(&chunk[..take]);
+    }
+    Ok(v)
+}
+
+/// Cross-checks the store parameters the setup section carries against the
+/// codec and the file's own item count, before anything is sized from them:
+/// `value_bits` must be the codec's (otherwise `Server::from_parts` panics
+/// on a byte-width mismatch, or — at an equal byte width — silently changes
+/// `cells_per_slot`), `num_buckets` must be the power of two `from_cells`
+/// requires (it is otherwise first checked *after* the cells are read), and
+/// `num_items` cannot exceed the number of slots.
+///
+/// Runs after [`check_geometry_lineage`], which has already pinned
+/// `bucket_size`, `fingerprint_bits` and `plaintext_bits`, so
+/// `cells_per_slot` below cannot divide by zero or overflow.
+fn check_store_params(
+    params: &CuckooParams,
+    codec: &ValueCodec,
+    num_items: u64,
+) -> Result<(), StateError> {
+    if params.value_bits != codec.value_bits() {
+        return Err(StateError::Corrupt(format!(
+            "state file declares value_bits {} but the configured codec encodes {} bits",
+            params.value_bits,
+            codec.value_bits()
+        )));
+    }
+    if params.num_buckets < 2 || !params.num_buckets.is_power_of_two() {
+        return Err(StateError::Corrupt(format!(
+            "state file declares num_buckets {}, which is not a power of two >= 2",
+            params.num_buckets
+        )));
+    }
+    let slots = u64::from(params.num_buckets) * u64::from(params.bucket_size);
+    if num_items > slots {
+        return Err(StateError::Corrupt(format!(
+            "state file declares {num_items} items but its geometry has only {slots} slots"
+        )));
+    }
+    Ok(())
+}
+
+/// Re-derives every per-segment backend parameter from the file's own
+/// geometry and requires the stored one to be equal: `n_rows`, `row_width`,
+/// the per-segment `plaintext_bits`, and the reshape `(k, R, C)`. Until this
+/// existed the setup section was trusted as written, and
+/// `Server::from_parts` sizes the public matrix `A` (`R x lwe_dim` cells)
+/// straight from it, so a self-consistent-looking file could request
+/// terabytes after its checksum passed. With the reshape equal to the
+/// derived one, `R` is bounded by the geometry, and since the hint
+/// (`lwe_dim x C` words, already tied to the file's real length by
+/// `decode_setup`) is about as large as `A`, `A` is bounded by the file too.
+///
+/// `lwe_dim` gets a hard ceiling ([`MAX_LWE_DIM`]); `sigma` is already
+/// validated finite and positive by `decode_setup`.
+///
+/// The reshape is the checked [`risepir_proto::try_reshape_dims`], pinned
+/// against the pinned primitive's own `server_setup` output by
+/// `reshape_rederivation_matches_server_setup`.
+fn check_backend_params(
+    params: &CuckooParams,
+    backend: &[ikpir_common::backend::simple::SimpleServerParams],
+) -> Result<(), StateError> {
+    let bad = |segment: usize, field: &str, found: u64, expected: u64| {
+        StateError::Corrupt(format!(
+            "state file backend params, segment {segment}: {field} is {found} but the file's own              geometry implies {expected}"
+        ))
+    };
+    if backend.len() != params.arity() {
+        return Err(StateError::Corrupt(format!(
+            "state file has {} backend segments for an arity-{} geometry",
+            backend.len(),
+            params.arity()
+        )));
+    }
+    let n_rows = params.segment_size();
+    let row_width = params
+        .bucket_size
+        .checked_mul(params.cells_per_slot())
+        .ok_or_else(|| StateError::Corrupt("the geometry's row width overflows u32".to_string()))?;
+    let (k, reshape_rows, reshape_row_width) = risepir_proto::try_reshape_dims(n_rows, row_width)
+        .ok_or_else(|| {
+        StateError::Corrupt(format!(
+            "the geometry ({n_rows} rows of {row_width} cells) has no valid reshape"
+        ))
+    })?;
+    for (j, sp) in backend.iter().enumerate() {
+        for (field, found, expected) in [
+            ("n_rows", sp.n_rows, n_rows),
+            ("row_width", sp.row_width, row_width),
+            (
+                "plaintext_bits",
+                sp.params.plaintext_bits,
+                params.plaintext_bits,
+            ),
+            ("k", sp.k, k),
+            ("reshape_rows", sp.reshape_rows, reshape_rows),
+            ("reshape_row_width", sp.reshape_row_width, reshape_row_width),
+        ] {
+            if found != expected {
+                return Err(bad(j, field, u64::from(found), u64::from(expected)));
+            }
+        }
+        if sp.params.lwe_dim > MAX_LWE_DIM {
+            return Err(StateError::Corrupt(format!(
+                "state file backend params, segment {j}: lwe_dim {} exceeds the ceiling of                  {MAX_LWE_DIM}",
+                sp.params.lwe_dim
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The single decode path behind [`load`] / [`load_bytes`] / [`load_raw`].
 /// `total_len` is the input's real size, used to bound every
 /// header-declared length *before* it sizes an allocation — a corrupt or
@@ -487,6 +636,7 @@ fn parse_raw(
     let mut r = HashingReader {
         inner: reader,
         hasher: xxhash_rust::xxh3::Xxh3::new(),
+        consumed: 0,
     };
 
     let mut magic = [0u8; 5];
@@ -562,17 +712,20 @@ fn parse_raw(
     let num_items = read_u64(&mut r)?;
 
     let setup_len = read_u64(&mut r)?;
-    // Bound by the input's real size before allocating: a header claiming
-    // more bytes than the file holds is corruption, not an allocation.
-    if setup_len > total_len {
+    // Bound by the bytes the file still has before allocating: a header
+    // claiming more than what is left — the setup bytes, the `cells_len`
+    // field (8) and the trailing checksum (8) must all still fit — is
+    // corruption, not an allocation.
+    let after_setup_len = r.remaining(total_len);
+    if setup_len > after_setup_len.saturating_sub(16) {
         return Err(StateError::Corrupt(format!(
-            "setup_len {setup_len} exceeds the file's own size ({total_len} bytes)"
+            "setup_len {setup_len} exceeds the file's remaining size ({after_setup_len} bytes \
+             left, 16 of them reserved for the cells_len field and the checksum)"
         )));
     }
     let setup_len = usize::try_from(setup_len)
         .map_err(|_| StateError::Corrupt("setup_len overflow".to_string()))?;
-    let mut setup_bytes = vec![0u8; setup_len];
-    r.read_exact(&mut setup_bytes).map_err(io_err)?;
+    let setup_bytes = read_exact_bytes(&mut r, setup_len, "setup section")?;
     let setup = wire::decode_setup(&setup_bytes)
         .map_err(|e| StateError::Corrupt(format!("setup section: {e}")))?;
     let params = setup.params;
@@ -586,29 +739,55 @@ fn parse_raw(
         )));
     }
     check_geometry_lineage(&params, codec)?;
+    check_store_params(&params, codec, num_items)?;
+    check_backend_params(&params, &setup.backend_params)?;
 
     let cells_len = read_u64(&mut r)?;
-    let cells_len = usize::try_from(cells_len)
-        .map_err(|_| StateError::Corrupt("cells_len overflow".to_string()))?;
-    let expected = params.num_buckets as usize
-        * params.bucket_size as usize
-        * params.cells_per_slot() as usize;
+    // Both sides of a geometry-versus-`cells_len` comparison come from the
+    // file, so on their own they prove nothing about how much memory the
+    // file may ask for. The real bound is the file's own length: the
+    // cells, then the 8-byte checksum, are exactly what is left — and that
+    // equality is also what makes a short or over-long tail a rejection
+    // *before* the cell array is allocated, not an `UnexpectedEof` after.
+    let tail = r.remaining(total_len);
+    let implied_tail = cells_len.checked_mul(4).and_then(|c| c.checked_add(8));
+    if implied_tail != Some(tail) {
+        return Err(StateError::Corrupt(format!(
+            "cells_len {cells_len} implies a tail of cells plus the 8-byte checksum of {} bytes, \
+             but the file has {tail} bytes left",
+            implied_tail.map_or_else(|| "more than u64::MAX".to_string(), |n| n.to_string())
+        )));
+    }
+    let expected = u64::from(params.num_buckets)
+        .checked_mul(u64::from(params.bucket_size))
+        .and_then(|v| v.checked_mul(u64::from(params.cells_per_slot())))
+        .ok_or_else(|| {
+            StateError::Corrupt("the geometry's cell count overflows u64".to_string())
+        })?;
     if cells_len != expected {
         return Err(StateError::Corrupt(format!(
             "cells_len {cells_len} does not match the setup section's geometry ({expected} cells)"
         )));
     }
-    let mut cells = vec![0u32; cells_len];
+    let cells_len = usize::try_from(cells_len)
+        .map_err(|_| StateError::Corrupt("cells_len overflow".to_string()))?;
+    // `try_reserve_exact`, so an allocator that cannot satisfy a legitimate
+    // but oversized file is a `StateError`, never a process abort; the
+    // length is already bounded by the file's own size.
+    let mut cells: Vec<u32> = Vec::new();
+    cells
+        .try_reserve_exact(cells_len)
+        .map_err(|_| alloc_err(cells_len.saturating_mul(4), "cell array"))?;
     let mut buf = vec![0u8; CHUNK_CELLS * 4];
-    let mut filled = 0usize;
-    while filled < cells_len {
-        let take = (cells_len - filled).min(CHUNK_CELLS);
+    while cells.len() < cells_len {
+        let take = (cells_len - cells.len()).min(CHUNK_CELLS);
         let bytes = &mut buf[..take * 4];
         r.read_exact(bytes).map_err(io_err)?;
-        for (i, four) in bytes.chunks_exact(4).enumerate() {
-            cells[filled + i] = u32::from_le_bytes([four[0], four[1], four[2], four[3]]);
-        }
-        filled += take;
+        cells.extend(
+            bytes
+                .chunks_exact(4)
+                .map(|four| u32::from_le_bytes([four[0], four[1], four[2], four[3]])),
+        );
     }
 
     // The whole-file xxh3 covers every byte read so far. Read the stored
@@ -950,7 +1129,18 @@ pub fn load_with_journal_restore(
     // does nothing to reduce.
     let replay_started = Instant::now();
 
+    // The record checksum is unkeyed, so `num_items_after` is as
+    // attacker-chosen as the rest of the record; no store holds more items
+    // than slots.
+    let slots = u64::from(raw.setup.params.num_buckets) * u64::from(raw.setup.params.bucket_size);
+
     for rec in reader.by_ref() {
+        if rec.num_items_after > slots {
+            return Err(RestoreError::ApplyFailure(format!(
+                "block {} claims {} items but the base's geometry has only {slots} slots",
+                rec.delta.block, rec.num_items_after
+            )));
+        }
         apply_delta_in_place(&mut raw.cells, &raw.setup.params, &rec.delta)
             .map_err(RestoreError::ApplyFailure)?;
         for (j, seg_deltas) in rec.delta.per_segment.iter().enumerate() {
@@ -1475,65 +1665,132 @@ mod tests {
     /// above hand-assembles its own because it must also fake a 3-ary
     /// `SchemeKind` this crate's `Server` alias can no longer produce.)
     fn state_bytes_at(params: CuckooParams, codec: &ValueCodec) -> Vec<u8> {
-        use ikpir_common::backend::simple::{SimpleHint, SimpleServerParams};
-
         assert_eq!(
             codec.value_bits(),
             params.value_bits,
             "fixture: codec must match params"
         );
-        let arity = params.arity();
-        let lwe_dim = 4u32;
-        let reshape_row_width = 6u32;
-        let backend_params: Vec<SimpleServerParams> = (0..arity)
-            .map(|i| SimpleServerParams {
-                params: SimpleParams::new(
-                    lwe_dim,
-                    params.plaintext_bits,
-                    SimpleParams::DEFAULT_SIGMA,
-                    [i as u8; 16],
-                ),
-                n_rows: 10,
-                row_width: 3,
-                k: 2,
-                reshape_rows: 5,
-                reshape_row_width,
-            })
-            .collect();
-        let hints: Vec<SimpleHint> = (0..arity)
-            .map(|i| SimpleHint {
-                data: (0..lwe_dim * reshape_row_width)
-                    .map(|j| (i as u32) * 1_000 + j)
+        seal(codec, &Parts::consistent(params))
+    }
+
+    /// Every field a state file carries, so a test can break exactly one.
+    /// [`Parts::consistent`] derives the backend params from the geometry
+    /// the way `server_setup` does (`n_rows = num_buckets / arity`,
+    /// `row_width = bucket_size * cells_per_slot`, the reshape from
+    /// `try_reshape_dims`), so an unmodified fixture is accepted by the
+    /// loader and a modified one is rejected for the modification alone.
+    struct Parts {
+        params: CuckooParams,
+        backend: Vec<ikpir_common::backend::simple::SimpleServerParams>,
+        num_items: u64,
+        block: u64,
+    }
+
+    impl Parts {
+        fn consistent(params: CuckooParams) -> Self {
+            let arity = params.arity();
+            let n_rows = params.segment_size();
+            let row_width = params.bucket_size * params.cells_per_slot();
+            let (k, reshape_rows, reshape_row_width) =
+                risepir_proto::try_reshape_dims(n_rows, row_width).expect("fixture reshape");
+            let backend = (0..arity)
+                .map(|i| ikpir_common::backend::simple::SimpleServerParams {
+                    params: SimpleParams::new(
+                        4,
+                        params.plaintext_bits,
+                        SimpleParams::DEFAULT_SIGMA,
+                        [i as u8; 16],
+                    ),
+                    n_rows,
+                    row_width,
+                    k,
+                    reshape_rows,
+                    reshape_row_width,
+                })
+                .collect();
+            Self {
+                params,
+                backend,
+                num_items: 0,
+                block: 0,
+            }
+        }
+
+        fn cells_len(&self) -> u64 {
+            u64::from(self.params.num_buckets)
+                * u64::from(self.params.bucket_size)
+                * u64::from(self.params.cells_per_slot())
+        }
+    }
+
+    /// Serializes `parts` as a sealed (correct whole-file xxh3) state file.
+    /// The hints are sized `lwe_dim * reshape_row_width` from whatever the
+    /// backend params say — the one cross-field relation `decode_setup`
+    /// itself enforces — so a hostile backend param reaches the loader's
+    /// own checks instead of dying in the wire decoder.
+    fn seal(codec: &ValueCodec, parts: &Parts) -> Vec<u8> {
+        use ikpir_common::backend::simple::SimpleHint;
+
+        let hints: Vec<SimpleHint> = parts
+            .backend
+            .iter()
+            .enumerate()
+            .map(|(i, sp)| SimpleHint {
+                data: (0..u64::from(sp.params.lwe_dim) * u64::from(sp.reshape_row_width))
+                    .map(|j| (i as u32) * 1_000 + j as u32)
                     .collect(),
             })
             .collect();
         let setup_bytes = wire::encode_setup(&SetupBundle {
-            params,
-            backend_params,
+            params: parts.params,
+            backend_params: parts.backend.clone(),
             hints,
-            block: 0,
+            block: parts.block,
         });
-        let cells_len = params.num_buckets as usize
-            * params.bucket_size as usize
-            * params.cells_per_slot() as usize;
+        let mut bytes = header(codec, parts.num_items, &setup_bytes);
+        bytes.extend_from_slice(&parts.cells_len().to_le_bytes());
+        // Zero cells, then 8 placeholder bytes that `reseal` overwrites.
+        bytes.resize(bytes.len() + parts.cells_len() as usize * 4 + 8, 0);
+        reseal(&mut bytes);
+        bytes
+    }
 
+    /// Everything up to (not including) the `cells_len` field.
+    fn header(codec: &ValueCodec, num_items: u64, setup_bytes: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(MAGIC);
         bytes.push(1); // complete
         for w in [codec.key_tag_bits, codec.balance_bits, codec.checksum_bits] {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
-        bytes.extend_from_slice(&0u64.to_le_bytes()); // num_items
+        bytes.extend_from_slice(&num_items.to_le_bytes());
         bytes.extend_from_slice(&(setup_bytes.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&setup_bytes);
-        bytes.extend_from_slice(&(cells_len as u64).to_le_bytes());
-        for _ in 0..cells_len {
-            bytes.extend_from_slice(&0u32.to_le_bytes());
-        }
-        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-        hasher.update(&bytes);
-        bytes.extend_from_slice(&hasher.digest().to_le_bytes());
+        bytes.extend_from_slice(setup_bytes);
         bytes
+    }
+
+    /// Replaces the trailing 8 bytes with the xxh3 of everything before
+    /// them — what anyone who can write the file can do, the checksum being
+    /// unkeyed.
+    fn reseal(bytes: &mut Vec<u8>) {
+        bytes.truncate(bytes.len() - 8);
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        hasher.update(bytes);
+        bytes.extend_from_slice(&hasher.digest().to_le_bytes());
+    }
+
+    fn load_err(bytes: &[u8]) -> StateError {
+        match load_bytes(bytes, SimpleConfig::with_lwe_dim(256), &codec()) {
+            Err(e) => e,
+            Ok(_) => panic!("the file must not load"),
+        }
+    }
+
+    fn corrupt_msg(bytes: &[u8]) -> String {
+        match load_err(bytes) {
+            StateError::Corrupt(m) => m,
+            other => panic!("must be a Corrupt rejection, got {other}"),
+        }
     }
 
     /// [`CuckooParams`] for the geometry *this binary* builds at
@@ -1662,5 +1919,269 @@ mod tests {
             Err(StateError::Io(msg)) => panic!("must be rejected as Corrupt, not Io: {msg}"),
             Ok(_) => panic!("a state file from a different plaintext_bits lineage must not load"),
         }
+    }
+
+    // ── #78: the loader bounds every in-file count and cross-checks params ──
+
+    fn parts_at(num_buckets: u32) -> Parts {
+        Parts::consistent(deployed_params_at(num_buckets, &codec()))
+    }
+
+    /// Positive control for everything below: without it a loader that
+    /// rejected every file would pass every rejection test.
+    #[test]
+    fn consistent_fixture_loads_at_several_sizes() {
+        for num_buckets in [4u32, 64, 128, 1024, 4096] {
+            let mut parts = parts_at(num_buckets);
+            parts.num_items = u64::from(num_buckets); // well under the slot count
+            parts.block = 17;
+            let bytes = seal(&codec(), &parts);
+            let loaded = load_bytes(&bytes, SimpleConfig::with_lwe_dim(256), &codec())
+                .unwrap_or_else(|e| panic!("num_buckets {num_buckets} must load: {e}"));
+            assert_eq!(loaded.server.num_items(), u64::from(num_buckets));
+            assert_eq!(loaded.server.setup().block, 17);
+        }
+    }
+
+    /// `num_items` equal to the slot count is the legal maximum.
+    #[test]
+    fn num_items_equal_to_slot_count_loads() {
+        let mut parts = parts_at(128);
+        parts.num_items = 128 * u64::from(parts.params.bucket_size);
+        let bytes = seal(&codec(), &parts);
+        assert!(load_bytes(&bytes, SimpleConfig::with_lwe_dim(256), &codec()).is_ok());
+    }
+
+    /// The cells section must be exactly what is left of the file: a file
+    /// that ends early, runs long, or claims a length that overflows is a
+    /// `Corrupt` naming the tail, decided before the cell array is sized.
+    #[test]
+    fn cells_len_not_matching_remaining_bytes_is_rejected() {
+        let good = seal(&codec(), &parts_at(128));
+        assert!(load_bytes(&good, SimpleConfig::with_lwe_dim(256), &codec()).is_ok());
+
+        // Four cells short, `cells_len` intact.
+        let mut short = good.clone();
+        short.drain(short.len() - 8 - 16..short.len() - 8);
+        reseal(&mut short);
+        let m = corrupt_msg(&short);
+        assert!(m.contains("implies a tail"), "{m}");
+
+        // Four bytes of trailing junk after the checksum.
+        let mut long = good.clone();
+        long.extend_from_slice(&[0u8; 4]);
+        let m = corrupt_msg(&long);
+        assert!(m.contains("implies a tail"), "{m}");
+
+        // `cells_len` so large that `cells_len * 4` overflows u64.
+        let parts = parts_at(128);
+        let setup_len =
+            u64::from_le_bytes(good[5 + 1 + 12 + 8..5 + 1 + 12 + 16].try_into().unwrap());
+        let off = 5 + 1 + 12 + 16 + setup_len as usize;
+        assert_eq!(
+            u64::from_le_bytes(good[off..off + 8].try_into().unwrap()),
+            parts.cells_len()
+        );
+        let mut huge = good.clone();
+        huge[off..off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        reseal(&mut huge);
+        let m = corrupt_msg(&huge);
+        assert!(m.contains("implies a tail"), "{m}");
+    }
+
+    /// A setup length that fits the file but leaves no room for the
+    /// `cells_len` field and checksum is refused on the remaining-bytes
+    /// bound, not the total.
+    #[test]
+    fn setup_len_is_bounded_by_the_remaining_bytes() {
+        let good = seal(&codec(), &parts_at(128));
+        let off = 5 + 1 + 12 + 8;
+        let mut bad = good.clone();
+        // Claims every byte after the length field, i.e. more than the 16
+        // that must stay for `cells_len` and the checksum.
+        let claim = (good.len() - off - 8) as u64;
+        bad[off..off + 8].copy_from_slice(&claim.to_le_bytes());
+        let m = corrupt_msg(&bad);
+        assert!(m.contains("exceeds the file's remaining size"), "{m}");
+    }
+
+    /// Every backend parameter that the geometry determines is checked
+    /// against the geometry. Each case is otherwise a perfectly valid,
+    /// correctly checksummed file.
+    #[test]
+    fn hostile_backend_params_are_rejected_by_field() {
+        type Mutation = fn(&mut ikpir_common::backend::simple::SimpleServerParams);
+        let cases: [(&str, Mutation); 7] = [
+            ("n_rows", |sp| sp.n_rows += 1),
+            ("row_width", |sp| sp.row_width += 1),
+            ("k", |sp| sp.k += 1),
+            ("reshape_rows", |sp| sp.reshape_rows += 1),
+            ("reshape_row_width", |sp| sp.reshape_row_width += 1),
+            ("plaintext_bits", |sp| {
+                sp.params = SimpleParams::new(
+                    sp.params.lwe_dim,
+                    sp.params.plaintext_bits - 1,
+                    SimpleParams::DEFAULT_SIGMA,
+                    sp.params.seed,
+                )
+            }),
+            ("lwe_dim", |sp| {
+                sp.params = SimpleParams::new(
+                    MAX_LWE_DIM + 1,
+                    sp.params.plaintext_bits,
+                    SimpleParams::DEFAULT_SIGMA,
+                    sp.params.seed,
+                )
+            }),
+        ];
+        for segment in 0..2 {
+            for (field, mutate) in cases {
+                let mut parts = parts_at(128);
+                mutate(&mut parts.backend[segment]);
+                let m = corrupt_msg(&seal(&codec(), &parts));
+                assert!(
+                    m.contains(field) && m.contains(&format!("segment {segment}")),
+                    "segment {segment}, {field}: {m}"
+                );
+            }
+        }
+    }
+
+    /// The attack the cross-check exists for: a valid-looking small file
+    /// whose setup section asks for an `R x lwe_dim` matrix of 2^27 cells
+    /// (512 MiB) with a zero-length hint. Must be a `Corrupt` before
+    /// `Server::from_parts` is reached (`tests/state_alloc.rs` proves the
+    /// allocation side of this).
+    #[test]
+    fn huge_reshape_and_lwe_dim_are_rejected_before_expanding_a() {
+        let mut parts = parts_at(128);
+        for sp in &mut parts.backend {
+            sp.params = SimpleParams::new(
+                1 << 14,
+                sp.params.plaintext_bits,
+                SimpleParams::DEFAULT_SIGMA,
+                sp.params.seed,
+            );
+            sp.reshape_rows = 1 << 13;
+            sp.reshape_row_width = 0; // a zero-length hint satisfies decode_setup
+        }
+        let m = corrupt_msg(&seal(&codec(), &parts));
+        assert!(m.contains("backend params"), "{m}");
+    }
+
+    /// `value_bits` in the setup section must be the codec's: an 8-bit
+    /// difference used to reach an `assert_eq!` in `Server::from_parts`
+    /// (a panic), a 1-bit one passed and changed `cells_per_slot`.
+    #[test]
+    fn value_bits_mismatch_in_params_is_rejected_not_panicked() {
+        for delta in [1u32, 8] {
+            let mut parts = parts_at(128);
+            parts.params.value_bits += delta;
+            let m = corrupt_msg(&seal(&codec(), &parts));
+            assert!(m.contains("value_bits"), "delta {delta}: {m}");
+        }
+    }
+
+    #[test]
+    fn num_items_above_slot_count_is_rejected() {
+        let mut parts = parts_at(128);
+        parts.num_items = 128 * u64::from(parts.params.bucket_size) + 1;
+        let m = corrupt_msg(&seal(&codec(), &parts));
+        assert!(m.contains("only") && m.contains("slots"), "{m}");
+        parts.num_items = u64::MAX;
+        assert!(corrupt_msg(&seal(&codec(), &parts)).contains("slots"));
+    }
+
+    /// `from_cells` also requires a power of two, but only after the whole
+    /// cell array has been read; the loader says so before the cells.
+    #[test]
+    fn non_power_of_two_num_buckets_is_rejected_before_cells() {
+        for num_buckets in [6u32, 96] {
+            let geom = Geometry::for_num_buckets(
+                num_buckets,
+                STORE_ARITY as u32,
+                crate::mainnet::BUCKET_SIZE,
+                crate::mainnet::FINGERPRINT_BITS,
+                &codec(),
+                Backend::Simple,
+            );
+            let Ok(geom) = geom else { continue };
+            let params = CuckooParams {
+                scheme_kind: segmented_cuckoo::SchemeKind::Segmented2ary,
+                num_buckets,
+                bucket_size: geom.bucket_size,
+                fingerprint_bits: geom.fingerprint_bits,
+                value_bits: geom.value_bits,
+                plaintext_bits: geom.plaintext_bits,
+            };
+            let m = corrupt_msg(&seal(&codec(), &Parts::consistent(params)));
+            assert!(m.contains("power of two"), "num_buckets {num_buckets}: {m}");
+        }
+    }
+
+    /// The local re-derivation is only as good as its agreement with what
+    /// the pinned primitive's `server_setup` actually produces. A real
+    /// server's setup must pass `check_backend_params` and equal the
+    /// re-derived reshape field by field, at several geometries, so drift
+    /// in a future IKPIR tag fails here instead of rejecting a good file
+    /// at startup.
+    #[test]
+    fn reshape_rederivation_matches_server_setup() {
+        for num_buckets in [4u32, 64, 256, 4096, 1 << 14] {
+            let codec = codec();
+            let params = deployed_params_at(num_buckets, &codec);
+            let store = Segmented2aryCuckooKVStore::new(
+                num_buckets,
+                params.bucket_size,
+                params.fingerprint_bits,
+                params.value_bits,
+                params.plaintext_bits,
+            )
+            .unwrap();
+            let server = Server::new(store, SimpleConfig::with_lwe_dim(32), codec, 0);
+            let setup = server.setup();
+            check_backend_params(&setup.params, &setup.backend_params)
+                .unwrap_or_else(|e| panic!("num_buckets {num_buckets}: real setup rejected: {e}"));
+            let row_width = params.bucket_size * params.cells_per_slot();
+            let expected = risepir_proto::try_reshape_dims(num_buckets / 2, row_width).unwrap();
+            for sp in &setup.backend_params {
+                assert_eq!(sp.n_rows, num_buckets / 2);
+                assert_eq!(sp.row_width, row_width);
+                assert_eq!((sp.k, sp.reshape_rows, sp.reshape_row_width), expected);
+            }
+        }
+    }
+
+    /// The live deployment's shape, computed arithmetically (no 24 GB
+    /// allocation): 2^26 buckets at the deployed codec, `row_width` 88,
+    /// `(k, R, C) = (617, 54_384, 54_296)`, `lwe_dim` 1275. The structural
+    /// checks must accept it.
+    #[test]
+    fn deployed_shape_passes_the_backend_param_check() {
+        let codec = ValueCodec {
+            key_tag_bits: 32,
+            balance_bits: 96,
+            checksum_bits: 16,
+        };
+        let params = deployed_params_at(1 << 26, &codec);
+        assert_eq!(params.bucket_size * params.cells_per_slot(), 88);
+        let backend: Vec<_> = (0..2)
+            .map(|i| ikpir_common::backend::simple::SimpleServerParams {
+                params: SimpleParams::new(
+                    1275,
+                    params.plaintext_bits,
+                    SimpleParams::DEFAULT_SIGMA,
+                    [i as u8; 16],
+                ),
+                n_rows: 1 << 25,
+                row_width: 88,
+                k: 617,
+                reshape_rows: 54_384,
+                reshape_row_width: 54_296,
+            })
+            .collect();
+        check_geometry_lineage(&params, &codec).unwrap();
+        check_store_params(&params, &codec, 207_700_000).unwrap();
+        check_backend_params(&params, &backend).unwrap();
     }
 }

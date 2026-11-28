@@ -266,6 +266,15 @@ impl<R: Read> JournalReader<R> {
             ));
         }
 
+        // The header checksum is unkeyed, so `base_block` is attacker-chosen:
+        // `u64::MAX` would overflow the continuity seed below (a panic in
+        // debug builds, a wrap to 0 and a later `0 - 1` in release).
+        let expected_block = base_block.checked_add(1).ok_or_else(|| {
+            JournalError::Corrupt(format!(
+                "header base_block {base_block} leaves no next block height"
+            ))
+        })?;
+
         let header = JournalHeader {
             base_digest,
             base_block,
@@ -276,7 +285,7 @@ impl<R: Read> JournalReader<R> {
             arity,
             remaining: total_len - HEADER_LEN,
             consumed: HEADER_LEN,
-            expected_block: base_block + 1,
+            expected_block,
             done: false,
             stop: None,
         };
@@ -402,8 +411,14 @@ impl<R: Read> JournalReader<R> {
             ));
         }
 
+        let Some(next_block) = self.expected_block.checked_add(1) else {
+            return Err((
+                format!("block height {} leaves no next height", self.expected_block),
+                self.consumed,
+            ));
+        };
         self.consumed += 4 + 8 + u64::from(len) + 8;
-        self.expected_block += 1;
+        self.expected_block = next_block;
         Ok(Some(ScanRecord {
             delta,
             num_items_after,
@@ -533,6 +548,13 @@ impl JournalWriter {
         base_block: u64,
         plaintext_bits: u32,
     ) -> Result<Self, JournalError> {
+        // A header at `u64::MAX` could never be read back (the reader needs
+        // `base_block + 1`) nor appended to.
+        if base_block == u64::MAX {
+            return Err(JournalError::Corrupt(
+                "refusing to start a journal at base_block u64::MAX".to_string(),
+            ));
+        }
         let tmp = tmp_sibling(path);
         {
             let file = File::create(&tmp).map_err(io_err)?;
@@ -751,6 +773,43 @@ mod tests {
             Err(JournalError::Corrupt(msg)) => assert!(msg.contains("checksum")),
             other => panic!("expected a Corrupt(checksum) rejection, got {other:?}"),
         }
+    }
+
+    /// Hand-builds a header with a *valid* checksum (it is unkeyed, so
+    /// anyone who can write the file can) at `base_block = u64::MAX`:
+    /// `open` must refuse it cleanly — `base_block + 1` used to overflow
+    /// (a panic in debug and fuzz builds, a wrap to 0 in release) — and
+    /// the writer must not produce one.
+    #[test]
+    fn base_block_u64_max_is_a_clean_corrupt_not_an_overflow() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&7u64.to_le_bytes());
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        hasher.update(&bytes);
+        bytes.extend_from_slice(&hasher.digest().to_le_bytes());
+        let len = bytes.len() as u64;
+        match JournalReader::open(Cursor::new(bytes), len, PB, ARITY) {
+            Err(JournalError::Corrupt(msg)) => assert!(msg.contains("base_block"), "{msg}"),
+            Err(other) => panic!("expected Corrupt, got {other}"),
+            Ok(_) => panic!("a header at base_block u64::MAX must not open"),
+        }
+
+        // One below the maximum is the last legal base.
+        let path = tmp("basemax.journal");
+        JournalWriter::create(&path, 7, u64::MAX - 1, PB).unwrap();
+        let (header, reader) = open_scan(&path);
+        assert_eq!(header.base_block, u64::MAX - 1);
+        assert_eq!(reader.last_valid_height(), u64::MAX - 1);
+        std::fs::remove_file(&path).unwrap();
+
+        let path = tmp("basemax-refused.journal");
+        assert!(matches!(
+            JournalWriter::create(&path, 7, u64::MAX, PB),
+            Err(JournalError::Corrupt(_))
+        ));
+        assert!(!path.exists());
     }
 
     /// Matching `base_digest` against the currently loaded base is the

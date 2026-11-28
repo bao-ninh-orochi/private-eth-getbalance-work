@@ -6,13 +6,17 @@
 //! risepir-rpc mainnet [--snapshot <csv[.gz]>]... [--snapshot-block <N>] [--snapshot-accounts <N>]
 //!                     [--snapshot-rewind <N>] [--snapshot-audit-samples <N>]
 //!                     [--hard-refresh <file>] [--refresh-url <url>]...
-//!                     [--state <file>] [--save-interval <secs>] [--partial] [--partial-capacity <N>]
+//!                     [--state <file>] [--state-key-file <path>] [--save-interval <secs>]
+//!                     [--partial] [--partial-capacity <N>]
 //!                     [--feed-url <url>]... [--confirm-url <url>]
 //!                     [--rpc-port <u16>] [--pir-port <u16>] [--proxy-upstream <url>]
 //!                     [--allow-host <name>]... [--allow-origin <origin>]...
 //!                     [--prefetch <k>]
 //!                     [--reconcile-every <blocks>] [--reconcile-samples <N>] [--lwe-dim <N>]
 //!                     [--web <dir>]
+//! risepir-rpc time-setup --state <file> [--state-key-file <path>] [--out <json-path>]
+//! risepir-rpc state-sign   --state <file> --state-key-file <path>
+//! risepir-rpc state-verify --state <file> --state-key-file <path> [--journal]
 //! risepir-rpc probe   --pir-url <url> --queries-csv <path> --blocks-csv <path>
 //!                     [--confirm-url <url>] [--no-confirm] [--resolve <host:port:ip>]...
 //!                     [--addresses-file <path>] [--batch-size <n>] [--batches <k>]
@@ -39,6 +43,7 @@ use risepir_rpc::front::{self, FrontConfig};
 use risepir_rpc::logln;
 use risepir_rpc::mainnet::{self, MainnetConfig};
 use risepir_rpc::probe::{self, ProbeConfig, ResolveOverride};
+use risepir_rpc::state_mac::StateKey;
 
 #[tokio::main]
 async fn main() {
@@ -49,8 +54,14 @@ async fn main() {
         Some("client") => run_client(parse_client(&args[2..])).await,
         Some("time-setup") => {
             let cfg = parse_time_setup(&args[2..]);
-            std::process::exit(risepir_rpc::time_setup::run(&cfg.state, cfg.out.as_deref()));
+            std::process::exit(risepir_rpc::time_setup::run(
+                &cfg.state,
+                cfg.out.as_deref(),
+                cfg.key.as_ref(),
+            ));
         }
+        Some("state-sign") => std::process::exit(run_state_sign(&args[2..])),
+        Some("state-verify") => std::process::exit(run_state_verify(&args[2..])),
         Some("probe") => run_probe(parse_probe(&args[2..])).await,
         Some("--help" | "-h") => {
             print_usage();
@@ -113,6 +124,20 @@ async fn run_mock(cfg: DemoConfig) {
 async fn run_mainnet(cfg: MainnetConfig) {
     if let Some(url) = &cfg.proxy_upstream {
         print_proxy_warning(url);
+    }
+    if let Some(key) = &cfg.state_key {
+        if cfg.state.is_none() {
+            eprintln!(
+                "risepir-rpc mainnet: warning: --state-key-file given without --state: there is no \
+                 state file to authenticate, so the key is unused"
+            );
+        } else {
+            logln!(
+                "risepir-rpc mainnet: state authentication ON (key_id {}): the state file, journal \
+                 and quarantine sidecar must verify under it (ADR-0069)",
+                key.key_id().iter().map(|b| format!("{b:02x}")).collect::<String>()
+            );
+        }
     }
     let state_path = cfg.state.clone();
     let save_interval = cfg.save_interval_secs;
@@ -470,6 +495,7 @@ fn parse_mainnet(args: &[String]) -> MainnetConfig {
     // `--refresh-url` (ADR-0040) follows the identical replace-then-append
     // convention as `--feed-url` above, for the identical reason.
     let mut refresh_url_seen = false;
+    let mut state_key_file: Option<std::path::PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -500,6 +526,9 @@ fn parse_mainnet(args: &[String]) -> MainnetConfig {
                 cfg.refresh_urls.push(url);
             }
             "--state" => cfg.state = Some(next_value(args, &mut i, "--state").into()),
+            "--state-key-file" => {
+                state_key_file = Some(next_value(args, &mut i, "--state-key-file").into())
+            }
             "--save-interval" => {
                 cfg.save_interval_secs = parse_next(args, &mut i, "--save-interval");
                 save_interval_explicit = true;
@@ -607,6 +636,7 @@ fn parse_mainnet(args: &[String]) -> MainnetConfig {
     // appeared before or after --save-interval, in either order, with
     // identical results either way. An explicit --save-interval always
     // wins over the default, whichever way --journal-restore ended up.
+    cfg.state_key = resolve_state_key(state_key_file);
     cfg.save_interval_explicit = save_interval_explicit;
     if !save_interval_explicit {
         cfg.save_interval_secs = if cfg.journal_restore { 21_600 } else { 1_800 };
@@ -618,16 +648,142 @@ fn parse_mainnet(args: &[String]) -> MainnetConfig {
 struct TimeSetupConfig {
     state: std::path::PathBuf,
     out: Option<std::path::PathBuf>,
+    key: Option<StateKey>,
+}
+
+/// The environment variable that names the state key file when
+/// `--state-key-file` is not given (ADR-0069). The key itself is never taken
+/// from the command line or the environment: argv shows up in `ps` and shell
+/// history, so only a *path* can be passed.
+const STATE_KEY_ENV: &str = "RISEPIR_STATE_KEY_FILE";
+
+/// Loads the state key named by `flag`, else by [`STATE_KEY_ENV`] (an empty
+/// value counts as unset), or exits with a usage error: a key file that is
+/// unreadable, the wrong length or group/world-accessible is never ignored,
+/// since ignoring it would silently run unauthenticated.
+fn resolve_state_key(flag: Option<std::path::PathBuf>) -> Option<StateKey> {
+    let path = flag.or_else(|| {
+        std::env::var_os(STATE_KEY_ENV)
+            .filter(|v| !v.is_empty())
+            .map(Into::into)
+    })?;
+    match StateKey::from_file(&path) {
+        Ok(k) => Some(k),
+        Err(e) => {
+            eprintln!("risepir-rpc: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// `state-sign` / `state-verify` flags: `--state`, the key file (also
+/// accepted as `--key-file`), and for verify `--journal`.
+fn parse_state_tool(
+    name: &str,
+    args: &[String],
+    allow_journal: bool,
+) -> (std::path::PathBuf, StateKey, bool) {
+    let mut state = None;
+    let mut key_file = None;
+    let mut journal = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" => state = Some(next_value(args, &mut i, "--state").into()),
+            "--state-key-file" | "--key-file" => {
+                key_file = Some(next_value(args, &mut i, "--state-key-file").into())
+            }
+            "--journal" if allow_journal => {
+                journal = true;
+                i += 1;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                std::process::exit(0);
+            }
+            other => unknown(other),
+        }
+    }
+    let Some(state) = state else {
+        eprintln!("risepir-rpc {name}: --state <file> is required");
+        std::process::exit(2);
+    };
+    let Some(key) = resolve_state_key(key_file) else {
+        eprintln!(
+            "risepir-rpc {name}: a key file is required (--state-key-file <path> or ${STATE_KEY_ENV})"
+        );
+        std::process::exit(2);
+    };
+    (state, key, journal)
+}
+
+fn run_state_sign(args: &[String]) -> i32 {
+    let (state, key, _) = parse_state_tool("state-sign", args, false);
+    match risepir_rpc::state_mac::sign_all(&key, &state) {
+        Ok(r) => {
+            println!(
+                "signed {}: {} bytes, xxh3 {:016x}, HMAC {}; quarantine sidecar authenticated ({} \
+                 key(s))",
+                state.display(),
+                r.entry.len,
+                r.entry.xxh3,
+                r.entry
+                    .mac
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                r.quarantined
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("risepir-rpc state-sign: fatal: {e}");
+            1
+        }
+    }
+}
+
+fn run_state_verify(args: &[String]) -> i32 {
+    let (state, key, journal) = parse_state_tool("state-verify", args, true);
+    match risepir_rpc::state_mac::verify_all(&key, &state, journal) {
+        Ok(r) => {
+            println!(
+                "OK {}: {} bytes, xxh3 {:016x}, HMAC verified; quarantine sidecar verified ({} \
+                 key(s))",
+                state.display(),
+                r.entry.len,
+                r.entry.xxh3,
+                r.quarantined
+            );
+            if let Some(j) = r.journal {
+                println!(
+                    "OK journal: {} record(s) from block {}, every tag verified, bound to this state file",
+                    j.records, j.base_block
+                );
+            } else if journal {
+                println!("journal: none present");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("risepir-rpc state-verify: FAILED: {e}");
+            1
+        }
+    }
 }
 
 fn parse_time_setup(args: &[String]) -> TimeSetupConfig {
     let mut state = None;
     let mut out = None;
+    let mut key_file = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--state" => state = Some(next_value(args, &mut i, "--state").into()),
             "--out" => out = Some(next_value(args, &mut i, "--out").into()),
+            "--state-key-file" => {
+                key_file = Some(next_value(args, &mut i, "--state-key-file").into())
+            }
             "--help" | "-h" => {
                 print_usage();
                 std::process::exit(0);
@@ -640,7 +796,11 @@ fn parse_time_setup(args: &[String]) -> TimeSetupConfig {
         print_usage();
         std::process::exit(2);
     };
-    TimeSetupConfig { state, out }
+    TimeSetupConfig {
+        state,
+        out,
+        key: resolve_state_key(key_file),
+    }
 }
 
 /// Reads and parses the value following flag `name`, advancing past both.
@@ -683,7 +843,9 @@ fn print_usage() {
     eprintln!("  risepir-rpc mainnet [--snapshot <csv[.gz]>]... [--snapshot-block <N>] [--snapshot-accounts <N>]");
     eprintln!("                      [--snapshot-rewind <N>] [--snapshot-audit-samples <N>]");
     eprintln!("                      [--hard-refresh <file>] [--refresh-url <url>]...");
-    eprintln!("                      [--state <file>] [--save-interval <secs>]");
+    eprintln!(
+        "                      [--state <file>] [--state-key-file <path>] [--save-interval <secs>]"
+    );
     eprintln!("                      [--journal-restore] [--no-journal-restore]");
     eprintln!("                      [--partial] [--partial-capacity <N>]");
     eprintln!("                      [--feed-url <url>]... [--confirm-url <url>]");
@@ -697,7 +859,11 @@ fn print_usage() {
     );
     eprintln!("                      [--chain-id <u64>] [--proxy-upstream <url>]");
     eprintln!("                      [--allow-host <name>]... [--allow-origin <origin>]...");
-    eprintln!("  risepir-rpc time-setup --state <file> [--out <json-path>]");
+    eprintln!(
+        "  risepir-rpc time-setup --state <file> [--state-key-file <path>] [--out <json-path>]"
+    );
+    eprintln!("  risepir-rpc state-sign   --state <file> --state-key-file <path>");
+    eprintln!("  risepir-rpc state-verify --state <file> --state-key-file <path> [--journal]");
     eprintln!("  risepir-rpc probe   --pir-url <url> --queries-csv <path> --blocks-csv <path>");
     eprintln!(
         "                      [--confirm-url <url>] [--no-confirm] [--resolve <host:port:ip>]..."
@@ -712,6 +878,19 @@ fn print_usage() {
     eprintln!(
         "mainnet needs one data source: --snapshot (+ --snapshot-block), --state, or --partial."
     );
+    eprintln!(
+        "--state-key-file (or ${STATE_KEY_ENV}) names a file of 64 hex characters, mode 0400/0600:"
+    );
+    eprintln!(
+        "state, journal and quarantine sidecar are then authenticated by HMAC-SHA256 (ADR-0069);"
+    );
+    eprintln!(
+        "a file without a valid tag is refused. The key is never accepted on the command line."
+    );
+    eprintln!(
+        "state-sign authenticates an existing set once (server stopped); state-verify checks a"
+    );
+    eprintln!("transferred set before starting.");
     eprintln!(
         "--state also always writes a <state>.journal delta sidecar once a first full save exists"
     );

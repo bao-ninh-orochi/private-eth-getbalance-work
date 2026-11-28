@@ -624,7 +624,11 @@ checksum-correct inputs themselves, with no bypass in production code:
   parsed as `base_digest`, a `base_block` selector and records
   (`num_items_after`, length, payload), then built with the writer's own
   encoders (`journal::encode_header` / `encode_record`), so both checksums are
-  right and the payload bytes reach the delta decoder.
+  right and the payload bytes reach the delta decoder. Bit 1 of the mode byte
+  selects the **keyed** reader (`RPJL2`, ADR-0069) under a fixed key, with the
+  keyed encoders in framed mode (raw keyed input never passes the header tag,
+  which shows the reader refuses what it cannot verify). `journal_replay` stays
+  unkeyed: past the reader, replay is the same code.
 - `journal_replay`: loads a fixed tiny real state (4 buckets, `lwe_dim = 4`),
   frames a matching journal whose records are *structured deltas* drawn from the
   input (rows, offsets and deltas are reduced modulo one past the legal maximum,

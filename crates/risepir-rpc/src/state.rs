@@ -40,6 +40,15 @@
 //! check can see. The format version carries that lineage now: see the
 //! magic match in `parse_raw`.
 //!
+//! # Authentication (ADR-0069)
+//!
+//! The trailing xxh3 is unkeyed: it catches a disk, not a forger (whoever can
+//! write the file recomputes it). With a [`StateKey`] the same streaming pass
+//! also computes an HMAC-SHA256 over every byte, which `load_raw` checks
+//! against the detached sidecar `<path>.mac` ([`crate::state_mac`]) before a
+//! single parsed value is used. The `RPST3` bytes are identical with or
+//! without a key. The full policy matrix is on `load_raw` (and in ADR-0069).
+//!
 //! # Scale note
 //!
 //! At mainnet-complete scale the cells section is ~10 GB; save/load are
@@ -58,6 +67,7 @@ use risepir_server::{RisePirServer, SetupBundle};
 use segmented_cuckoo::{CuckooParams, Segmented2aryCuckooKVStore, Segmented2aryScheme};
 
 use crate::journal::{self, JournalReader, ScanStop};
+use crate::state_mac::{self, StateKey};
 
 const MAGIC_V1: &[u8; 5] = b"RPST1";
 /// Superseded by [`MAGIC`] when the pinned primitive's item hash changed
@@ -119,6 +129,12 @@ pub enum StateError {
     /// failed a consistency check (codec mismatch, cell-count mismatch,
     /// store reconstruction rejection).
     Corrupt(String),
+    /// A key is configured (`--state-key-file`, ADR-0069) and the file is
+    /// not authenticated by it: no MAC sidecar, a sidecar written with
+    /// another key, or an HMAC that does not match. Never downgraded to a
+    /// warning — an attacker who can edit the file can also delete the
+    /// sidecar.
+    Auth(String),
 }
 
 impl std::fmt::Display for StateError {
@@ -126,6 +142,7 @@ impl std::fmt::Display for StateError {
         match self {
             Self::Io(m) => write!(f, "state file I/O: {m}"),
             Self::Corrupt(m) => write!(f, "state file rejected: {m}"),
+            Self::Auth(m) => write!(f, "state file authentication failed: {m}"),
         }
     }
 }
@@ -144,6 +161,9 @@ fn io_err(e: impl std::fmt::Display) -> StateError {
 struct HashingWriter<W: Write> {
     inner: W,
     hasher: xxhash_rust::xxh3::Xxh3,
+    /// The keyed MAC (ADR-0069), fed the same bytes in the same pass when a
+    /// key is configured.
+    mac: Option<ring::hmac::Context>,
     written: u64,
 }
 
@@ -151,6 +171,9 @@ impl<W: Write> Write for HashingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.inner.write(buf)?;
         self.hasher.update(&buf[..n]);
+        if let Some(m) = self.mac.as_mut() {
+            m.update(&buf[..n]);
+        }
         self.written += n as u64;
         Ok(n)
     }
@@ -166,6 +189,9 @@ impl<W: Write> Write for HashingWriter<W> {
 struct HashingReader<R: Read> {
     inner: R,
     hasher: xxhash_rust::xxh3::Xxh3,
+    /// The keyed MAC (ADR-0069), fed every byte — the trailing digest
+    /// included — in the same pass when a key is configured.
+    mac: Option<ring::hmac::Context>,
     /// Bytes consumed so far, hashed or not — what [`parse_raw`] subtracts
     /// from the file's real length to bound every in-file size field by
     /// the bytes that are actually left.
@@ -175,6 +201,9 @@ struct HashingReader<R: Read> {
 impl<R: Read> HashingReader<R> {
     fn read_unhashed(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
         self.inner.read_exact(buf)?;
+        if let Some(m) = self.mac.as_mut() {
+            m.update(buf);
+        }
         self.consumed += buf.len() as u64;
         Ok(())
     }
@@ -189,6 +218,9 @@ impl<R: Read> Read for HashingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.hasher.update(&buf[..n]);
+        if let Some(m) = self.mac.as_mut() {
+            m.update(&buf[..n]);
+        }
         self.consumed += n as u64;
         Ok(n)
     }
@@ -207,25 +239,36 @@ pub struct SaveReport {
     /// streaming the write — identical to what a subsequent [`load`]
     /// would verify.
     pub digest: u64,
+    /// The HMAC-SHA256 over the whole file, computed in the same pass, when
+    /// a key was supplied (ADR-0069); `None` without one.
+    pub mac: Option<[u8; 32]>,
 }
 
 /// Serialize `server` (+ the completeness marker) to `path`, atomically
 /// (`<path>.tmp` + rename, with the data fsynced *before* the rename so a
 /// power cut cannot replace the previous good file with one whose bytes
-/// never reached the disk). Always writes the current (`RPST2`,
+/// never reached the disk). Always writes the current (`RPST3`,
 /// checksummed) format.
+///
+/// With a `key` (ADR-0069) the HMAC is computed in this same streamed pass,
+/// and `<path>.mac` is installed **before** the state file is renamed into
+/// place: it lists the new file and the one currently on disk, so a crash
+/// between the two renames leaves a state file the sidecar still vouches for.
+/// The `RPST3` bytes are identical with or without a key.
 pub fn save(
     server: &Server,
     codec: &ValueCodec,
     complete: bool,
     path: &Path,
+    key: Option<&StateKey>,
 ) -> Result<SaveReport, StateError> {
     let tmp = path.with_extension("tmp");
-    let (total, digest) = {
+    let (total, digest, mac) = {
         let file = File::create(&tmp).map_err(io_err)?;
         let mut w = HashingWriter {
             inner: BufWriter::new(file),
             hasher: xxhash_rust::xxh3::Xxh3::new(),
+            mac: key.map(StateKey::state_context),
             written: 0,
         };
 
@@ -261,6 +304,11 @@ pub fn save(
         // inner writer (it must not fold into itself).
         let digest = w.hasher.digest();
         w.inner.write_all(&digest.to_le_bytes()).map_err(io_err)?;
+        // ... but the MAC covers the digest bytes too.
+        let mac = w.mac.take().map(|mut ctx| {
+            ctx.update(&digest.to_le_bytes());
+            state_mac::finish(ctx)
+        });
         // Flush + fsync before the rename: rename is the commit point, and
         // committing data the disk has not durably accepted would let a
         // power cut destroy the *previous* good state file too. (A plain
@@ -270,13 +318,32 @@ pub fn save(
         // lottery ticket.)
         let file = w.inner.into_inner().map_err(io_err)?;
         file.sync_all().map_err(io_err)?;
-        (w.written + 8, digest)
+        (w.written + 8, digest, mac)
     };
+    if let (Some(key), Some(mac)) = (key, mac) {
+        // The sidecar first (module docs of `state_mac`): a crash after this
+        // rename and before the state rename leaves the old state file, which
+        // the sidecar still lists.
+        let sidecar_path = state_mac::sidecar_path_for(path);
+        let sidecar = state_mac::sidecar_for_save(
+            key,
+            path,
+            &sidecar_path,
+            state_mac::MacEntry {
+                xxh3: digest,
+                len: total,
+                mac,
+            },
+        );
+        state_mac::write_sidecar(&sidecar_path, &sidecar)
+            .map_err(|e| StateError::Io(format!("writing {}: {e}", sidecar_path.display())))?;
+    }
     std::fs::rename(&tmp, path).map_err(io_err)?;
     fsync_parent_dir(path);
     Ok(SaveReport {
         bytes: total,
         digest,
+        mac,
     })
 }
 
@@ -337,9 +404,18 @@ pub fn acquire_state_path(path: &Path) -> Result<File, StateError> {
     // overwrite the state file with a few lines of text), `.halted` (the
     // integrity-halt marker, ADR-0054, would overwrite it with a JSON
     // line), `.quarantine` (the quarantine sidecar, ADR-0056, would
-    // overwrite it with a short binary list). One check covers the whole
-    // family.
-    for reserved in ["journal", "tmp", "lock", "audit", "halted", "quarantine"] {
+    // overwrite it with a short binary list), `.mac` (the keyed-MAC sidecar,
+    // ADR-0069, would overwrite it with a few lines of text). One check
+    // covers the whole family.
+    for reserved in [
+        "journal",
+        "tmp",
+        "lock",
+        "audit",
+        "halted",
+        "quarantine",
+        "mac",
+    ] {
         if path.extension().and_then(|e| e.to_str()) == Some(reserved) {
             return Err(StateError::Io(format!(
                 "--state {} ends in .{reserved}, which this server derives as a sibling file's \
@@ -379,6 +455,11 @@ pub struct RawState {
     pub num_items: u64,
     pub complete: bool,
     pub digest: u64,
+    /// The file's total length, as read.
+    pub file_len: u64,
+    /// The HMAC over the file's bytes, when [`parse_raw`] was given a key —
+    /// not yet checked against any sidecar.
+    pub mac: Option<[u8; 32]>,
 }
 
 /// Read a state file back into a running server. `config` must be the
@@ -387,14 +468,17 @@ pub struct RawState {
 /// file — a mismatch means the operator changed the value encoding
 /// between runs, which silently breaks every stored slot, so it is
 /// rejected loudly instead.
+///
+/// With a `key` (ADR-0069) the file must also be authenticated by its
+/// `<path>.mac` sidecar (policy matrix: ADR-0069).
 pub fn load(
     path: &Path,
     config: ikpir_common::SimpleConfig,
     codec: &ValueCodec,
+    key: Option<&StateKey>,
 ) -> Result<LoadedState, StateError> {
-    let file = File::open(path).map_err(io_err)?;
-    let total_len = file.metadata().map_err(io_err)?.len();
-    load_from(BufReader::new(file), total_len, config, codec)
+    let raw = load_raw(path, codec, key)?;
+    assemble(raw, config, *codec)
 }
 
 /// [`load`] over an in-memory byte slice — what the state-file fuzz
@@ -404,7 +488,8 @@ pub fn load_bytes(
     config: ikpir_common::SimpleConfig,
     codec: &ValueCodec,
 ) -> Result<LoadedState, StateError> {
-    load_from(bytes, bytes.len() as u64, config, codec)
+    let raw = parse_raw(bytes, bytes.len() as u64, codec, None)?;
+    assemble(raw, config, *codec)
 }
 
 /// [`load_bytes`]' twin that stops short of store reconstruction, over an
@@ -413,16 +498,75 @@ pub fn load_bytes(
 /// [`load`]; `#[doc(hidden)]` for the same reason as [`RawState`].
 #[doc(hidden)]
 pub fn load_raw_bytes(bytes: &[u8], codec: &ValueCodec) -> Result<RawState, StateError> {
-    parse_raw(bytes, bytes.len() as u64, codec)
+    parse_raw(bytes, bytes.len() as u64, codec, None)
 }
 
 /// Crate-visible twin of [`load`] that stops short of store
 /// reconstruction — the entry point [`load_with_journal_restore`] uses so
 /// it can mutate the raw cells/hints before any store exists.
-pub(crate) fn load_raw(path: &Path, codec: &ValueCodec) -> Result<RawState, StateError> {
+///
+/// The authentication policy (ADR-0069), in full:
+///
+/// | key | sidecar | outcome |
+/// |---|---|---|
+/// | no  | no  | today's behaviour: the xxh3 only |
+/// | no  | yes | loads, with a warning that authenticity was not checked |
+/// | yes | no  | **error** — never silently accepted, deleting the sidecar must not downgrade the check |
+/// | yes | yes, matching | loads |
+/// | yes | yes, other key / no entry for this file / wrong HMAC | **error**, saying which |
+///
+/// The sidecar's key id is checked before the (long) read, so a wrong key
+/// fails in milliseconds; the HMAC is checked as soon as the streaming pass
+/// ends, before the caller can use a single parsed byte.
+pub(crate) fn load_raw(
+    path: &Path,
+    codec: &ValueCodec,
+    key: Option<&StateKey>,
+) -> Result<RawState, StateError> {
+    let sidecar = begin_load(path, key)?;
     let file = File::open(path).map_err(io_err)?;
     let total_len = file.metadata().map_err(io_err)?.len();
-    parse_raw(BufReader::new(file), total_len, codec)
+    let raw = parse_raw(BufReader::new(file), total_len, codec, key)?;
+    if let (Some(key), Some(sidecar)) = (key, sidecar.as_ref()) {
+        let mac = raw
+            .mac
+            .as_ref()
+            .expect("parse_raw computes the MAC whenever it is given a key");
+        state_mac::check_entry(key, sidecar, raw.digest, raw.file_len, mac)
+            .map_err(StateError::Auth)?;
+    }
+    Ok(raw)
+}
+
+/// The policy's pre-read half: with a key, the sidecar must exist and name
+/// this key; without one, a sidecar's mere presence is a warning.
+fn begin_load(
+    path: &Path,
+    key: Option<&StateKey>,
+) -> Result<Option<state_mac::Sidecar>, StateError> {
+    let sidecar_path = state_mac::sidecar_path_for(path);
+    let Some(key) = key else {
+        if sidecar_path.exists() {
+            logln!(
+                "risepir-rpc: WARNING: {} exists but no --state-key-file is configured; the state \
+                 file's authenticity is NOT checked",
+                sidecar_path.display()
+            );
+        }
+        return Ok(None);
+    };
+    let Some(sidecar) = state_mac::read_sidecar(&sidecar_path).map_err(StateError::Auth)? else {
+        return Err(StateError::Auth(format!(
+            "a state key is configured but {} does not exist, so this file cannot be \
+             authenticated. If the file is yours, authenticate it once with `risepir-rpc \
+             state-sign --state {} --state-key-file <key>` (with the server stopped); if you did \
+             not expect this, the sidecar may have been deleted to disable the check",
+            sidecar_path.display(),
+            path.display()
+        )));
+    };
+    state_mac::check_key_id(key, &sidecar).map_err(StateError::Auth)?;
+    Ok(Some(sidecar))
 }
 
 /// Rejects a state file whose stored geometry is not the one this binary
@@ -641,14 +785,20 @@ fn check_backend_params(
 /// [`check_geometry_lineage`]) right after the header decodes, before the
 /// cells section is even read, let alone allocated. Stops short of store
 /// reconstruction — see [`RawState`] and [`assemble`].
+///
+/// With a `key` it folds the HMAC into the same single pass and returns it in
+/// [`RawState::mac`]; matching it to a sidecar is the caller's job
+/// ([`load_raw`]).
 fn parse_raw(
     reader: impl Read,
     total_len: u64,
     codec: &ValueCodec,
+    key: Option<&StateKey>,
 ) -> Result<RawState, StateError> {
     let mut r = HashingReader {
         inner: reader,
         hasher: xxhash_rust::xxh3::Xxh3::new(),
+        mac: key.map(StateKey::state_context),
         consumed: 0,
     };
 
@@ -822,6 +972,8 @@ fn parse_raw(
         computed
     };
 
+    let mac = r.mac.take().map(state_mac::finish);
+
     // Anything after the cells (+ v2 checksum) is corruption, same
     // posture as the wire codecs' TrailingBytes.
     let mut probe = [0u8; 1];
@@ -841,6 +993,8 @@ fn parse_raw(
         num_items,
         complete,
         digest,
+        file_len: total_len,
+        mac,
     })
 }
 
@@ -878,16 +1032,6 @@ pub(crate) fn assemble(
         complete: raw.complete,
         digest: raw.digest,
     })
-}
-
-fn load_from(
-    reader: impl Read,
-    total_len: u64,
-    config: ikpir_common::SimpleConfig,
-    codec: &ValueCodec,
-) -> Result<LoadedState, StateError> {
-    let raw = parse_raw(reader, total_len, codec)?;
-    assemble(raw, config, *codec)
 }
 
 /// Errors from [`load_with_journal_restore`] — distinguishes the two
@@ -1177,8 +1321,9 @@ pub fn load_with_journal_restore(
     config: ikpir_common::SimpleConfig,
     codec: &ValueCodec,
     ring_capacity: usize,
+    key: Option<&StateKey>,
 ) -> Result<RestoredState, RestoreError> {
-    let mut raw = load_raw(path, codec)?;
+    let mut raw = load_raw(path, codec, key)?;
     let base_block = raw.setup.block;
     let journal_path = journal::journal_path_for(path);
 
@@ -1192,8 +1337,20 @@ pub fn load_with_journal_restore(
     let opened = (|| {
         let file = File::open(&journal_path).ok()?;
         let total_len = file.metadata().ok()?.len();
-        let (header, reader) =
-            JournalReader::open(BufReader::new(file), total_len, plaintext_bits, arity).ok()?;
+        let (header, reader) = match JournalReader::open(
+            BufReader::new(file),
+            total_len,
+            plaintext_bits,
+            arity,
+            key,
+        ) {
+            Ok(pair) => pair,
+            Err(e @ journal::JournalError::FormatMismatch(_)) => {
+                logln!("risepir-rpc: WARNING: {}: {e}", journal_path.display());
+                return None;
+            }
+            Err(_) => return None,
+        };
         if header.base_digest != raw.digest {
             return None;
         }
@@ -1323,12 +1480,12 @@ mod tests {
 
         let before = server.setup();
         let path = tmp("roundtrip.bin");
-        save(&server, &codec(), true, &path).unwrap();
+        save(&server, &codec(), true, &path, None).unwrap();
         let LoadedState {
             server: mut reloaded,
             complete,
             ..
-        } = load(&path, SimpleConfig::with_lwe_dim(256), &codec()).unwrap();
+        } = load(&path, SimpleConfig::with_lwe_dim(256), &codec(), None).unwrap();
         std::fs::remove_file(&path).unwrap();
 
         assert!(complete);
@@ -1372,8 +1529,8 @@ mod tests {
     fn partial_flag_survives() {
         let server = small_server();
         let path = tmp("partial.bin");
-        save(&server, &codec(), false, &path).unwrap();
-        let loaded = load(&path, SimpleConfig::with_lwe_dim(256), &codec()).unwrap();
+        save(&server, &codec(), false, &path, None).unwrap();
+        let loaded = load(&path, SimpleConfig::with_lwe_dim(256), &codec(), None).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(!loaded.complete);
     }
@@ -1387,7 +1544,7 @@ mod tests {
     fn mid_cells_bit_flip_rejected_by_checksum() {
         let server = small_server();
         let path = tmp("bitflip.bin");
-        save(&server, &codec(), true, &path).unwrap();
+        save(&server, &codec(), true, &path, None).unwrap();
 
         let mut bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -1431,7 +1588,7 @@ mod tests {
             })
             .unwrap();
         let path = tmp("legacy.bin");
-        save(&server, &codec(), false, &path).unwrap();
+        save(&server, &codec(), false, &path, None).unwrap();
         let v3 = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
 
@@ -1463,7 +1620,7 @@ mod tests {
                         "must be refused for its lineage, not misreported as corruption: {msg}"
                     );
                 }
-                Err(StateError::Io(msg)) => {
+                Err(StateError::Io(msg) | StateError::Auth(msg)) => {
                     panic!("{version} must be rejected as Corrupt, not Io: {msg}")
                 }
                 Ok(_) => {
@@ -1479,7 +1636,7 @@ mod tests {
     fn oversized_setup_len_rejected_without_allocation() {
         let server = small_server();
         let path = tmp("oversize.bin");
-        save(&server, &codec(), true, &path).unwrap();
+        save(&server, &codec(), true, &path, None).unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
 
@@ -1499,28 +1656,28 @@ mod tests {
     fn codec_mismatch_and_corruption_rejected() {
         let server = small_server();
         let path = tmp("reject.bin");
-        save(&server, &codec(), true, &path).unwrap();
+        save(&server, &codec(), true, &path, None).unwrap();
 
         let wrong = ValueCodec {
             key_tag_bits: 16,
             ..codec()
         };
         assert!(matches!(
-            load(&path, SimpleConfig::with_lwe_dim(256), &wrong),
+            load(&path, SimpleConfig::with_lwe_dim(256), &wrong, None),
             Err(StateError::Corrupt(_))
         ));
 
         // Truncated file: cut the last 100 bytes.
         let bytes = std::fs::read(&path).unwrap();
         std::fs::write(&path, &bytes[..bytes.len() - 100]).unwrap();
-        assert!(load(&path, SimpleConfig::with_lwe_dim(256), &codec()).is_err());
+        assert!(load(&path, SimpleConfig::with_lwe_dim(256), &codec(), None).is_err());
 
         // Bad magic.
         let mut bad = bytes.clone();
         bad[0] ^= 0xFF;
         std::fs::write(&path, &bad).unwrap();
         assert!(matches!(
-            load(&path, SimpleConfig::with_lwe_dim(256), &codec()),
+            load(&path, SimpleConfig::with_lwe_dim(256), &codec(), None),
             Err(StateError::Corrupt(_))
         ));
 
@@ -1529,7 +1686,7 @@ mod tests {
         long.push(0);
         std::fs::write(&path, &long).unwrap();
         assert!(matches!(
-            load(&path, SimpleConfig::with_lwe_dim(256), &codec()),
+            load(&path, SimpleConfig::with_lwe_dim(256), &codec(), None),
             Err(StateError::Corrupt(_))
         ));
 
@@ -1538,13 +1695,21 @@ mod tests {
 
     #[test]
     fn acquire_state_path_refuses_sibling_suffixed_paths() {
-        for reserved in ["journal", "tmp", "lock", "audit", "halted", "quarantine"] {
+        for reserved in [
+            "journal",
+            "tmp",
+            "lock",
+            "audit",
+            "halted",
+            "quarantine",
+            "mac",
+        ] {
             let path = std::env::temp_dir().join(format!(
                 "risepir-state-{}-selfclobber.{reserved}",
                 std::process::id()
             ));
             match acquire_state_path(&path) {
-                Err(StateError::Io(msg)) => {
+                Err(StateError::Io(msg) | StateError::Auth(msg)) => {
                     assert!(
                         msg.contains(&format!(".{reserved}")),
                         "must name the collision: {msg}"
@@ -1570,7 +1735,7 @@ mod tests {
         // `try_lock` from this same process conflicts exactly like a
         // second process would.
         match acquire_state_path(&path) {
-            Err(StateError::Io(msg)) => {
+            Err(StateError::Io(msg) | StateError::Auth(msg)) => {
                 assert!(
                     msg.contains("another process"),
                     "must explain the conflict: {msg}"
@@ -1718,7 +1883,7 @@ mod tests {
                      fallback (which would prove the check ran too late): {msg}"
                 );
             }
-            Err(StateError::Io(msg)) => {
+            Err(StateError::Io(msg) | StateError::Auth(msg)) => {
                 panic!("a state file from a different arity lineage must be rejected as Corrupt, not Io: {msg}")
             }
             // `LoadedState` has no `Debug` impl (not needed anywhere else),
@@ -1961,7 +2126,9 @@ mod tests {
                      (which would prove the check ran after the cells were read): {msg}"
                 );
             }
-            Err(StateError::Io(msg)) => panic!("must be rejected as Corrupt, not Io: {msg}"),
+            Err(StateError::Io(msg) | StateError::Auth(msg)) => {
+                panic!("must be rejected as Corrupt, not Io: {msg}")
+            }
             Ok(_) => panic!("a state file from a different fingerprint lineage must not load"),
         }
     }
@@ -1990,7 +2157,9 @@ mod tests {
                     "must be rejected before the cells section is read: {msg}"
                 );
             }
-            Err(StateError::Io(msg)) => panic!("must be rejected as Corrupt, not Io: {msg}"),
+            Err(StateError::Io(msg) | StateError::Auth(msg)) => {
+                panic!("must be rejected as Corrupt, not Io: {msg}")
+            }
             Ok(_) => panic!("a state file from a different plaintext_bits lineage must not load"),
         }
     }

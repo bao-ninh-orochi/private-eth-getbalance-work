@@ -135,6 +135,7 @@ use crate::private_eth::PrivateEth;
 use crate::snapshot_audit::{self, ReservoirSampler};
 use crate::snapshot_rewind;
 use crate::state;
+use crate::state_mac::StateKey;
 
 /// SCF geometry for the mainnet deployment — arity 2, `bucket_size` 4,
 /// 32-bit fp, `key_tag(32) ‖ balance(96) ‖ checksum(16)` (ADR-0034; the
@@ -502,6 +503,11 @@ pub struct MainnetConfig {
     /// are safe to expose. Off leaves every response byte-identical to
     /// before this flag existed.
     pub answer_timing_header: bool,
+    /// The state-authentication key (`--state-key-file`, ADR-0069): when set,
+    /// the state file, journal and quarantine sidecar are authenticated by
+    /// HMAC-SHA256 and a file that is not is refused at startup. `None` keeps
+    /// the unkeyed behaviour exactly.
+    pub state_key: Option<StateKey>,
 }
 
 impl Default for MainnetConfig {
@@ -565,6 +571,7 @@ impl Default for MainnetConfig {
             snapshot_audit_samples: 512,
             block_metrics_csv: None,
             answer_timing_header: false,
+            state_key: None,
         }
     }
 }
@@ -769,7 +776,7 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
         // cannot be trusted is never silently dropped: that would serve a
         // quarantined key as an ordinary account.
         let quarantine_path = crate::quarantine::path_for(path);
-        let restored_quarantine = crate::quarantine::load(&quarantine_path).unwrap_or_else(|e| {
+        let restored_quarantine = crate::quarantine::load(&quarantine_path, cfg.state_key.as_ref()).unwrap_or_else(|e| {
             die(format!(
                 "refusing to start: {e}. The quarantine sidecar lists keys this deployment must not \
                  answer for; do not delete it to get past this unless you intend to re-bootstrap \
@@ -800,6 +807,7 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
                 backend_config.clone(),
                 &codec,
                 cfg.ring_capacity,
+                cfg.state_key.as_ref(),
             )
             .unwrap_or_else(|e| {
                 die(format!(
@@ -858,7 +866,13 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
             }
 
             let initial_journal = adopt_at.and_then(|(end_offset, end_height)| {
-                match JournalWriter::adopt(&journal_path, plaintext_bits, end_offset, end_height) {
+                match JournalWriter::adopt(
+                    &journal_path,
+                    plaintext_bits,
+                    end_offset,
+                    end_height,
+                    cfg.state_key.as_ref(),
+                ) {
                     Ok(w) => Some(w),
                     Err(e) => {
                         logln!("risepir-rpc mainnet: WARNING: could not adopt the journal for continued appending: {e}");
@@ -896,7 +910,7 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
                 server,
                 complete,
                 digest,
-            } = state::load(path, backend_config.clone(), &codec)
+            } = state::load(path, backend_config.clone(), &codec, cfg.state_key.as_ref())
                 .unwrap_or_else(|e| die(format!("loading {}: {e}", path.display())));
             logln!(
                 "risepir-rpc mainnet: state loaded in {:.1}s — block {}, {} accounts, {}",
@@ -926,6 +940,7 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
                 digest,
                 plaintext_bits,
                 arity,
+                cfg.state_key.as_ref(),
             ) {
                 Ok(Some(report)) => {
                     // This whole branch only runs with journal-restore
@@ -965,6 +980,7 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
                             plaintext_bits,
                             report.end_offset,
                             report.end_height,
+                            cfg.state_key.as_ref(),
                         ) {
                             Ok(w) => Some(w),
                             Err(e) => {
@@ -1174,19 +1190,23 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
             let started = std::time::Instant::now();
             // The quarantine sidecar goes down *before* the base file, so a
             // base never exists without its set (`crate::quarantine`).
-            let sidecar = if server.quarantine().is_empty() {
+            let sidecar = if server.quarantine().is_empty() && cfg.state_key.is_none() {
                 Ok(())
             } else {
-                crate::quarantine::write(&crate::quarantine::path_for(path), server.quarantine())
+                crate::quarantine::write(
+                    &crate::quarantine::path_for(path),
+                    server.quarantine(),
+                    cfg.state_key.as_ref(),
+                )
             };
             let saved = match sidecar {
-                Ok(()) => state::save(&server, &codec, true, path),
+                Ok(()) => state::save(&server, &codec, true, path, cfg.state_key.as_ref()),
                 Err(e) => Err(state::StateError::Io(format!(
                     "writing the quarantine sidecar: {e}"
                 ))),
             };
             match saved {
-                Ok(state::SaveReport { bytes, digest }) => {
+                Ok(state::SaveReport { bytes, digest, .. }) => {
                     logln!(
                         "risepir-rpc mainnet: state saved: block {}, {:.2} GB in {:.1}s",
                         server.block(),
@@ -1199,7 +1219,13 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
                     // next append (server.block() + 1) is contiguous
                     // from the start.
                     let journal_path = journal::journal_path_for(path);
-                    match JournalWriter::create(&journal_path, digest, server.block(), server.params().plaintext_bits) {
+                    match JournalWriter::create(
+                        &journal_path,
+                        digest,
+                        server.block(),
+                        server.params().plaintext_bits,
+                        cfg.state_key.as_ref(),
+                    ) {
                         Ok(w) => initial_journal = Some(w),
                         Err(e) => logln!("risepir-rpc mainnet: WARNING: could not create the initial journal: {e}"),
                     }
@@ -1325,6 +1351,7 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
             on_disk_height,
             plaintext_bits,
             initial_journal,
+            cfg.state_key.clone(),
         ))
     });
     if let Some(path) = &cfg.state {
@@ -4832,6 +4859,7 @@ mod tests {
             Duration::from_secs(3600),
             None,
             16,
+            None,
             None,
         );
         (Arc::new(saver), path)

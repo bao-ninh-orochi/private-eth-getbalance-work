@@ -108,13 +108,42 @@ parameter and the item count is cross-checked against the geometry (the
 reshape dimensions are re-derived, `lwe_dim` has a hard ceiling), and a
 journal header or record cannot overflow a height or claim more items than
 slots — "validate every length before allocating" holds on every input path,
-not just the listener. What this does **not** add is authenticity: the file
-is still authenticated only by an unkeyed `RPST3` whole-file xxh3, which
-anyone who can write the file can recompute, so a forged but well-formed file
-still loads (#78; the optional keyed MAC is a separate change). Because a
+not just the listener. That bounds what a hostile file can *cost*; whether it is *genuine* is the
+optional keyed MAC below. Because a
 fuzzer cannot satisfy those checksums either, the state-file and journal
 fuzz targets seal or frame their own inputs with the real encoders so the
 parsers behind the checksums are exercised (`fuzz/`, `docs/verification.md`).
+
+**State-file, journal and quarantine tampering (#78, ADR-0069).** The
+persisted set is authenticated, by default, only by unkeyed xxh3 checksums,
+which anyone who can write the files can recompute: a forged but well-formed
+state file loads, and forged balances then persist across restarts. The
+operator streams a 24 GB file between hosts (scp/rsync, a shared bucket, a
+restored volume), so "anyone who can write it" is a real set. With
+`--state-key-file` (a 32-byte secret, never on argv) the state file
+(`<state>.mac`, HMAC-SHA256 over every byte), the journal (`RPJL2`, a tag per
+record bound to the header tag) and the quarantine sidecar (a tagged
+version 2) must all verify under the key, and a file that does not is refused:
+without the key an attacker cannot produce a loadable file. A key with a
+missing sidecar is a hard error, never a downgrade (deleting the sidecar is the
+obvious attack); the quarantine sidecar is covered because dropping an entry
+would serve a quarantined key as `0x0`.
+
+*Does not protect against:* any process that can read the key (the service
+user, root); a malicious operator (§4.2); **rollback** to an older genuine
+file set (it costs replay time only, and an older quarantine sidecar is the
+same non-goal); and parse-before-verify exposure (the MAC is checked after the
+single streaming pass, because a second 24 GB read is not acceptable, so a
+keyless attacker still reaches the parser; the bounded loader above is why that
+is safe, and nothing parsed is used until the MAC verifies). **The
+`<state>.halted` marker is not authenticated:** deleting it makes the next
+start resume following a store that may be wrong (an integrity-by-omission
+act). A MAC cannot prevent that: it needs the same file access that could
+delete the state file itself (also unpreventable), which the MAC stops only
+from being *replaced* with a forgery. Without a key none of this applies and the files are authenticated
+only against accidents; that is the default, and the live deployment has no key
+until the operator enables one (deploy.md, "Authenticating the persisted
+state").
 
 **Drive-by web pages and DNS rebinding (the local JSON-RPC port, #73).**
 `127.0.0.1:8545` is reachable by any page the user visits, so loopback is not
@@ -663,7 +692,9 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | Feed + reconcile providers collude | undetected (§6) |
 | Volumetric DoS | partially mitigated (§3, ADR-0066, ADR-0068); per-client quotas and egress cost open |
 | Hostile server OOMs/hangs/panics a client | **Closed for `/setup`, `/sync` and `/answer`, on the Rust and browser clients** (ADR-0062). `/setup`: body capped at the policy's resource ceiling (2 GiB + 4 KiB) and every dimension checked against the geometry derived from the cuckoo parameters. `/sync`: the delta's block must equal the requested `to`; every row must be `< segment_size` and every offset `< row_width` (an offset at the row width used to rewind a neighbouring bucket's column silently); the pending delta holds at most 9,830,400 cells, beyond which the host re-bootstraps; the whole delta is validated first, so a rejected one changes nothing; the body is capped at 78.7 MB. `/answer`: capped at its exact derived length. `/head`, `/mode`, `/recent`, `/quarantine`: 64 B, 64 B, 64 KiB, `4 + 32 * 1024` B. In the browser a cap hit is a `PirError`, never an out-of-memory crash. **Not closed:** a server can still make a client re-bootstrap (a 409, or a delta that would pass the cap) and can still stall or refuse, which is availability, not safety |
-| Disk corruption of the state file silently loads | detected at load: `RPST2` whole-file checksum |
+| Disk corruption of the state file silently loads | detected at load: `RPST3` whole-file checksum |
+| A substituted, tampered or fabricated state file, journal or quarantine sidecar (a compromised transfer, a shared bucket, a local process) loads and persists forged balances (#78) | **closed when a state key is configured** (§3, ADR-0069): HMAC-SHA256 over the state file (`<state>.mac`), per-record tags in `RPJL2`, a tagged quarantine sidecar; a key with a missing or mismatched tag is a hard error. **Open without a key** (the default): the unkeyed xxh3 authenticates nothing against a forger. Not covered even with a key: a process that reads the key, a malicious operator, rollback to an older genuine set |
+| `<state>.halted` is deleted to make the next start resume a store that failed an integrity check | **undefended** (§3, ADR-0069): the marker is not authenticated, and deleting it needs the file access that could replace the state file anyway. Detection is the operator's: the halt is logged and `/healthz` was `503` |
 | Cuckoo false positive answers garbage for an absent account | ~2⁻⁶⁰ (ADR-0009), bounded by conformance sampling |
 | Adversary grinds colliding account keys to stop following (#54) | the cheap `Shadowed` pair (~2^28.5) is harmless (ADR-0055); an identity-collision pair (~2^44.5) or `TableFull` (≥2^49) is quarantined and following continues (ADR-0056, §7); past 1024 keys following stops (`QuarantineFull`, fail-closed, loud) |
 | Two attacker-chosen alias keys split across blocks read each other's balance | **undefended, narrowed** (§7, ADR-0056) — detecting it needs a map of every key; only the two colliding attacker keys are affected; a victim collision is 2^89 |

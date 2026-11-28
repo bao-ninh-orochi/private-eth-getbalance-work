@@ -145,6 +145,13 @@ fn scan_seeds() -> Vec<Seed> {
         ("journal_scan", "raw-three-records", scan_raw_journal(3)),
         ("journal_scan", "framed-one-record", scan_framed(1)),
         ("journal_scan", "framed-three-records", scan_framed(3)),
+        // Mode 3 = framed + keyed (RPJL2, ADR-0069): the same records through
+        // the keyed encoders, so the fuzzer starts past the header tag.
+        ("journal_scan", "keyed-framed-three-records", {
+            let mut v = scan_framed(3);
+            v[0] = 3;
+            v
+        }),
     ]
 }
 
@@ -387,7 +394,7 @@ fn journal_scan_seeds_reach_the_records() {
         let want = match name_of(&path).as_str() {
             "raw-empty" => 0,
             "raw-one-record" | "framed-one-record" => 1,
-            "raw-three-records" | "framed-three-records" => 3,
+            "raw-three-records" | "framed-three-records" | "keyed-framed-three-records" => 3,
             other => panic!("unexpected seed {other}"),
         };
         assert_eq!(records, want, "{}", path.display());

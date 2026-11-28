@@ -101,6 +101,7 @@ pub fn replay(data: &[u8]) -> Result<u64, RestoreError> {
         journal.len() as u64,
         plaintext_bits,
         arity as u32,
+        None,
     )
     .expect("the harness header is well formed");
 

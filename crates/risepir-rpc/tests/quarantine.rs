@@ -88,6 +88,7 @@ fn saver(path: &Path) -> StateSaver {
         None,
         plaintext_bits(),
         None,
+        None,
     )
 }
 
@@ -134,7 +135,7 @@ async fn quarantine_survives_restart_and_journal_replay() {
             added_blocks += 1;
             // The follow loop's order: sidecar first, then the journal.
             saver.persist_quarantine(&node).await;
-            let on_disk = sidecar::load(&sidecar::path_for(&path)).unwrap();
+            let on_disk = sidecar::load(&sidecar::path_for(&path), None).unwrap();
             let live = node.quarantined_keys().await;
             assert_eq!(
                 on_disk.keys(),
@@ -150,9 +151,14 @@ async fn quarantine_survives_restart_and_journal_replay() {
     assert!(!live.is_empty());
 
     // Restart: base + journal replay, then the sidecar.
-    let restored =
-        state::load_with_journal_restore(&path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
-            .unwrap();
+    let restored = state::load_with_journal_restore(
+        &path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    )
+    .unwrap();
     assert_eq!(
         restored.replayed, 12,
         "every block replays from the journal"
@@ -162,7 +168,7 @@ async fn quarantine_survives_restart_and_journal_replay() {
         server.quarantine().is_empty(),
         "the journal carries cells, not keys: only the sidecar can restore the set"
     );
-    server.set_quarantine(sidecar::load(&sidecar::path_for(&path)).unwrap());
+    server.set_quarantine(sidecar::load(&sidecar::path_for(&path), None).unwrap());
     assert_eq!(server.quarantine().keys(), live.as_slice());
     for k in &live {
         assert!(server.is_quarantined(k));
@@ -198,7 +204,9 @@ async fn a_base_save_writes_the_sidecar_first() {
     assert!(!sidecar::path_for(&path).exists());
     saver.save_now(&node, "shutdown").await.unwrap();
     assert_eq!(
-        sidecar::load(&sidecar::path_for(&path)).unwrap().keys(),
+        sidecar::load(&sidecar::path_for(&path), None)
+            .unwrap()
+            .keys(),
         live.as_slice()
     );
     cleanup(&path);
@@ -244,7 +252,7 @@ fn a_malformed_sidecar_refuses_and_the_suffix_is_reserved() {
         b"XXXX\x00\x00\x00\x00".to_vec(),
     ] {
         std::fs::write(&sc, &bad).unwrap();
-        let err = sidecar::load(&sc).expect_err("must refuse, not return an empty set");
+        let err = sidecar::load(&sc, None).expect_err("must refuse, not return an empty set");
         assert!(err.contains("malformed"), "{err}");
     }
     let _ = std::fs::remove_file(&sc);

@@ -179,6 +179,7 @@ async fn concurrent_saves_reload_consistently() {
         None,
         plaintext_bits(),
         None,
+        None,
     ));
 
     let done = Arc::new(AtomicBool::new(false));
@@ -261,7 +262,7 @@ async fn concurrent_saves_reload_consistently() {
             server: mut loaded,
             complete,
             ..
-        } = state::load(copy, SimpleConfig::with_lwe_dim(256), &codec()).unwrap();
+        } = state::load(copy, SimpleConfig::with_lwe_dim(256), &codec(), None).unwrap();
         assert!(complete);
         assert_eq!(
             loaded.block(),
@@ -337,6 +338,7 @@ async fn autosave_skips_unchanged_obeys_interval_and_disable() {
         None,
         plaintext_bits(),
         None,
+        None,
     );
 
     node.apply_block(&update_for(1)).await.unwrap();
@@ -381,6 +383,7 @@ async fn autosave_skips_unchanged_obeys_interval_and_disable() {
         None,
         plaintext_bits(),
         None,
+        None,
     );
     tokio::time::advance(interval).await;
     assert_eq!(
@@ -389,7 +392,7 @@ async fn autosave_skips_unchanged_obeys_interval_and_disable() {
     );
     assert!(!tmp("disabled.bin").exists());
 
-    let loaded = state::load(&path, SimpleConfig::with_lwe_dim(256), &codec()).unwrap();
+    let loaded = state::load(&path, SimpleConfig::with_lwe_dim(256), &codec(), None).unwrap();
     assert_eq!(loaded.server.block(), 2);
     std::fs::remove_file(&path).unwrap();
 }
@@ -409,6 +412,7 @@ async fn concurrent_save_now_calls_serialize() {
         Duration::ZERO,
         None,
         plaintext_bits(),
+        None,
         None,
     ));
     node.apply_block(&update_for(1)).await.unwrap();
@@ -433,7 +437,7 @@ async fn concurrent_save_now_calls_serialize() {
 
     // load() re-verifies the whole-file xxh3 — interleaved writes would
     // fail it here.
-    let loaded = state::load(&path, SimpleConfig::with_lwe_dim(256), &codec()).unwrap();
+    let loaded = state::load(&path, SimpleConfig::with_lwe_dim(256), &codec(), None).unwrap();
     assert_eq!(loaded.server.block(), 1);
     std::fs::remove_file(&path).unwrap();
 }
@@ -462,6 +466,7 @@ async fn a_backward_gap_append_is_skipped_not_a_journal_failure() {
         Duration::from_secs(3600),
         None,
         plaintext_bits(),
+        None,
         None,
     );
 
@@ -494,7 +499,7 @@ async fn a_backward_gap_append_is_skipped_not_a_journal_failure() {
     // 2 = small_server()'s real arity — a mismatch here would make every
     // record's payload fail to decode (ArityMismatch), not just look wrong.
     let (header, reader) =
-        JournalReader::open(BufReader::new(file), len, plaintext_bits(), 2).unwrap();
+        JournalReader::open(BufReader::new(file), len, plaintext_bits(), 2, None).unwrap();
     assert_eq!(
         header.base_block, 2,
         "the rotation moved the base to the save height"
@@ -520,7 +525,8 @@ async fn a_backward_gap_append_is_skipped_not_a_journal_failure() {
     saver.append_delta(&node, &after, 6).await;
     let file = std::fs::File::open(&journal_path).unwrap();
     let len = file.metadata().unwrap().len();
-    let (_, reader) = JournalReader::open(BufReader::new(file), len, plaintext_bits(), 2).unwrap();
+    let (_, reader) =
+        JournalReader::open(BufReader::new(file), len, plaintext_bits(), 2, None).unwrap();
     let blocks: Vec<u64> = reader.map(|rec| rec.delta.block).collect();
     assert_eq!(
         blocks,
@@ -553,6 +559,7 @@ async fn saver_refuses_save_and_append_while_halted() {
         Duration::from_millis(1),
         None,
         plaintext_bits(),
+        None,
         None,
     );
     assert_eq!(
@@ -627,6 +634,7 @@ async fn saver_gate_is_the_node_halt_not_a_reconcile_flag() {
         Duration::from_secs(3600),
         None,
         plaintext_bits(),
+        None,
         None,
     );
     node.apply_block(&update_for(1)).await.unwrap();

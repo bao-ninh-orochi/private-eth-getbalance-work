@@ -110,7 +110,9 @@ SECURITY/CONTRIBUTING; E4 README; clippy-clean workspace.
    code-delivery chain) is in threat model §4.2. **Narrowed 2026-08-17**: the
    free DuckDNS hostname gave way to `demo.risepir.org`, a registered domain
    on a static IP, with DNSSEC and CAA — the "buys a domain it controls"
-   mitigation §4.2 had only recommended. **Closed 2026-08-17** (ADR-0043): the
+   mitigation §4.2 had only recommended; the DuckDNS name stopped being served
+   in the ADR-0066 edge hardening (HSTS, no Caddy admin API, operator-only
+   `/metrics`/`/status`). **Closed 2026-08-17** (ADR-0043): the
    **always-on apex page** at `risepir.org` is live on Cloudflare Pages — not
    this VM — so a cited URL survives the VM being stopped and its certificate
    lapsing. Verified serving over a valid certificate while the VM was

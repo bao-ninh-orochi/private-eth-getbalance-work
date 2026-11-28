@@ -164,7 +164,16 @@ specific party — until then, trust extends to the network path.
 
 **As of 2026-07-26 the public deployment has TLS** (Caddy + Let's Encrypt in
 front of a loopback-only `:8645`, deploy.md §3.7), which closes the on-path
-gap above — and, in closing it, names the parties. *Who* is now trusted is
+gap above **once the browser is on HTTPS** — and, in closing it, names the
+parties. TLS alone leaves the first hop open: a first visit, a typed
+hostname or an `http://` link starts on port 80, whose redirect an on-path
+attacker can suppress while serving a modified client. Since ADR-0066 the
+edge sends `Strict-Transport-Security: max-age=63072000; includeSubDomains`
+for `demo.risepir.org`, which closes that hole for any browser that has
+**seen the header once**; a browser that has never visited is still exposed,
+because `demo.` is not on the HSTS preload list (preload is keyed on the
+apex and is an operator decision, ADR-0066). The apex page sends a shorter
+HSTS pin without `includeSubDomains` or `preload`. *Who* is now trusted is
 worth being explicit about, because it is more than "the operator":
 
 - **Whoever controls the DNS record.** Anyone who can repoint the hostname at
@@ -184,7 +193,12 @@ control still implies certificate control, inherently — but it shrinks and
 hardens the set of parties who hold it:
 
 - **Out:** DuckDNS, a free service authenticated by a bearer token with no
-  second factor, plus a subdomain the operator never owned.
+  second factor, plus a subdomain the operator never owned. This was true of
+  the *design* from 2026-08-17 but not of the deployment, which kept serving
+  the DuckDNS name (valid certificate, same client) until ADR-0066 removed it
+  from the Caddyfile. The remaining host-side steps (delete the DuckDNS
+  record, retire the token, remove the stored certificate key, scrub images
+  that captured the token) are operator actions, deploy.md §3.7.
 - **In:** Cloudflare, as registrar and DNS for a domain held on an account
   with 2FA and a registrar lock (`clientTransferProhibited`).
 - **New, and not previously available on a free subdomain:** DNSSEC on the
@@ -332,18 +346,25 @@ to change that:
   regularly it follows the chain.
 
 **`GET /metrics`/`GET /status` (ADR-0039) do not change this status, but
-they do change who can observe it.** Both are public wherever Caddy
-proxies the whole PIR port (as it does today, deploy.md §3.7), and both
-expose only aggregates — request rate and outcome by route, error counts
+they would change who can observe it — which is why, since ADR-0066, they
+are operator-only.** The server still serves them on the PIR port, but the
+Caddy edge answers `404` for `/metrics`, `/status`, `/status.js` and
+`/status.css` and the lookup page no longer links to them; the operator
+reads them on the host (`curl -s http://127.0.0.1:8645/metrics`) or through
+an SSH tunnel. Left public, both would expose only aggregates — request rate and outcome by route, error counts
 by class, block lag, store occupancy, an answer-latency histogram — never
 which account any single request named. The answer-latency histogram in
 particular cannot leak the queried bucket: `RisePirServer::answer` folds
 over its *entire* segment for every query regardless of content (ADR-0039
-has the full argument, and what would falsify it). What genuinely changes
-is reach: the query-rate/timing metadata this section already treats as
-conceded previously required a position on the network path to observe;
-after this change, anyone can obtain the same order of metadata — request
-volume, timing, error rates — by just asking the server.
+has the full argument, and what would falsify it). What genuinely
+changed, while they were public (to 2026-11), was reach: the query-rate/timing
+metadata this section already treats as conceded previously required a
+position on the network path to observe; anyone could obtain the same order of
+metadata — request volume, timing, error rates — by just polling the server,
+including per-second counts of other users' `/answer` and `/setup` requests
+(#75). That exposure is closed at the edge. It reopens if the PIR port is ever
+exposed without the Caddy rule, so the post-deploy check (deploy.md §3.7) is
+part of the control.
 
 Mitigations, cheap to expensive, all future work and none implemented: state
 this in the UI; a Tor onion service; fixed-rate polling / cover traffic; an
@@ -567,7 +588,9 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | DNS/CA holder serves a modified client under the deployment's name | **undefended, narrowed** (§4.2) — inherent: DNS control implies certificate control. Since 2026-08-17 the chain is a registered domain on a 2FA'd, transfer-locked registrar account rather than a free subdomain and its bearer token, with DNSSEC on the zone and CAA narrowing the issuer set from ~50 CAs to five (not one — the DNS provider injects records for its own CAs; §4.2). The `demo.` record stays **unproxied** so no TLS-terminating CDN rejoins the chain |
 | Apex-page host (`risepir.org`, Cloudflare Pages) sends a reader to the wrong demo, or shows false screenshots | **undefended** (§4.2, ADR-0043) — but it delivers no client and holds no key, and a wrong destination is visible in the address bar where a tampered wasm client is visible to nobody. Adds no party: Cloudflare is already this zone's registrar and DNS, so the same account could already repoint `demo.` |
 | Traffic analysis / timing correlation | **undefended** (§5) |
-| `GET /metrics`/`GET /status` publish aggregate request-rate, error-rate, block-lag, and answer-latency metadata publicly | **same status as traffic analysis above, now ask-able without a network position** (§5, ADR-0039) — every field is an aggregate, never per-query, and the latency histogram is timing-side-channel-safe by construction |
+| `GET /metrics`/`GET /status` would publish aggregate request-rate, error-rate, block-lag, and answer-latency metadata to anyone | **closed at the edge** (§5, ADR-0066 amending ADR-0039): Caddy answers `404`, the operator reads them over SSH. Depends on the Caddy rule staying in place; no in-process guard yet (a bare `:8645` exposed some other way would serve them). Every field is an aggregate, never per-query, and the latency histogram is timing-side-channel-safe by construction |
+| Slow-reader / oversized-body / connection-flood denial of service on the PIR port | **edge half bounded, not closed** (ADR-0066): header/body/write timeouts, a 2 MB request-body cap, per-route upstream pools and caps. No per-client rate limit (standard Caddy has none; a plugin is an operator supply-chain decision) — the server-side admission control is separate work |
+| Local process reconfigures the TLS proxy via Caddy's admin API | **closed** (ADR-0066): `admin off`; config changes are `caddy validate` + `systemctl restart caddy` |
 | Feed poisoning between reconcile checkpoints | systematic corruption detected with lag by unpredictable uniform sampling (§6, ADR-0059); a **targeted** single-account lie is caught with ~0.1% probability per lie — only the deterministic checks (block binding, reference-block cross-check for senders and withdrawals, ADR-0058/0060) and A3 bound that |
 | A feed that omits an account's change | **a transaction sender or a withdrawal on a checkpointed block: detected deterministically** by the reference-block cross-check (§6, ADR-0060) and halted on; **any other account: undetected by sampling** (the candidates are the feed's own list) — bounded only by A3 |
 | A feed that lies consistently in body and trace (invented hash, transactions) | detected at the next checkpoint by the reference-block cross-check (§6, ADR-0060): the hash, and through the parent-hash chain every block since the last checkpoint; the contents of un-checkpointed blocks are not compared |

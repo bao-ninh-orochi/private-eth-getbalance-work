@@ -363,9 +363,11 @@ K≈310 on the e2-highmem-8, 2026-07-31). `docs/deployment-numbers.md` carries
 the full table.
 
 It is **public** at <https://demo.risepir.org> (Caddy + Let's Encrypt in front
-of a loopback-only `:8645`; deploy.md §3.7), with the old
-`private-eth-getbalance.duckdns.org` still served alongside it during the
-overlap. Only 80/443 are open — `:8545` and `:8645` are never reachable from
+of a loopback-only `:8645`; deploy.md §3.7). The old
+`private-eth-getbalance.duckdns.org` name is no longer served (ADR-0066), the
+edge sends HSTS, runs with no Caddy admin API (config changes are `caddy
+validate` then `systemctl restart caddy`, never `reload`), and answers `404`
+for `/metrics` and `/status` (operator-only, over SSH). Only 80/443 are open — `:8545` and `:8645` are never reachable from
 outside (re-verified 2026-08-17, §5.9, with `:443` as a positive control —
 a timeout on the private ports means nothing unless the public one answered
 from the same machine at the same time).

@@ -21,6 +21,8 @@ index.html      the page; CSS is a separate file, everything else is inline SVG 
 style.css       design tokens on :root (Orochi Network / zkDatabase brand lineage), light theme only
 404.html        matches the design; root-relative asset paths (Cloudflare serves it for any path depth)
 favicon.svg     the RisePIR mark (patched-ribbon), replacing the old favicon
+_headers        Cloudflare Pages response headers for every path: HSTS (max-age one year; no
+                includeSubDomains, no preload), nosniff, Referrer-Policy no-referrer (ADR-0066)
 fonts/          self-hosted Raleway + JetBrains Mono, subset to woff2, OFL-1.1 (license text alongside
                 each family). No font CDN: a third-party font request would be exactly the kind of
                 request a page about caring who sees your requests should not make. Recorded as
@@ -70,13 +72,34 @@ Google Trust Services via Cloudflare Universal SSL, permitted by the `pki.goog`
 CAA record Cloudflare injects into any zone it serves that has CAA at all
 (deploy.md §3.7).
 
-## Two things not to break
+**After every deploy, check that the headers took effect:**
+
+```bash
+curl -sI https://risepir.org | grep -i strict
+# strict-transport-security: max-age=31536000
+```
+
+Whether Pages applies `Strict-Transport-Security` from `_headers` is
+unverified (Cloudflare's `_headers` docs have no HSTS example). If the header
+is missing, set it in the Cloudflare dashboard instead (SSL/TLS → Edge
+Certificates → HSTS); that setting is zone-wide and does not touch
+`demo.risepir.org`, which is DNS-only. `_headers` deliberately has no
+`includeSubDomains` — the zone's other hostnames are not enumerated from this
+repo, and a pin that covers one without working HTTPS would lock readers out —
+and no `preload`, which is a separate decision that is hard to undo
+(ADR-0066).
+
+## Things not to break
 
 - **`demo.risepir.org` must stay DNS-only (grey cloud).** This page being
   proxied is fine — it ships no client. The demo being proxied would put
   Cloudflare in the path that delivers the wasm client, which is exactly the
   trust ADR-0019 discloses. The reason is written into `ops/caddy/Caddyfile`,
   deploy.md §3.7 and threat model §4.2 so it does not get "optimized" later.
+- **`_headers` must keep shipping with the deploy.** `wrangler pages deploy
+  site` uploads it with the rest of `site/`; it is not served as a page. If it
+  is dropped, the apex silently loses HSTS, so the post-deploy `curl` above is
+  not optional.
 - **Every number here must match its source.** Figures on this page trace to
   `docs/deployment-numbers.md` (the 2026-09-03 measurement campaign) and the
   paper (§8, §9) — they were checked against those sources when the page was

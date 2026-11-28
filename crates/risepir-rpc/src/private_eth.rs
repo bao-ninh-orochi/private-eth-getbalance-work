@@ -663,6 +663,10 @@ impl PrivateEth {
             // guess, never panic on live input" even for a branch this
             // method's own logic should have already foreclosed.
             risepir_client::ClientError::ResponseBlockMismatch { .. } => RpcError::Stalled,
+            // ADR-0064: a corrupted/tampered response or a wrong hint. Its
+            // own variant, not `DecodeFailed` (a checksum mismatch) and not
+            // the generic `Client` (an `internal error` in JSON-RPC).
+            risepir_client::ClientError::NoiseMarginExceeded { .. } => RpcError::IntegrityFailed,
             other => RpcError::from(other),
         })?;
 

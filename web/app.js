@@ -402,7 +402,7 @@ function renderState() {
     row(
       "Data set",
       session.complete
-        ? tagged(tag("complete", "tag-ok"), " — absence means exactly 0")
+        ? tagged(tag("complete", "tag-ok"), " — absence is reported as 0")
         : tagged(tag("partial", "tag-warn"), " — absence means unknown"),
     ),
     row(
@@ -459,7 +459,7 @@ async function loadSuggestions() {
   // mock was true, and had been wrong on the live set since 2026-07-26).
   $("suggestions-note").textContent = session.complete
     ? "Recently updated accounts this server tracks (public chain data) — or type any address; " +
-      "this set is complete, so anything absent is exactly 0."
+      "this set is complete, so an absent address is reported as 0."
     : "Accounts this server has seen change recently (public chain data). It cannot tell which of " +
       "these — if any — you go on to query.";
 
@@ -650,6 +650,17 @@ async function lookup(event) {
             "refuses to guess rather than return a possibly-wrong balance.",
         ),
       ]);
+    } else if (e instanceof PirError && /noise-margin/.test(e.message)) {
+      // The answer failed the client's own self-check (ADR-0064): corrupted,
+      // tampered with, or decoded against a hint that does not match. Same
+      // rule as below -- no "try again" in the copy (#63).
+      showResult([
+        errorBlock(
+          "Could not complete the lookup. ",
+          "The answer failed the client's integrity self-check (possibly corrupted or tampered " +
+            "with, or decoded against a hint that does not match), so no balance is shown.",
+        ),
+      ]);
     } else if (e instanceof PirError) {
       // Integrity-type failures (a rejected or corrupted answer) land here.
       // The copy never suggests retrying them: a user who re-queries only on
@@ -740,7 +751,7 @@ async function lookup(event) {
       asof.textContent =
         `As of finalized block ${result.atBlock.toLocaleString("en-US")}` +
         (result.status === STATUS.ZERO
-          ? " — this account is absent from the complete nonzero-balance set, which is exactly a zero balance."
+          ? " — reported absent from the complete nonzero-balance set; this report is unauthenticated (see the threat model)."
           : ".");
 
       const badge = document.createElement("span");

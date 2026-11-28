@@ -15,6 +15,7 @@
 //! 1. resp  ← server.answer(q)              // answered at the server's head E'
 //! 2. resp -= qᵀ·ΔD[block₀ → E']            // → BIT-EXACT the response a block₀ server would give
 //! 3. cells ← B::client_decode(state, resp) // → the bucket AS OF block₀   (decodes vs the STALE hint)
+//!    // …and the same decode at resp ± Δ/4 must agree, else Err(NoiseMarginExceeded) (ADR-0064)
 //! 4. cells += ΔD[row]                      // → the bucket AS OF E'    ***BEFORE STEP 5***
 //! 5. scan cells for fp(key)
 //! ```

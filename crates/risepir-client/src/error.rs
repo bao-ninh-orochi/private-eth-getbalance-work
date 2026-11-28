@@ -130,6 +130,19 @@ pub enum ClientError {
         /// Cell offset within the row.
         offset: u16,
     },
+    /// The noise-margin self-check failed for a segment: the response, once
+    /// rewound, does not decode to the same cells when shifted by `±Δ/4`
+    /// (ADR-0064). An honest response carries only small LWE noise, so it
+    /// decodes identically at all three offsets; a corrupted or tampered
+    /// response, or one decoded against a wrong hint, leaves a rounding
+    /// residual that is uniform over `(-Δ/2, Δ/2]` and fails with
+    /// probability 1/2 per cell. Raised *instead of* letting that read fall
+    /// through the fingerprint scan as `NotFound` (`0x0` in complete mode).
+    /// A `Δ`-aligned shift is not detectable this way — see ADR-0064.
+    NoiseMarginExceeded {
+        /// Segment whose decode failed the check.
+        segment: usize,
+    },
 }
 
 impl fmt::Display for ClientError {
@@ -172,6 +185,11 @@ impl fmt::Display for ClientError {
             Self::CellOutOfRange { segment, row, offset } => write!(
                 f,
                 "corrected cell out of range at segment {segment} row {row} offset {offset}"
+            ),
+            Self::NoiseMarginExceeded { segment } => write!(
+                f,
+                "response failed the noise-margin self-check at segment {segment} (corrupted, \
+                 tampered, or decoded against a mismatched hint); refusing to answer"
             ),
         }
     }

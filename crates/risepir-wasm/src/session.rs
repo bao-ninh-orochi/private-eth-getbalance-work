@@ -546,7 +546,11 @@ impl Session {
     ///
     /// [`SessionError::NoQueryInFlight`] / [`SessionError::NoAnswer`] for
     /// out-of-order use, [`SessionError::SyncRequired`] as above, and
-    /// [`SessionError::Client`] if the rewind itself rejects the inputs.
+    /// [`SessionError::Client`] if the rewind itself rejects the inputs, or
+    /// the response fails the noise-margin self-check
+    /// ([`ClientError::NoiseMarginExceeded`], ADR-0064) — a corrupted or
+    /// tampered answer, or one decoded against a wrong hint. That is an
+    /// error, never an outcome: it must not read as [`Outcome::Zero`].
     pub fn finish(&mut self) -> Result<Outcome, SessionError> {
         let slot = self
             .in_flight

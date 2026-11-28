@@ -723,8 +723,10 @@ if (complete) {
   // Absence is exactly zero — and the UI must say *why* rather than just
   // printing 0.
   check(
-    "an absent address in a complete set shows 0 and explains that absence means zero",
-    absent?.isZero === true && /absent from the complete/.test(absent?.text ?? ""),
+    "an absent address in a complete set shows 0 and says the absence is server-reported, not authenticated",
+    absent?.isZero === true &&
+      /reported absent from the complete nonzero-balance set/.test(absent?.text ?? "") &&
+      /unauthenticated/.test(absent?.text ?? ""),
     JSON.stringify(absent?.text ?? "").slice(0, 160),
   );
 } else {

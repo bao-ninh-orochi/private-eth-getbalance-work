@@ -643,6 +643,12 @@ fn finish_without_a_query_is_refused() {
 /// failure — checked over both regimes: single-byte flips (which should
 /// mostly be absorbed, and correct when they are) and gross corruption of
 /// the whole payload (which must be caught).
+///
+/// Since ADR-0064 "caught" has a stronger meaning for the second regime:
+/// unstructured corruption leaves a uniform rounding residual, which the
+/// noise-margin self-check turns into `STATUS_ERROR` — it no longer falls
+/// through the fingerprint scan as `STATUS_ZERO` (a silent `0x0`). The
+/// test asserts that (`caught_as_error > 0`), not only the safety property.
 #[test]
 fn a_corrupted_response_never_becomes_a_wrong_balance() {
     let server = build_server();
@@ -656,6 +662,7 @@ fn a_corrupted_response_never_becomes_a_wrong_balance() {
 
     // Runs one lookup whose response bytes are mangled by `mangle`, and
     // returns `Some(balance)` if the ABI reported FOUND.
+    let caught_as_error = std::cell::Cell::new(0usize);
     let run = |mangle: &dyn Fn(&mut Vec<u8>)| -> Option<u128> {
         let n = put_input(&addr);
         assert!(risepir_query(n) > 0, "{}", last_error());
@@ -673,7 +680,13 @@ fn a_corrupted_response_never_becomes_a_wrong_balance() {
         }
         match risepir_finish() {
             STATUS_FOUND => Some(balance_of(&output())),
-            STATUS_DECODE_FAILED | STATUS_ZERO | STATUS_ERROR => None,
+            STATUS_ERROR => {
+                if last_error().contains("noise-margin") {
+                    caught_as_error.set(caught_as_error.get() + 1);
+                }
+                None
+            }
+            STATUS_DECODE_FAILED | STATUS_ZERO => None,
             other => panic!("unexpected status {other}"),
         }
     };
@@ -704,11 +717,53 @@ fn a_corrupted_response_never_becomes_a_wrong_balance() {
     // Regime 2: gross corruption, well past any noise budget. This must
     // never come back as a number — and if it somehow does, that number
     // must still be the true balance.
+    //
+    // Only each segment's payload words are mangled. The LEB128 length
+    // prefix in front of them has to survive: corrupting it is rejected at
+    // the wire boundary and never reaches `finish`, which is how this regime
+    // went unexercised before ADR-0064's assertion below existed.
+    let payload_ranges = |body: &[u8]| -> Vec<std::ops::Range<usize>> {
+        let mut pos = HEADER;
+        let mut out = Vec::new();
+        for _ in 0..ARITY {
+            let (mut len, mut shift) = (0usize, 0u32);
+            loop {
+                let b = body[pos];
+                pos += 1;
+                len |= usize::from(b & 0x7F) << shift;
+                shift += 7;
+                if b & 0x80 == 0 {
+                    break;
+                }
+            }
+            out.push(pos..pos + 4 * len);
+            pos += 4 * len;
+        }
+        out
+    };
+    //
+    // The XOR masks 0x80 and 0xC0 flip only high bits, which move a cell by a
+    // multiple of the plaintext scale or by less than the margin: they are
+    // allowed to read as `STATUS_ZERO` (the documented Δ-aligned residual,
+    // ADR-0064) as well as to error. The pseudo-random garbling is not
+    // structured and must error.
     let mut caught = 0usize;
-    for mask in [0x80u8, 0xC0, 0xFF] {
+    for mask in [
+        0x80u8, 0xC0, 0xFF, 0x00, /* 0x00: pseudo-random garbling */
+    ] {
         let got = run(&move |body: &mut Vec<u8>| {
-            for b in body.iter_mut().skip(HEADER) {
-                *b ^= mask;
+            let mut xorshift = 0x9E37_79B9_7F4A_7C15u64;
+            for r in payload_ranges(body) {
+                for b in &mut body[r] {
+                    if mask == 0 {
+                        xorshift ^= xorshift << 13;
+                        xorshift ^= xorshift >> 7;
+                        xorshift ^= xorshift << 17;
+                        *b = xorshift as u8;
+                    } else {
+                        *b ^= mask;
+                    }
+                }
             }
         });
         match got {
@@ -722,6 +777,11 @@ fn a_corrupted_response_never_becomes_a_wrong_balance() {
     assert!(
         caught > 0,
         "wholesale corruption was never caught; the integrity checks went unexercised"
+    );
+    assert!(
+        caught_as_error.get() > 0,
+        "no corrupted response was reported as a noise-margin error; unstructured \
+         corruption is falling through the scan again (ADR-0064)"
     );
 }
 

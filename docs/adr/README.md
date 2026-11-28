@@ -119,7 +119,7 @@ which kills the classic "walk plain state" enumeration recipe — *except for us
 because `HashedAccountState` is already in our key space. A decision the brief made
 for other reasons turns out to solve a problem it didn't know existed.
 
-### ADR-0009 — Value = `key_tag ‖ balance ‖ checksum`; 64-bit-effective fingerprint; hard-fail on overflow **[REVISED — folds in the 64-bit-fingerprint decision; u64 rejection RE-EXAMINED and UPHELD under the corrected Lemma 2, ADR-0042]**
+### ADR-0009 — Value = `key_tag ‖ balance ‖ checksum`; 64-bit-effective fingerprint; hard-fail on overflow **[REVISED — folds in the 64-bit-fingerprint decision; u64 rejection RE-EXAMINED and UPHELD under the corrected Lemma 2, ADR-0042]** **[AMENDED IN PART by ADR-0064 — the "Residual" paragraph below: noise or tampering that corrupts a fingerprint cell is now an error unless the shift is a multiple of Δ; the checksum and `key_tag` decisions are unchanged]**
 
 **Chosen:** the SCF keeps its 32-bit positioning fingerprint; the **value** carries
 `key_tag(32b) ‖ balance(96b) ‖ checksum(16b)` (widths tunable). `key_tag = H₂(address)`
@@ -153,6 +153,9 @@ single combined tag `H(address‖balance)` would make a corrupted real account l
 the untagged DB). Tunable: narrower tags trade FP/corruption resistance for size.
 **Residual:** if noise corrupts an SCF-*fingerprint* cell the scan misses and we answer
 `0x0` — inherent to the filter layer, documented, not fixable here.
+*(Amended by ADR-0064: the noise-margin self-check now turns corruption of that kind
+into an error. What stays `0x0` is a shift by an exact multiple of Δ, which adds no
+noise and cannot be told from an absent key.)*
 **Re-examined under RisePIR's corrected Lemma 2 (2026-07-31, ADR-0042 — read that for
 the derivation).** Upstream widened `fingerprint_bits` to u64 for its own paper-parity
 reasons, which forced the question of whether the rejection above still holds against
@@ -4597,3 +4600,44 @@ In the browser `#get`/`#post` read through one `readBodyCapped`: a declared `Con
 **Rejected:** calling `pollHead()` in a `finally` for every outcome (also constant, but it doubles `/head` load); suppressing the periodic poll after a lookup (a gap is itself a signal and the poll doubles as the liveness display); a native negative cache (above).
 
 **Status:** implemented for #63.
+
+### ADR-0064 — A noise-margin self-check turns detectable corruption into an error; the Δ-aligned shift is a documented residual **[NEW]**
+
+**Context:** issue #60. In complete mode a corrupted read of the fingerprint or `key_tag` cells made the slot scan miss, which is `Lookup::NotFound`, which complete mode reports as `0x0` (ADR-0015). `DecodeFailed` fired only when fingerprint and `key_tag` both matched and the 16-bit checksum then failed. So an on-path attacker who garbled a response, or a client holding a wrong or poisoned hint (#81), got a silent zero for an account that may hold funds. The threat model said such tampering "is caught by the checksum with overwhelming probability"; in complete mode that was false.
+
+**Two classes, and only one can be detected.** Decoding rounds `resp - sᵀH` to the nearest multiple of `Δ = 2^(32-pb)`, so every decoded cell is in range and rounding hides everything. What survives is the rounding residual `e = (resp - sᵀH) - Δ·m` per cell.
+1. **Unstructured corruption** (bit flips, garbling, truncation, a wrong or corrupted hint, a wrong-lineage response): `e` is uniform over `(-Δ/2, Δ/2]` instead of the small LWE noise an honest response carries. **Detectable.**
+2. **Structured shifts**: the response shifted by `Δ·x` on chosen columns. This adds no noise; it is exactly the honest response for a database whose cells differ by `x`. The layout is public, so an operator or on-path party can add `Δ` on the fingerprint cell of every slot of every row group with no knowledge of the queried row, forcing `NotFound` (so `0x0`) with probability 1. **Not distinguishable from a genuinely absent key** without authenticating the database (verifiable PIR, threat-model §4.2). This is stronger than the issue says: forcing a zero needs no guess; only forging a different non-zero balance has to pass the 16-bit checksum (about `2^-16` per attempt).
+
+So the rule this ADR can honestly enforce is: never turn *detectable* corruption into a number or a zero; document the rest.
+
+**Chosen.**
+1. **The gate.** In `RisePirClient::finish_observed`, after the rewind and before the delta apply and the slot scan, per segment: decode the response as is, then with every word shifted by `+t` and by `-t` (`t = Δ/4 = 2^(30-pb)`, wrapping), and require identical cells. `round(y ± t) = round(y)` iff `-Δ/4 <= e < Δ/4`. Failure is the new `ClientError::NoiseMarginExceeded { segment }`. It uses only each backend's public `client_decode`, so there is no IKPIR change. The per-backend shifted copy lives next to the per-backend rewind in `rewind.rs` (`ResponseRewind::offset_response`, implemented for both Simple and Frodo; same arithmetic).
+2. **Detection power.** Each corrupted cell survives with probability 1/2, so a wholly garbled queried row of `row_width` = 88 cells (deployment) survives with `2^-88`; a single corrupted cell with 1/2. A wrong or poisoned hint makes `sᵀH' != sᵀH` in every column, so every lookup against it now errors where it used to read `NotFound`: this is what makes #81's "a poisoned cache persists silently" non-silent without a server change. Single high-bit flips (a multiple of `Δ`) are class 2 and pass the gate; they are then caught only by the fingerprint, `key_tag` and checksum, or become `NotFound`.
+3. **Surfaces.** `risepir-rpc`: `RpcError::IntegrityFailed`, JSON-RPC `-32000`, "response failed the integrity self-check (possible corruption or tampering); refusing to answer. If this persists, restart the client to fetch a fresh hint." It is distinct from `DecodeFailed` (a checksum mismatch) and from the generic `Client` error (`-32603 internal error`), and a measurement run (`probe`) treats it like `DecodeFailed`, as a defect to stop on. Wasm: `SessionError::Client(..)` becomes `STATUS_ERROR` with the message; no new ABI status. `web/app.js`: one sentence for this error (no suggestion to retry, ADR-0063), and the complete-mode zero copy no longer says absence "is exactly a zero balance": it reads "reported absent from the complete nonzero-balance set; this report is unauthenticated (see the threat model)", and the two other places that said "absence means exactly 0" now say "reported as 0".
+4. **`NotFound` in complete mode stays `0x0`.** Making it an error would break every legitimate empty-account lookup, the common case on mainnet. The honest statement is the residual above.
+
+**The window, and the false-reject evidence.** `Δ/4` rather than `Δ/3` or `Δ/2 - margin`. IKPIR picks the largest `pb` with `Δ/2 >= ~8.1 sigma_worst` or more (the range is `[8.1, 32)` because `pb` is an integer, where `sigma_worst = sigma * sqrt(R) * (p-1)` is the all-cells-at-`p` bound), so `Δ/4 >= 4.05 sigma_worst`. Real cells are close to uniform in `[0, p)`, which gives `sigma_typ = 0.58 sigma_worst`, so the window is at least `7 sigma_typ`. Measured (`noise_margin_probe`, an `#[ignore]`d test):
+- Test geometry (`pb = 10`, 1,024 rows per segment, `n = 512`, the real backend): 400 lookups, 800 slices; the worst cell's `|e|/Δ` is 0.019 (the window is 0.25).
+- Deployed parameters (`n = 1275`, `sigma = 6.4`, `pb = 8`, `R = 54,384`, an 88-cell slice), Monte Carlo of the actual noise term `Σ_R e_R·D[R, col]`, 35,200 cells: `sigma_eff` 222.6k (analytic 220.6k), max `|e|/Δ` 0.060, none outside `Δ/4`; `Δ/4 = 18.8 sigma_typ` (11.0 `sigma_worst`).
+- The tightest point the parameter selection can pick (same `R`, `pb`, with `sigma` raised to 17.4 so `Δ/2 = 8.1 sigma_worst`): `sigma_eff` 574.7k, max `|e|/Δ` 0.132 over 35,200 cells, none outside; `Δ/4 = 7.3 sigma_typ`. A Gaussian tail at 7.3 sigma is `2.9e-13` per cell, so `~5e-11` per lookup (2 segments x 88 cells). Because the sample maximum of 35,200 cells (0.132) is below the 0.15 threshold and the per-lookup rate is that small, the window stays at `Δ/4`.
+- `honest_decodes_never_trip_the_margin` (600 honest lookups, present and absent, five independently built databases, both Simple and Frodo) never trips.
+A false reject is a loud error, never a wrong answer, and the operator, who chooses the database, can already refuse service. If the window ever has to widen, `t = Δ/3` is the next step.
+
+**Cost: measured.** Three decodes would have tripled the decode matvec (`sᵀ·H`, 1275 x 54,296 per segment, 69 M multiply-adds). Avoided: `build_query` calls `client_precompute_decodes` on each segment's in-flight slot (the `PrecomputingPirBackend` path; `RisePirClient::build_query` now requires that bound, which both shipped backends meet), so `c = sᵀ·H` is computed once, before the request is sent, and every decode in `finish` is `O(C)`. `client_patch_state` keeps `c` exact across `collect_garbage`. Measured at the deployed per-segment geometry with `decode_cost_probe` (release, native, per segment; the database is not needed because decode timing does not depend on the data):
+
+| | before | with the gate, plain 3 x decode | with the gate, precomputed (implemented) |
+|---|---|---|---|
+| `finish` decode, 8 threads | 8-11 ms | 24-34 ms | 0.05 ms |
+| `finish` decode, 1 thread | 13-23 ms | 40-70 ms | 0.04 ms |
+| `build_query` extra | 0 | 0 | 9-10 ms (8 threads), 16 ms (1 thread) |
+
+So the lookup does the same single matvec as before and the gate costs about 40 microseconds per segment; the matvec has moved from `finish` to `build_query`, before the request goes out, and per lookup there are two segments. In the browser (no `rayon`) it is the single-thread figure, scaled by the wasm slowdown, and also moved rather than added. **Consequence:** a query that is built and never finished (cancelled, a failed request) has paid the matvec for nothing. A cancel is a rare event, and the cost is one matvec per segment (about 10 ms native, 8 threads).
+
+**What this does not do.** It does not detect a `Δ`-aligned shift (class 2), and it does not widen or key the checksum. Widening the checksum from 16 to 32 bits changes `value_bits` 144 to 160 and `cells_per_slot` 22 to 24 (`row_width` 88 to 96: +9% hint, `A` and answer), needs an ADR-0042-style re-derivation, a new `RPST` state version (stored values carry the old checksum), a full re-bootstrap and a lockstep client and server release. The only attacker it helps is an on-path one forging a different non-zero balance (`2^-16` to `2^-32` per attempt), which TLS closes; the operator who stores the data can forge consistently whatever the width. Keying the checksum with the address buys nothing against that attacker (a shift needs no address) and the operator knows every address. If it is ever needed, widen to 32 bits with the next planned format change, not on its own. The cache-eviction hook for a margin failure in `web/pir.js` is a separate change (#81 part 2).
+
+**Rejected:** making `NotFound` an error in complete mode (breaks every empty-account lookup); a bare 3 x decode without the precompute (triples the matvec); a new ABI status for the browser (the message already reaches the page and the page's copy is one sentence); widening or keying the checksum now (above).
+
+**Operator.** Rebuild the web assets (`cargo run -p xtask --release -- web`) and restart the server; no wire, store or state format moves. Clients should be updated together: an old client has no gate and keeps reading a corrupted response as `0x0`.
+
+**Status:** implemented for #60. ADR-0009's "Residual" paragraph is amended by it.

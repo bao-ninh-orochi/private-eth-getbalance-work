@@ -135,11 +135,31 @@ primitive, not carried on the wire, so it is not a runtime check.
 
 **Without TLS this assumption silently widens.** Plain HTTP means anyone
 on-path can *be* the operator (swap `/setup`, serve their own answers).
-An active MITM tampering with individual response bytes is caught by the
-checksum with overwhelming probability (it cannot steer LWE-decoded cells
-without the client's secret), but wholesale session replacement is
-indistinguishable from a different operator. TLS is therefore a hard
-prerequisite for any deployment where "the operator" is meant to name a
+An active MITM tampering with a response falls into one of three classes
+(ADR-0064), only the first of which the client can detect:
+
+1. *Unstructured corruption* (bit flips, garbling, a wrong or poisoned hint, a
+   wrong-lineage response) leaves a rounding residual that is uniform instead
+   of small LWE noise. The client's noise-margin self-check turns it into an
+   error (`NoiseMarginExceeded`, JSON-RPC `-32000`): a corrupted queried row of
+   88 cells slips through with probability `2^-88`, a single cell with 1/2.
+   (The checksum alone did not do this: in complete mode a corrupted
+   fingerprint or `key_tag` cell makes the scan miss, which reads as `0x0`.)
+2. *Structured shifts*, by an exact multiple of the plaintext scale, add no noise
+   and are indistinguishable from a database with different contents. The
+   layout is public, so an on-path party or the operator can add one on the
+   fingerprint cell of every slot with no knowledge of the queried row and
+   force a present account to read as absent: `0x0` in complete mode,
+   probability 1. Forging a different non-zero balance additionally has to pass
+   the 16-bit checksum (about `2^-16` per attempt). **Undefended** against the
+   operator by design (above), and against an on-path attacker until TLS (below).
+   The web UI therefore says a complete-mode zero is *reported* absent and
+   unauthenticated. The checksum is not widened or keyed (ADR-0064): that only
+   helps against the on-path forger of a non-zero balance, which TLS closes.
+3. *Wholesale session replacement* is indistinguishable from a different
+   operator.
+
+TLS is therefore a hard prerequisite for any deployment where "the operator" is meant to name a
 specific party — until then, trust extends to the network path.
 
 **As of 2026-07-26 the public deployment has TLS** (Caddy + Let's Encrypt in
@@ -259,8 +279,8 @@ rows or cells) and observes anything that reveals whether the client accepted
 the answer: a retry of the same address, a follow-up request that exists only
 on one outcome, a different timing, or a consumer that re-queries after an
 error. If the queried row lies in the corrupted region the answer fails the
-client's checks (the checksum and `key_tag` of ADR-0009, the noise margin); if
-it lies outside, the answer is accepted. One lookup therefore leaks one bit
+client's checks (the checksum and `key_tag` of ADR-0009, the noise margin of
+ADR-0064); if it lies outside, the answer is accepted. One lookup therefore leaks one bit
 about the queried bucket, and repeating the lookup with different regions
 narrows it. The server needs no break of LWE and learns nothing from the
 query ciphertext itself.
@@ -560,5 +580,6 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | Adversary grinds colliding account keys to stop following (#54) | the cheap `Shadowed` pair (~2^28.5) is harmless (ADR-0055); an identity-collision pair (~2^44.5) or `TableFull` (≥2^49) is quarantined and following continues (ADR-0056, §7); past 1024 keys following stops (`QuarantineFull`, fail-closed, loud) |
 | Two attacker-chosen alias keys split across blocks read each other's balance | **undefended, narrowed** (§7, ADR-0056) — detecting it needs a map of every key; only the two colliding attacker keys are affected; a victim collision is 2^89 |
 | An old client ignores `x-risepir-quarantine` | unsafe only for a quarantined (attacker-created) key — ship the new wasm promptly (§7) |
-| LWE noise corrupts an SCF fingerprint cell → silent `0x0` | inherent to the filter layer, documented (ADR-0009 residual) |
+| LWE noise, a corrupted response, or a wrong hint corrupts an SCF fingerprint cell → silent `0x0` | **detected unless the shift is a multiple of Δ** (§4.2, ADR-0064): the noise-margin self-check makes it an error; the aligned case is the row below |
+| A structured response shift (a multiple of Δ on the fingerprint cells) forces `0x0` in complete mode | **undefended** (§4.2, ADR-0064) — adds no noise, so it cannot be told from an absent key without verifiable PIR; needs no knowledge of the queried row; forging a non-zero balance also needs the 16-bit checksum (`2^-16` per attempt). The operator can always do it; an on-path attacker only without TLS. The UI says the zero is server-reported and unauthenticated |
 | Side channels in client decode | best-effort branchless scan upstream; a constant-time audit is out of scope (upstream SECURITY.md) |

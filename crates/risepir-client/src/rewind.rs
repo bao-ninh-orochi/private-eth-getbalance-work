@@ -1,5 +1,6 @@
-//! [`ResponseRewind`] — the per-backend index mapping for the response
-//! rewind's step 2 (`resp -= qᵀ·ΔD`).
+//! [`ResponseRewind`] — the per-backend response arithmetic: the index
+//! mapping for the rewind's step 2 (`resp -= qᵀ·ΔD`) and the uniform offset
+//! the noise-margin self-check (ADR-0064) decodes at.
 //!
 //! # Purpose
 //!
@@ -50,6 +51,11 @@ pub struct RewindOutOfRange {
 ///
 /// Implemented in this crate for both shipped backends — see the module
 /// docs for why the mapping lives here and not upstream.
+///
+/// It also carries [`Self::offset_response`], the one other thing that needs
+/// the concrete response type: the generic `Self::Response` cannot be
+/// shifted, and the noise-margin self-check (ADR-0064) must decode shifted
+/// copies using only each backend's public `client_decode`.
 pub trait ResponseRewind: IndexPirBackend {
     /// Subtract `qᵀ·Δ` (mod 2³²) from `resp` in place, for one segment.
     ///
@@ -70,6 +76,16 @@ pub trait ResponseRewind: IndexPirBackend {
         resp: &mut Self::Response,
         deltas: &BTreeMap<(u32, u16), i64>,
     ) -> Result<(), RewindOutOfRange>;
+
+    /// `resp` with `offset` added (mod 2³²) to **every** word.
+    ///
+    /// Decoding computes `round(word − c)` per cell, so adding `t` moves each
+    /// cell's rounding residual `e` to `e + t`; the rounded cell is unchanged
+    /// iff `e + t` still lies in `[−Δ/2, Δ/2)`. The noise-margin self-check
+    /// uses this at `±Δ/4` (ADR-0064). The offset is applied to the whole
+    /// response, not only the queried slice, which is harmless: decoding
+    /// reads only that slice.
+    fn offset_response(resp: &Self::Response, offset: u32) -> Self::Response;
 }
 
 impl ResponseRewind for FrodoPirBackend {
@@ -88,6 +104,12 @@ impl ResponseRewind for FrodoPirBackend {
             *cell = cell.wrapping_sub(q.wrapping_mul(d as u32));
         }
         Ok(())
+    }
+
+    fn offset_response(resp: &FrodoResponse, offset: u32) -> FrodoResponse {
+        FrodoResponse {
+            a: resp.a.iter().map(|w| w.wrapping_add(offset)).collect(),
+        }
     }
 }
 
@@ -118,5 +140,10 @@ impl ResponseRewind for SimplePirBackend {
             *cell = cell.wrapping_sub(q.wrapping_mul(d as u32));
         }
         Ok(())
+    }
+    fn offset_response(resp: &SimpleResponse, offset: u32) -> SimpleResponse {
+        SimpleResponse {
+            a: resp.a.iter().map(|w| w.wrapping_add(offset)).collect(),
+        }
     }
 }

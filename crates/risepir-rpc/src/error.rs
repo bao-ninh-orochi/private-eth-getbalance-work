@@ -25,6 +25,14 @@ pub enum RpcError {
     /// reported as `0x0` or any other number; ADR-0009's whole point is
     /// that this must be a loud error, not a silently wrong balance.
     DecodeFailed,
+    /// [`risepir_client::ClientError::NoiseMarginExceeded`]: the response
+    /// failed the noise-margin self-check (ADR-0064) — it was corrupted or
+    /// tampered with, or decoded against a wrong hint (a poisoned cache, a
+    /// mismatched lineage). Before the check such a read fell through the
+    /// fingerprint scan as `NotFound`, i.e. `0x0` in complete mode. Never a
+    /// result. A fresh hint (restarting the client) is the remedy if it
+    /// persists.
+    IntegrityFailed,
     /// The queried account is not in this deployment's *partial* tracked
     /// set (a `--partial` bootstrap with no complete snapshot). Absence
     /// only means "zero" for a complete nonzero set (ADR-0015); in a
@@ -63,6 +71,7 @@ impl fmt::Display for RpcError {
             Self::Pir(e) => write!(f, "PIR transport error: {e}"),
             Self::Client(e) => write!(f, "PIR client error: {e}"),
             Self::DecodeFailed => write!(f, "value decode failed (checksum mismatch)"),
+            Self::IntegrityFailed => write!(f, "response failed the integrity self-check"),
             Self::NotInTrackedSet => {
                 write!(f, "account is not in this partial deployment's tracked set")
             }
@@ -83,7 +92,11 @@ impl std::error::Error for RpcError {
         match self {
             Self::Pir(e) => Some(e),
             Self::Client(e) => Some(e),
-            Self::DecodeFailed | Self::NotInTrackedSet | Self::Stalled | Self::Quarantined => None,
+            Self::DecodeFailed
+            | Self::IntegrityFailed
+            | Self::NotInTrackedSet
+            | Self::Stalled
+            | Self::Quarantined => None,
         }
     }
 }

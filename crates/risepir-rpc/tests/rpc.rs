@@ -198,3 +198,56 @@ async fn end_to_end_json_rpc() {
         .expect("even the error response must be valid JSON");
     assert_eq!(malformed_body["error"]["code"], json!(-32700));
 }
+
+/// ADR-0054: when the PIR server has raised an integrity halt it answers
+/// `503 halted: ...` on every data route, and the JSON-RPC front end — which
+/// calls `/head` before anything else — must surface that as a clear
+/// JSON-RPC error. Never a balance (the store behind it may be wrong), and
+/// never a bare "internal error".
+#[tokio::test]
+async fn json_rpc_returns_an_error_not_a_balance_when_the_pir_server_is_halted() {
+    use risepir_http::HaltKind;
+
+    let handle = demo::spawn(test_config()).await;
+    let base = format!("http://{}/", handle.rpc_addr);
+    let http = reqwest::Client::new();
+    wait_for_block(&http, &base, 2).await;
+
+    let (addr, balance) = handle.demo_accounts[0];
+    let addr_hex = format!(
+        "0x{}",
+        addr.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+
+    // Healthy: the same call returns the known balance.
+    let ok = rpc(&http, &base, "eth_getBalance", json!([addr_hex, "latest"])).await;
+    assert_eq!(ok["result"], json!(format!("0x{balance:x}")), "{ok}");
+
+    handle
+        .node
+        .halt(HaltKind::Reconcile, "reconcile MISMATCH at block 2");
+
+    for (method, params) in [
+        ("eth_getBalance", json!([addr_hex, "latest"])),
+        ("eth_blockNumber", json!([])),
+    ] {
+        let resp = rpc(&http, &base, method, params).await;
+        assert!(
+            resp.get("result").is_none(),
+            "{method} must not answer while halted: {resp}"
+        );
+        assert_eq!(resp["error"]["code"], json!(-32000), "{resp}");
+        let message = resp["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("server halted:"), "{method}: {message}");
+        assert!(
+            message.contains("reconcile at block"),
+            "{method}: {message}"
+        );
+        // The operator-facing reason must not leak into a public answer.
+        assert!(!message.contains("MISMATCH"), "{method}: {message}");
+    }
+
+    // Local answers that carry no store data are unaffected.
+    let chain_id = rpc(&http, &base, "eth_chainId", json!([])).await;
+    assert_eq!(chain_id["result"], json!(format!("0x{TEST_CHAIN_ID:x}")));
+}

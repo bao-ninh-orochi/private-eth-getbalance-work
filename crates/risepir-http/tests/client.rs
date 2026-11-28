@@ -32,6 +32,13 @@ fn codec() -> ValueCodec {
 /// and serving on a real (ephemeral) TCP port and returning the base URL a
 /// [`PirHttpClient`] can reach it at.
 async fn spawn_node() -> (String, MockFeed) {
+    let (base, feed, _state) = spawn_node_with_state().await;
+    (base, feed)
+}
+
+/// [`spawn_node`], also handing back the [`NodeState`] being served, for a
+/// test that drives the node's own state (e.g. raises an integrity halt).
+async fn spawn_node_with_state() -> (String, MockFeed, Arc<NodeState>) {
     let cfg = MockConfig {
         seed: 0xC0FF_EE00_1234_5678,
         num_genesis_keys: 1_500,
@@ -67,7 +74,7 @@ async fn spawn_node() -> (String, MockFeed) {
     let server: RisePirServer<Segmented2aryScheme, SimplePirBackend> =
         RisePirServer::new(store, SimpleConfig::with_lwe_dim(LWE_DIM), value_codec, 0);
     let state = Arc::new(NodeState::new(server, DeltaRing::new(300), true));
-    let router = NodeState::router(state);
+    let router = NodeState::router(state.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -77,7 +84,7 @@ async fn spawn_node() -> (String, MockFeed) {
         axum::serve(listener, router).await.expect("axum::serve");
     });
 
-    (format!("http://{addr}"), feed)
+    (format!("http://{addr}"), feed, state)
 }
 
 /// `setup`/`head`/`answer` round trip over a real socket: bootstrap a
@@ -283,4 +290,48 @@ async fn non_200_status_surfaces_as_client_error() {
         risepir_http::ClientError::Status { status, .. } => assert_eq!(status, 409),
         other => panic!("expected ClientError::Status(409), got {other:?}"),
     }
+}
+
+/// ADR-0054: a halted server answers `503 halted: <kind> at block <n>`, and
+/// every client call surfaces it as `ClientError::Status` carrying that
+/// status and body (so a caller's error message says why) — never a panic,
+/// never an empty/zero success.
+#[tokio::test]
+async fn halted_server_surfaces_as_a_status_error_carrying_the_body() {
+    use risepir_http::{ClientError, HaltKind};
+
+    let (base, _feed, state) = spawn_node_with_state().await;
+    let pir = PirHttpClient::new(&base);
+    let bundle = pir.setup().await.expect("GET /setup before the halt");
+    let epoch = risepir_http::wire::lineage_epoch(&bundle.backend_params);
+
+    state.halt(HaltKind::Reconcile, "reconcile MISMATCH at block 0");
+
+    fn assert_halted<T: std::fmt::Debug>(what: &str, r: Result<T, ClientError>) {
+        match r {
+            Err(e @ ClientError::Status { .. }) => {
+                let ClientError::Status { status, body } = &e else {
+                    unreachable!()
+                };
+                assert_eq!(*status, 503, "{what}");
+                assert_eq!(body, "halted: reconcile at block 0", "{what}");
+                // The rendered error is what the JSON-RPC front end and the
+                // CLI show: it must carry both.
+                let text = e.to_string();
+                assert!(
+                    text.contains("503") && text.contains("halted: reconcile"),
+                    "{what}: {text}"
+                );
+            }
+            other => panic!("{what}: expected ClientError::Status(503), got {other:?}"),
+        }
+    }
+
+    assert_halted("head", pir.head().await);
+    assert_halted("setup", pir.setup().await.map(|_| ()));
+    assert_halted("recent", pir.recent().await);
+    assert_halted("sync", pir.sync(0, 1, &epoch, 32, 2).await);
+    assert_halted("answer", pir.answer(&[], &epoch, &[], 0).await);
+    // `/mode` stays up: it is a constant, not store state.
+    assert!(pir.mode().await.expect("GET /mode while halted"));
 }

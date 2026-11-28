@@ -182,7 +182,14 @@ function render(text) {
   renderRequestsTable(s);
 
   setText("rec-configured", g("risepir_reconcile_configured") === 1 ? "yes" : "no");
-  setHtml("rec-halted", g("risepir_reconcile_halted") === 1 ? tag("HALTED", "err") : tag("no", "ok"));
+  // `risepir_integrity_halted` (ADR-0054) covers every integrity halt, the
+  // reconcile-raised one included.
+  setHtml(
+    "rec-halted",
+    g("risepir_reconcile_halted") === 1 || g("risepir_integrity_halted") === 1
+      ? tag("HALTED", "err")
+      : tag("no", "ok"),
+  );
   const dark = g("risepir_reconcile_consecutive_dark");
   setHtml("rec-dark", dark > 0 ? tag(String(dark), "warn") : "0");
   setText("rec-totals", `${g("risepir_reconcile_checkpoints_total").toLocaleString()} checkpoints / ${g("risepir_reconcile_comparisons_total").toLocaleString()} comparisons`);

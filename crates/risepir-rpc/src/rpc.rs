@@ -132,6 +132,27 @@ impl From<RpcError> for JsonRpcError {
                  accounts whose balance changed since bootstrap are served — 0x0 would be a guess, \
                  and this endpoint never guesses)",
             ),
+            // ADR-0054: the PIR server has raised an integrity halt and
+            // answers `503 halted: <kind> at block <n>` on every data
+            // route (`/head` is the first one a lookup calls). Say so
+            // plainly rather than as an opaque "internal error".
+            RpcError::Pir(risepir_http::ClientError::Status { status: 503, body })
+                if body.starts_with("halted:") =>
+            {
+                let what: String = body["halted:".len()..]
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(120)
+                    .collect();
+                Self::new(
+                    -32000,
+                    format!(
+                        "server halted:{what} — the deployment's integrity check failed, so it has \
+                         stopped answering until its operator re-bootstraps it; refusing to return a \
+                         balance that may be wrong"
+                    ),
+                )
+            }
             other => Self::internal(other),
         }
     }

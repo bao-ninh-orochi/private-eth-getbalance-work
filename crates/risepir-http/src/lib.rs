@@ -94,7 +94,7 @@ pub use client::{ClientError, PirHttpClient};
 pub use measure::{CallStats, NetCall, NetSink, NetStats};
 #[cfg(feature = "server")]
 pub use node::{
-    BlockApplyOutcome, HealthVerdict, NodeState, ReconcileHealth, StopKind,
+    BlockApplyOutcome, HaltInfo, HaltKind, HealthVerdict, NodeState, ReconcileHealth, StopKind,
     DARK_ESCALATION_THRESHOLD, FOLLOW_STALL_SECS, MAX_ANSWER_BODY_BYTES,
 };
 #[cfg(feature = "server")]

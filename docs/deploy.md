@@ -28,9 +28,10 @@ recorded evidence).
   `debug_traceBlockByNumber` + `prestateTracer` — the per-block balance change set.
 - **Confirm** (default `https://ethereum-rpc.publicnode.com`, keyless, free): an
   *independent operator* whose `eth_getBalance` the follow loop diffs sampled
-  accounts against every `--reconcile-every` blocks. A mismatch halts following
-  (serving continues, labelled, at the last good block) — the never-wrong-answer
-  backstop against a buggy or lying feed.
+  accounts against every `--reconcile-every` blocks. A mismatch (re-checked once
+  before it counts) halts the deployment: it stops following *and stops
+  answering* (`503` on every data route) until it is re-bootstrapped (ADR-0054)
+  — the never-wrong-answer backstop against a buggy or lying feed.
 - We follow `finalized` (ADR-0007): `"latest"` on this endpoint is ~13 min behind
   the public chain's `"latest"`, by design, and reorg handling does not exist
   because finalized blocks cannot reorg.
@@ -738,7 +739,12 @@ would otherwise loop a state load (about 77 minutes on the deployed host) for
 a failure the restart cannot fix, and would burn the start limit; staying up
 keeps `GET /healthz` and `GET /metrics` readable. So "the unit is `active`"
 no longer means "following": point the external probe at `GET /healthz` and
-alert on a non-`200` (or on the host being unreachable).
+alert on a non-`200` (or on the host being unreachable). An *integrity* stop
+goes further (ADR-0054): the process stays up but answers `503` on the data
+routes, writes no more state, and leaves a `<state>.halted` marker that makes
+the next start refuse with **exit status 78** — which the unit lists under
+`RestartPreventExitStatus=78`, so systemd does not spin on it (§4 has the
+recovery).
 
 **State-file backup & restore (drill it once before trusting it):** the
 state file is atomic-by-rename and, as of `RPST2`, carries a whole-file
@@ -1063,11 +1069,28 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
     nothing). It keeps answering at that block, increasingly stale. Fix =
     re-bootstrap from a fresh snapshot (delete/replace the state file).
   - `follow_exit_kind=integrity` — state already applied may be wrong (a
-    reconcile mismatch, a corrupt stored value, a panicked follow task, a
-    prefetch block-number inconsistency). Fix = re-bootstrap; do not trust
-    the store, and never restart-and-hope into a drifted state. (A
-    follow-up change makes the server stop answering in this case; today it
-    still answers.)
+    reconcile mismatch that survived its re-check, a corrupt stored value, a
+    panicked follow task, a prefetch block-number inconsistency). The server
+    **fails closed** (ADR-0054): `/answer`, `/sync`, `/delta/{block}`,
+    `/setup`, `/head` and `/recent` answer `503` with `Retry-After: 3600` and
+    the body `halted: <kind> at block <n>` (`/healthz`, `/mode`, `/metrics`
+    and the status page stay up; `/healthz` carries `integrity_halt_*` lines
+    with the cause); the JSON-RPC front end returns `-32000 "server
+    halted: ..."`; no state or journal is written again, the shutdown save
+    included; and a `<state>.halted` marker is written beside the state file.
+    **Recovery is a re-bootstrap:** delete the state file and restart. The
+    marker is then cleared automatically (a marker with no state file beside
+    it is stale). While the marker *and* the state file both exist a start
+    prints the marker and exits with status 78 (`RestartPreventExitStatus=78`
+    in the systemd unit stops a restart loop on it). After an investigation
+    that concludes the halt was spurious, an operator may instead delete the
+    marker alone — deliberately, never by a restart-and-hope. Do not copy a
+    halted state file or its journal aside as a backup to restore from: it
+    holds the suspect block. A confirmed mismatch means downtime until the
+    re-bootstrap finishes; that is the price of never serving a store known
+    to disagree with an independent provider. A mismatch is re-checked once
+    (the reference is fetched again and our store re-read) before it halts,
+    so a single transient provider disagreement logs `DEGRADED` and does not.
 - **`DEGRADED` in the log** (ADR-0053) is the reconcile backstop being dark
   for a long streak — a safety net is down, following and answering
   continue. It was `CRITICAL` before ADR-0053, which is why the live log held
@@ -1100,6 +1123,11 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   follow_exit_kind=none
   follow_exit_reason=none
   degraded=none
+  integrity_halted=0
+  integrity_halt_kind=none
+  integrity_halt_block=0
+  integrity_halt_unix=0
+  integrity_halt_reason=none
   ```
   The first line is `ok <head>` whenever the deployment is healthy, unchanged;
   everything below it is additive `key=value` lines, every one always
@@ -1118,7 +1146,10 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
     `journal_broken`, `reconcile_not_configured` (a follow deployment run
     with `--reconcile-every 0`). `degraded=none` otherwise.
   - **`503`, first line `unhealthy <reason>[,<reason>…] <head>`** — any of:
-    `reconcile_halted` (a reconcile mismatch or verified-read error);
+    `reconcile_halted` (a reconcile mismatch or verified-read error) or
+    `integrity_halted` (any other integrity halt, ADR-0054 — the data routes
+    answer `503` too; the `integrity_halt_*` lines below `degraded=` say
+    which kind, at which block, and why);
     `follow_stopped_dead` / `follow_stopped_integrity` (the loop stopped, see
     `follow_exit_kind` / `follow_exit_reason` and the `CRITICAL` bullet above);
     `follow_not_alive` (the loop ended or panicked); `apply_stalled` (behind
@@ -1137,7 +1168,9 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   - `GET /metrics` mirrors this: `risepir_follow_configured`,
     `risepir_follow_alive`, `risepir_follow_last_apply_unix`,
     `risepir_follow_last_poll_unix`, and `risepir_healthy` (1 exactly when
-    `/healthz` would answer `200`).
+    `/healthz` would answer `200`); `risepir_integrity_halted` (ADR-0054) is 1
+    once the data routes answer `503`, whatever raised the halt, while
+    `risepir_reconcile_halted` stays 1 only for a reconcile-raised one.
 - **`GET /metrics` and `GET /status` (ADR-0039)** answer "is the follow loop
   behind, and by how much" without SSH-ing in and tailing a log — the gap
   that took 35 minutes to close by hand on 2026-07-28. `/metrics` is

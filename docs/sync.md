@@ -73,7 +73,8 @@ against `rpc`, drop in `exex` if a node exists.
 
 - **Continuous reconciliation.** Every K blocks, sample R tracked accounts and assert
   `store[addr] == eth_getBalance(addr, our_head)` against the reference RPC. Any
-  mismatch ⇒ the feed drifted ⇒ stop serving, re-bootstrap. Hard-refresh the ~32k
+  mismatch (confirmed by one re-check) ⇒ the feed drifted ⇒ stop serving
+  (`503`, ADR-0054), re-bootstrap. Hard-refresh the ~32k
   withdrawal addresses on a slow cadence (they are most exposed to accumulated error).
 - **Stall handling.** RPC hiccup or chain stall ⇒ keep serving the last good block,
   **labelled with its number**, report stalled, never guess a newer state.

@@ -46,7 +46,11 @@
 //!   or *integrity* — state already applied may be wrong (a reconcile
 //!   mismatch or verified-read error, a corrupt stored value, a prefetch
 //!   block-number inconsistency, a panicked follow task), so a
-//!   re-bootstrap is required. A supervisor records a panic or an
+//!   re-bootstrap is required, and the deployment **fails closed**
+//!   (ADR-0054): the data routes answer `503`, nothing is saved again, a
+//!   `<state>.halted` marker ([`crate::halt`]) is written, and the next
+//!   start refuses (exit 78) while that marker sits beside the state file.
+//!   A reconcile mismatch is re-checked once before it counts. A supervisor records a panic or an
 //!   unexpected return too: the loop can never just end. Reconciliation
 //!   *fetch* failures merely skip that sample (an unreachable reference
 //!   provider must not take the service down; only evidence of drift may).
@@ -87,7 +91,9 @@ use ikpir_common::SimpleConfig;
 use risepir_feed::rpc::{Address, FetchedBlock, RpcClient, RpcFeed};
 use risepir_feed::snapshot;
 use risepir_feed::FeedError;
-use risepir_http::{BlockApplyOutcome, NodeState, PirHttpClient, ReconcileHealth, StopKind};
+use risepir_http::{
+    BlockApplyOutcome, HaltKind, NodeState, PirHttpClient, ReconcileHealth, StopKind,
+};
 use risepir_proto::{keccak256, Backend, Balance, BlockDelta, Geometry, ValueCodec};
 use risepir_server::{DeltaRing, RisePirServer, ServerError};
 use segmented_cuckoo::Segmented2aryCuckooKVStore;
@@ -589,6 +595,16 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
         state::acquire_state_path(path)
             .unwrap_or_else(|e| die(format!("--state {}: {e}", path.display())))
     });
+
+    // ADR-0054: a previous run's integrity halt is persisted beside the
+    // state file as `<state>.halted`. Start on top of that state file and
+    // this process would resume following a store that may be wrong — so
+    // refuse (exit 78, which the systemd unit does not restart on). Checked
+    // *after* the lock above, so two racing starts cannot both clear it, and
+    // before anything reads the state file.
+    if let Some(path) = &cfg.state {
+        crate::halt::enforce_at_startup(path);
+    }
 
     // `--hard-refresh` (ADR-0040) is validated here, before any bootstrap
     // work — a `--snapshot` bootstrap can cost 16+ minutes, and a
@@ -1275,6 +1291,7 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
     }
     spawn_supervised_follow(
         node.clone(),
+        saver.clone(),
         follow_loop(
             feed,
             RpcClient::new(cfg.confirm_url.clone()),
@@ -1435,7 +1452,12 @@ fn log_patch_stats(through_block: u64, stats: &PatchStats) {
 /// the only one this method reports a duration for); for
 /// `Unchanged`/`NotDue`/`Busy` it is just a lock check, cheap enough that
 /// timing it costs nothing and there is no duration to publish for those
-/// anyway. All of `maybe_save`'s own retry/skip/logging semantics are
+/// anyway. A tick that finds the node halted (`SaveOutcome::Halted`,
+/// ADR-0054) writes nothing and publishes nothing. It is the saver that
+/// enforces that, not the follow loop's exit: the loop stopping does not stop
+/// the shutdown save, which would otherwise persist the store that just
+/// failed its integrity check. All of `maybe_save`'s own retry/skip/logging
+/// semantics are
 /// unchanged — this only adds the publish step around it.
 async fn record_save_tick(saver: &StateSaver, node: &NodeState) {
     let t0 = std::time::Instant::now();
@@ -1445,7 +1467,12 @@ async fn record_save_tick(saver: &StateSaver, node: &NodeState) {
         Ok(SaveOutcome::Saved { bytes, .. }) => {
             node.record_save_outcome(unix_now(), elapsed, bytes)
         }
-        Ok(SaveOutcome::Unchanged { .. } | SaveOutcome::NotDue | SaveOutcome::Busy) => {}
+        Ok(
+            SaveOutcome::Unchanged { .. }
+            | SaveOutcome::NotDue
+            | SaveOutcome::Busy
+            | SaveOutcome::Halted,
+        ) => {}
         Err(_) => node.record_save_failure(),
     }
 }
@@ -1458,7 +1485,14 @@ async fn record_save_tick(saver: &StateSaver, node: &NodeState) {
 /// each word it differently — or, as the old messages did for a reconcile
 /// mismatch, claim that serving stays at a last *good* block when the block
 /// that failed the check is the one already applied.
-async fn stop_following(node: &NodeState, kind: StopKind, msg: &str) {
+///
+/// For [`StopKind::Integrity`] it also raises the integrity halt on the node
+/// (via [`NodeState::record_follow_stop`], ADR-0054: the data routes answer
+/// `503` and the saver stops writing) and persists the `<state>.halted`
+/// marker through `saver` so a restart refuses to resume on the suspect
+/// state. `saver` is `None` for a deployment with no `--state` (nothing to
+/// protect on disk) and in tests.
+async fn stop_following(node: &NodeState, saver: Option<&StateSaver>, kind: StopKind, msg: &str) {
     let consequence = match kind {
         StopKind::Dead => {
             let head = node.with_server(|s| s.block()).await;
@@ -1469,7 +1503,9 @@ async fn stop_following(node: &NodeState, kind: StopKind, msg: &str) {
             )
         }
         StopKind::Integrity => "following has stopped and the state already applied may be wrong; \
-             a re-bootstrap is required (delete the state file and restart)"
+             this deployment now answers 503 on every data route, writes no further state, and \
+             will refuse to restart on the existing state file — a re-bootstrap is required \
+             (delete the state file and restart)"
             .to_string(),
     };
     critical(&format!(
@@ -1477,6 +1513,9 @@ async fn stop_following(node: &NodeState, kind: StopKind, msg: &str) {
         kind.as_str()
     ));
     node.record_follow_stop(kind, msg);
+    if kind == StopKind::Integrity {
+        crate::halt::persist_halt(node, saver.map(StateSaver::halt_marker_path));
+    }
 }
 
 /// What an `apply_block` error means for the store. [`ServerError`]'s
@@ -1496,12 +1535,12 @@ fn classify_apply_error(e: &ServerError) -> StopKind {
 /// Spawns `follow` and a supervisor that watches it (ADR-0053). The follow
 /// task's `JoinHandle` used to be dropped, so a panic — or any path that
 /// simply returned — ended following with nothing recorded anywhere.
-fn spawn_supervised_follow<F>(node: Arc<NodeState>, follow: F)
+fn spawn_supervised_follow<F>(node: Arc<NodeState>, saver: Option<Arc<StateSaver>>, follow: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let handle = tokio::spawn(follow);
-    tokio::spawn(supervise_follow(node, handle));
+    tokio::spawn(supervise_follow(node, saver, handle));
 }
 
 /// Awaits the follow task and records how it ended, if [`stop_following`]
@@ -1512,15 +1551,31 @@ where
 /// process is deliberately **not** exited: staying up keeps `GET /healthz`
 /// and `GET /metrics` readable, and a restart loop would repeat the
 /// state load (77 min on the deployed host) for nothing.
-async fn supervise_follow(node: Arc<NodeState>, handle: tokio::task::JoinHandle<()>) {
+async fn supervise_follow(
+    node: Arc<NodeState>,
+    saver: Option<Arc<StateSaver>>,
+    handle: tokio::task::JoinHandle<()>,
+) {
     match handle.await {
         Ok(()) => {
             if node.follow_exit().is_none() {
-                stop_following(&node, StopKind::Dead, "follow loop returned unexpectedly").await;
+                stop_following(
+                    &node,
+                    saver.as_deref(),
+                    StopKind::Dead,
+                    "follow loop returned unexpectedly",
+                )
+                .await;
             }
         }
         Err(e) if e.is_panic() => {
-            stop_following(&node, StopKind::Integrity, "follow task panicked").await;
+            stop_following(
+                &node,
+                saver.as_deref(),
+                StopKind::Integrity,
+                "follow task panicked",
+            )
+            .await;
         }
         Err(_) => {} // cancelled at shutdown
     }
@@ -1666,6 +1721,7 @@ async fn follow_loop(
             if update.block != n {
                 stop_following(
                     &node,
+                    cfg.saver.as_deref(),
                     StopKind::Integrity,
                     &format!(
                         "prefetch returned block {} while applying block {n}",
@@ -1688,6 +1744,7 @@ async fn follow_loop(
                             Err(e) => {
                                 stop_following(
                                     &node,
+                                    cfg.saver.as_deref(),
                                     StopKind::Integrity,
                                     &format!("verified read during credit filtering failed: {e}"),
                                 )
@@ -1731,6 +1788,7 @@ async fn follow_loop(
                     Err(e) => {
                         stop_following(
                                 &node,
+                                cfg.saver.as_deref(),
                                 StopKind::Integrity,
                                 &format!(
                                     "verified read while re-checking hard-refresh corrections failed: {e}"
@@ -1765,6 +1823,7 @@ async fn follow_loop(
                 Err(e) => {
                     stop_following(
                         &node,
+                        cfg.saver.as_deref(),
                         classify_apply_error(&e),
                         &format!("apply_block({n}) failed: {e}"),
                     )
@@ -1791,7 +1850,7 @@ async fn follow_loop(
             // outside any lock this loop holds (it holds none here).
             if let Some(saver) = &cfg.saver {
                 let n_items = node.with_server(|s| s.num_items()).await;
-                saver.append_delta(&delta, n_items).await;
+                saver.append_delta(&node, &delta, n_items).await;
                 // `GET /metrics`'s `risepir_journal_records_since_save` /
                 // `risepir_journal_broken` (ADR-0039) — published every
                 // block rather than only at rotation, so the gauge tracks
@@ -1900,7 +1959,7 @@ async fn follow_loop(
                 if let ReconcileOutcome::Halted(msg) = outcome {
                     // `reconcile()` already marked the health record halted;
                     // the funnel logs the CRITICAL and records the stop.
-                    stop_following(&node, StopKind::Integrity, &msg).await;
+                    stop_following(&node, cfg.saver.as_deref(), StopKind::Integrity, &msg).await;
                     return;
                 }
             }
@@ -2049,11 +2108,13 @@ enum ReconcileOutcome {
     /// logged — including, if applicable, a `DEGRADED` line for a
     /// prolonged dark-or-deferred streak.
     Continued,
-    /// A value mismatch or a verified-read error, from a normal candidate
-    /// or from draining the deferred reservoir (ADR-0036 §4) — both halt
-    /// through the exact same path. `reconcile` has already marked the
-    /// health record halted; the follow loop must stop via
-    /// [`stop_following`], logging the carried cause.
+    /// A value mismatch (one that survived its re-check, ADR-0054) or a
+    /// verified-read error, from a normal candidate or from draining the
+    /// deferred reservoir (ADR-0036 §4) — both halt through the exact same
+    /// path. `reconcile` has already raised the integrity halt on the node
+    /// ([`NodeState::halt`]); the follow loop must stop via
+    /// [`stop_following`], logging the carried cause and persisting the
+    /// halt marker.
     Halted(String),
 }
 
@@ -2221,10 +2282,10 @@ impl FailureLogger {
 
 /// One candidate's fetch-succeeded comparison against this deployment's own
 /// store: [`CompareOutcome::Matched`], or [`CompareOutcome::Halted`] after
-/// already marking the health record halted (a verified-read error or an
-/// actual value mismatch) — shared by
-/// `reconcile`'s normal-candidate loop and its reservoir drain so both halt
-/// through the exact same path.
+/// already raising the integrity halt ([`NodeState::halt`], ADR-0054) for a
+/// verified-read error or a value mismatch that survived its re-check —
+/// shared by `reconcile`'s normal-candidate loop and its reservoir drain so
+/// both halt through the exact same path.
 enum CompareOutcome {
     Matched,
     /// The cause, for the follow loop's `CRITICAL` ([`stop_following`]).
@@ -2234,40 +2295,73 @@ enum CompareOutcome {
 /// Runs one [`CompareOutcome`] comparison. `reservoir_entry` only changes
 /// the halt message's wording (naming that the address came from the
 /// deferred reservoir, ADR-0036 §4) — the halt behavior and the message's
-/// shape are otherwise identical to a normal candidate's, unchanged from
-/// before this ADR.
-async fn compare_one(
+/// shape are otherwise identical to a normal candidate's.
+///
+/// **A mismatch is re-confirmed before it halts** (ADR-0054). A confirmed
+/// mismatch now stops the deployment answering until it is re-bootstrapped
+/// (hours), so one disagreeing observation — a provider glitch, a load
+/// balancer serving a lagging node — is not enough. On a mismatch this
+/// fetches the reference value once more and re-reads ours: if the two now
+/// agree, that is logged `DEGRADED` and the sample counts as matched;
+/// otherwise (still different, or the re-check itself failed — a mismatch
+/// that cannot be cleared stays a mismatch) it halts. One re-check, not a
+/// retry loop: the point is to filter a transient, not to out-wait a real
+/// divergence.
+async fn compare_one<C: ConfirmSource>(
+    confirm: &C,
     node: &Arc<NodeState>,
     addr: &Address,
     n: u64,
     reference: Balance,
     reservoir_entry: bool,
 ) -> CompareOutcome {
-    let ours = match node.balance_of(&keccak256(addr)).await {
+    let key = keccak256(addr);
+    let ours = match node.balance_of(&key).await {
         Ok(v) => v.unwrap_or(0),
         Err(e) => {
-            node.mark_reconcile_halted();
             let suffix = if reservoir_entry {
                 " (this address was a deferred-reservoir entry, ADR-0036 §4)"
             } else {
                 ""
             };
-            return CompareOutcome::Halted(format!(
-                "verified read during reconcile failed: {e}{suffix}"
-            ));
+            let msg = format!("verified read during reconcile failed: {e}{suffix}");
+            node.halt(HaltKind::Reconcile, &msg);
+            return CompareOutcome::Halted(msg);
         }
     };
     if ours != reference {
-        node.mark_reconcile_halted();
+        let recheck = confirm.balance_at(addr, n).await;
+        let ours_again = node.balance_of(&key).await;
+        let detail = match (&recheck, &ours_again) {
+            (Ok(r2), Ok(o2)) if o2.unwrap_or(0) == *r2 => {
+                degraded(&format!(
+                    "reconcile at block {n} for 0x{}: a mismatch (store {ours} wei, independent provider \
+                     {reference} wei) cleared on re-check (both now {r2} wei) — treated as a transient \
+                     provider disagreement, not a halt; if this repeats, investigate the reference provider",
+                    hex20(addr)
+                ));
+                return CompareOutcome::Matched;
+            }
+            (Ok(r2), Ok(o2)) => format!(
+                "persisted on re-check (store {} wei, provider {r2} wei)",
+                o2.unwrap_or(0)
+            ),
+            (Err(e), _) => {
+                format!("the re-check fetch failed ({e}), so the mismatch could not be cleared")
+            }
+            (_, Err(e)) => format!("the re-check read of our own store failed ({e})"),
+        };
         let suffix = if reservoir_entry {
             " — this address was a deferred-reservoir entry (ADR-0036 §4), verified at the current checkpoint's block"
         } else {
             ""
         };
-        return CompareOutcome::Halted(format!(
-            "reconcile MISMATCH at block {n} for 0x{}: store says {ours} wei, independent provider says {reference} wei{suffix}",
+        let msg = format!(
+            "reconcile MISMATCH at block {n} for 0x{}: store says {ours} wei, independent provider says {reference} wei{suffix}; {detail}",
             hex20(addr)
-        ));
+        );
+        node.halt(HaltKind::Reconcile, &msg);
+        return CompareOutcome::Halted(msg);
     }
     CompareOutcome::Matched
 }
@@ -2430,7 +2524,7 @@ async fn reconcile<C: ConfirmSource>(
                 failures.log(addr, n, e);
                 results.push(SampleResult::FetchFailed);
             }
-            Ok(reference) => match compare_one(node, addr, n, *reference, false).await {
+            Ok(reference) => match compare_one(confirm, node, addr, n, *reference, false).await {
                 CompareOutcome::Matched => results.push(SampleResult::Matched),
                 CompareOutcome::Halted(msg) => {
                     failures.finish();
@@ -2486,7 +2580,7 @@ async fn reconcile<C: ConfirmSource>(
                 );
                 reservoir.requeue(addr);
             }
-            Ok(reference) => match compare_one(node, &addr, n, reference, true).await {
+            Ok(reference) => match compare_one(confirm, node, &addr, n, reference, true).await {
                 CompareOutcome::Matched => node.record_reservoir_check(),
                 CompareOutcome::Halted(msg) => {
                     node.set_reservoir_len(reservoir.len() as u64);
@@ -3007,6 +3101,7 @@ mod tests {
 
         stop_following(
             &node,
+            None,
             StopKind::Dead,
             "apply_block(6) failed: table is full",
         )
@@ -3022,11 +3117,11 @@ mod tests {
         assert_eq!(v.unhealthy, vec!["follow_stopped_dead", "follow_not_alive"]);
 
         // The first stop wins: a later, vaguer report cannot replace it.
-        stop_following(&node, StopKind::Integrity, "later").await;
+        stop_following(&node, None, StopKind::Integrity, "later").await;
         assert_eq!(node.follow_exit().unwrap().0, StopKind::Dead);
 
         let node = tiny_node(5, addr_for(1), 10).await;
-        stop_following(&node, StopKind::Integrity, "reconcile MISMATCH").await;
+        stop_following(&node, None, StopKind::Integrity, "reconcile MISMATCH").await;
         assert_eq!(node.follow_exit().unwrap().0, StopKind::Integrity);
         assert!(node
             .health_verdict(unix_now(), 5)
@@ -3086,10 +3181,233 @@ mod tests {
                 assert!(msg.contains("MISMATCH at block 3"), "{msg}");
                 assert!(msg.contains("store says 100 wei") && msg.contains("says 999 wei"));
                 assert!(!msg.contains("serving stays"), "{msg}");
+                assert!(msg.contains("persisted on re-check"), "{msg}");
             }
             ReconcileOutcome::Continued => panic!("a mismatch must halt"),
         }
         assert!(node.reconcile_health().halted);
+        // ADR-0054: the same call raised the integrity halt — one source of
+        // truth — with the specific cause and the head block.
+        assert!(node.is_halted());
+        let info = node.halt_info().unwrap();
+        assert_eq!(info.kind, HaltKind::Reconcile);
+        assert!(
+            info.reason.contains("MISMATCH at block 3"),
+            "{}",
+            info.reason
+        );
+        assert_eq!(info.block, 3);
+    }
+
+    /// A stub reference that answers from a script, one value per call
+    /// (`Err` = a failed fetch), and counts its calls.
+    struct Scripted {
+        answers: std::sync::Mutex<std::collections::VecDeque<Result<Balance, ()>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl Scripted {
+        fn new(answers: impl IntoIterator<Item = Result<Balance, ()>>) -> Self {
+            Self {
+                answers: std::sync::Mutex::new(answers.into_iter().collect()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl ConfirmSource for Scripted {
+        async fn balance_at(&self, _a: &Address, _b: u64) -> Result<Balance, FeedError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.answers.lock().unwrap().pop_front() {
+                Some(Ok(v)) => Ok(v),
+                _ => Err(FeedError::Rpc {
+                    method: "eth_getBalance".to_string(),
+                    detail: "stub: scripted failure".to_string(),
+                }),
+            }
+        }
+    }
+
+    async fn reconcile_one(
+        confirm: &Scripted,
+        node: &Arc<NodeState>,
+        addr: Address,
+    ) -> ReconcileOutcome {
+        let mut reservoir = DeferredReservoir::default();
+        reconcile(
+            confirm,
+            node,
+            3,
+            0,
+            &[(addr, 100u128)],
+            &[],
+            true,
+            8,
+            1,
+            &mut reservoir,
+        )
+        .await
+    }
+
+    /// ADR-0054 (R-A §3.3): a mismatch that clears on the re-check — the
+    /// provider disagreed once, then agreed with our store — is a DEGRADED
+    /// line, not a halt: the deployment keeps answering and following.
+    #[tokio::test]
+    async fn a_transient_mismatch_that_clears_on_recheck_does_not_halt() {
+        let addr = addr_for(7);
+        let node = tiny_node(3, addr, 100).await;
+        // First fetch: 999 (disagrees). Re-check fetch: 100 (agrees).
+        let confirm = Scripted::new([Ok(999), Ok(100)]);
+        let out = reconcile_one(&confirm, &node, addr).await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(confirm.calls(), 2, "exactly one re-check fetch");
+        assert!(!node.is_halted());
+        assert!(!node.reconcile_health().halted);
+        assert!(node.halt_info().is_none());
+        // It counted as a completed comparison, not a dark checkpoint.
+        assert_eq!(node.reconcile_health().comparisons_total, 1);
+    }
+
+    /// A mismatch that persists on the re-check halts (and only after the
+    /// re-check — two fetches, not one, not a retry loop).
+    #[tokio::test]
+    async fn a_persistent_mismatch_halts_after_one_recheck() {
+        let addr = addr_for(7);
+        let node = tiny_node(3, addr, 100).await;
+        let confirm = Scripted::new([Ok(999), Ok(999), Ok(100), Ok(100)]);
+        match reconcile_one(&confirm, &node, addr).await {
+            ReconcileOutcome::Halted(msg) => {
+                assert!(msg.contains("persisted on re-check"), "{msg}");
+                assert!(msg.contains("provider 999 wei"), "{msg}");
+            }
+            ReconcileOutcome::Continued => panic!("a persistent mismatch must halt"),
+        }
+        assert_eq!(confirm.calls(), 2, "one re-check, no retry loop");
+        assert!(node.is_halted());
+        assert!(node.reconcile_health().halted);
+    }
+
+    /// A mismatch whose re-check fetch *fails* cannot be cleared, so it
+    /// halts (fail closed: one disagreeing observation stands).
+    #[tokio::test]
+    async fn a_mismatch_whose_recheck_fetch_fails_halts() {
+        let addr = addr_for(7);
+        let node = tiny_node(3, addr, 100).await;
+        let confirm = Scripted::new([Ok(999), Err(())]);
+        match reconcile_one(&confirm, &node, addr).await {
+            ReconcileOutcome::Halted(msg) => {
+                assert!(msg.contains("re-check fetch failed"), "{msg}");
+            }
+            ReconcileOutcome::Continued => panic!("an unclearable mismatch must halt"),
+        }
+        assert!(node.is_halted());
+    }
+
+    /// A matching sample never triggers a re-check fetch (no extra provider
+    /// load on the happy path).
+    #[tokio::test]
+    async fn a_matching_sample_makes_no_recheck_fetch() {
+        let addr = addr_for(7);
+        let node = tiny_node(3, addr, 100).await;
+        let confirm = Scripted::new([Ok(100)]);
+        assert!(matches!(
+            reconcile_one(&confirm, &node, addr).await,
+            ReconcileOutcome::Continued
+        ));
+        assert_eq!(confirm.calls(), 1);
+    }
+
+    fn halt_test_saver(name: &str) -> (Arc<StateSaver>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "risepir-mainnet-halt-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.bin");
+        let saver = StateSaver::new(
+            path.clone(),
+            ValueCodec {
+                key_tag_bits: 32,
+                balance_bits: 96,
+                checksum_bits: 16,
+            },
+            true,
+            Duration::from_secs(3600),
+            None,
+            16,
+            None,
+        );
+        (Arc::new(saver), path)
+    }
+
+    /// The funnel: an Integrity stop halts the node and writes the marker
+    /// (kind, reason, block); a Dead stop does neither.
+    #[tokio::test]
+    async fn stop_following_persists_a_marker_for_integrity_only() {
+        let (saver, path) = halt_test_saver("funnel");
+        let marker_path = crate::halt::marker_path_for(&path);
+
+        let node = tiny_node(5, addr_for(1), 10).await;
+        stop_following(
+            &node,
+            Some(&saver),
+            StopKind::Dead,
+            "apply_block(6) failed: table is full",
+        )
+        .await;
+        assert!(!node.is_halted(), "a Dead stop keeps answering");
+        assert!(!marker_path.exists(), "a Dead stop persists nothing");
+
+        let node = tiny_node(5, addr_for(1), 10).await;
+        stop_following(&node, Some(&saver), StopKind::Integrity, "boom").await;
+        assert!(node.is_halted());
+        let m = crate::halt::read_marker(&marker_path).unwrap();
+        assert_eq!(m.kind, "integrity");
+        assert_eq!(m.reason, "boom");
+        assert_eq!(m.block, 5);
+        assert_eq!(
+            crate::halt::check_startup(&path),
+            crate::halt::StartupCheck::ClearStale,
+            "no state file beside it, so a start would only clear the marker"
+        );
+        std::fs::write(&path, b"state").unwrap();
+        assert!(matches!(
+            crate::halt::check_startup(&path),
+            crate::halt::StartupCheck::Refuse(_)
+        ));
+    }
+
+    /// A reconcile halt reaches the marker with its own kind and cause: the
+    /// halt `compare_one` raised wins over the funnel's generic one.
+    #[tokio::test]
+    async fn a_reconcile_halt_persists_its_own_kind_and_cause() {
+        let (saver, path) = halt_test_saver("reconcile-marker");
+        let addr = addr_for(7);
+        let node = tiny_node(3, addr, 100).await;
+        let confirm = Scripted::new([Ok(999), Ok(999)]);
+        let ReconcileOutcome::Halted(msg) = reconcile_one(&confirm, &node, addr).await else {
+            panic!("must halt");
+        };
+        stop_following(&node, Some(&saver), StopKind::Integrity, &msg).await;
+        let m = crate::halt::read_marker(&crate::halt::marker_path_for(&path)).unwrap();
+        assert_eq!(m.kind, "reconcile");
+        assert!(m.reason.contains("MISMATCH at block 3"), "{}", m.reason);
+        assert_eq!(m.block, 3);
+    }
+
+    /// A panicking follow task ends in an integrity halt *with* a marker,
+    /// through the supervisor.
+    #[tokio::test]
+    async fn a_panicking_follow_task_halts_and_persists_a_marker() {
+        let (saver, path) = halt_test_saver("panic-marker");
+        let node = tiny_node(1, addr_for(1), 1).await;
+        let handle = tokio::spawn(async { panic!("boom") });
+        supervise_follow(node.clone(), Some(saver), handle).await;
+        assert!(node.is_halted());
+        let m = crate::halt::read_marker(&crate::halt::marker_path_for(&path)).unwrap();
+        assert_eq!(m.reason, "follow task panicked");
     }
 
     /// A panicking follow future ends as an *integrity* stop with
@@ -3099,7 +3417,7 @@ mod tests {
     async fn a_panicking_follow_task_is_recorded_as_an_integrity_stop() {
         let node = tiny_node(1, addr_for(1), 1).await;
         let handle = tokio::spawn(async { panic!("boom") });
-        supervise_follow(node.clone(), handle).await;
+        supervise_follow(node.clone(), None, handle).await;
         assert_eq!(
             node.follow_exit(),
             Some((StopKind::Integrity, "follow task panicked".to_string()))
@@ -3109,7 +3427,7 @@ mod tests {
         // Same, through the spawning entry point (the supervisor is its
         // own task there, so wait for it to land).
         let node = tiny_node(1, addr_for(1), 1).await;
-        spawn_supervised_follow(node.clone(), async { panic!("boom") });
+        spawn_supervised_follow(node.clone(), None, async { panic!("boom") });
         for _ in 0..200 {
             if node.follow_exit().is_some() {
                 break;
@@ -3127,7 +3445,7 @@ mod tests {
     async fn supervisor_reports_an_unexpected_return_but_keeps_a_recorded_reason() {
         let node = tiny_node(1, addr_for(1), 1).await;
         let handle = tokio::spawn(async {});
-        supervise_follow(node.clone(), handle).await;
+        supervise_follow(node.clone(), None, handle).await;
         assert_eq!(
             node.follow_exit(),
             Some((
@@ -3139,9 +3457,9 @@ mod tests {
         let node = tiny_node(1, addr_for(1), 1).await;
         let n2 = node.clone();
         let handle = tokio::spawn(async move {
-            stop_following(&n2, StopKind::Integrity, "specific").await;
+            stop_following(&n2, None, StopKind::Integrity, "specific").await;
         });
-        supervise_follow(node.clone(), handle).await;
+        supervise_follow(node.clone(), None, handle).await;
         assert_eq!(
             node.follow_exit(),
             Some((StopKind::Integrity, "specific".to_string()))
@@ -3150,7 +3468,7 @@ mod tests {
         let node = tiny_node(1, addr_for(1), 1).await;
         let handle = tokio::spawn(std::future::pending::<()>());
         handle.abort();
-        supervise_follow(node.clone(), handle).await;
+        supervise_follow(node.clone(), None, handle).await;
         assert_eq!(node.follow_exit(), None);
         assert!(node.health_verdict(unix_now(), 1).healthy());
     }

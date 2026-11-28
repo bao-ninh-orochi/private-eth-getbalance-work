@@ -40,6 +40,11 @@ KillMode=mixed
 
 Restart=on-failure
 RestartSec=10
+# Exit 78 = "refusing to start: a <state>.halted marker sits beside the state
+# file" (ADR-0054). Restarting cannot clear it — only a re-bootstrap can
+# (delete the state file; deploy.md §4) — so a restart loop would only spin
+# on the same refusal until systemd's start limit, burying the real log line.
+RestartPreventExitStatus=78
 
 # The server needs no privileges beyond its own files and outbound HTTPS.
 NoNewPrivileges=true

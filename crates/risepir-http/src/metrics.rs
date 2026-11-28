@@ -292,6 +292,9 @@ pub(crate) struct Snapshot {
     /// /healthz` already reports (ADR-0027), rendered here as proper
     /// Prometheus counters/gauges instead of `key=value` text lines.
     pub reconcile: ReconcileHealth,
+    /// Whether an integrity halt has been raised (`NodeState::halt`,
+    /// ADR-0054) — the data routes are answering `503`.
+    pub integrity_halted: bool,
     /// Follow-loop liveness and the `GET /healthz` verdict (ADR-0053).
     pub follow: FollowSnapshot,
     /// Most recent state-save / journal outcome.
@@ -725,6 +728,14 @@ pub(crate) fn render(s: &Snapshot) -> String {
         &[],
         u8::from(s.reconcile.halted),
     );
+    write_metric(
+        &mut out,
+        "risepir_integrity_halted",
+        "Whether an integrity halt (reconcile mismatch, corrupt stored value, follow-task panic, ...) has stopped this deployment answering: the data routes return 503 until it is re-bootstrapped (ADR-0054).",
+        "gauge",
+        &[],
+        u8::from(s.integrity_halted),
+    );
 
     // ── follow-loop liveness / health verdict (ADR-0053) ─────────────────
     write_metric(
@@ -799,6 +810,7 @@ mod tests {
             setup_bytes: 4096,
             setup_regenerations: 2,
             reconcile: empty_reconcile(),
+            integrity_halted: false,
             follow: FollowSnapshot::default(),
             save: empty_save(),
             requests: BTreeMap::new(),

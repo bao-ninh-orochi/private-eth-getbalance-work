@@ -58,6 +58,7 @@ pub mod autosave;
 pub mod block_metrics_csv;
 pub mod demo;
 pub mod front;
+pub mod halt;
 pub mod hard_refresh;
 pub mod journal;
 pub mod mainnet;

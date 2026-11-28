@@ -20,7 +20,7 @@ use tower::ServiceExt;
 use ikpir_common::{SimpleConfig, SimplePirBackend};
 use risepir_client::{Lookup, RisePirClient};
 use risepir_feed::{Feed, MockConfig, MockFeed};
-use risepir_http::{wire, NodeState};
+use risepir_http::{wire, HaltKind, NodeState, StopKind};
 use risepir_proto::{AddressHash, Backend, BlockDelta, Geometry, ValueCodec};
 use risepir_server::{DeltaRing, RisePirServer};
 use segmented_cuckoo::{Segmented2aryCuckooKVStore, Segmented2aryScheme};
@@ -465,13 +465,22 @@ async fn healthz_reports_halted_after_a_mismatch() {
     let (state, _feed) = build_node();
     let app = NodeState::router(state.clone());
 
-    state.mark_reconcile_halted();
+    state.halt(HaltKind::Reconcile, "reconcile MISMATCH at block 0");
 
     let (status, body) = get(&app, "/healthz").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let text = String::from_utf8(body).unwrap();
     assert!(text.starts_with("unhealthy reconcile_halted 0\n"), "{text}");
     assert!(text.contains("reconcile_halted=1"));
+    // ADR-0054: the integrity halt is reported on its own lines too, with
+    // the operator-facing reason (which the data routes' `503` never carry).
+    assert!(text.contains("\nintegrity_halted=1\n"), "{text}");
+    assert!(text.contains("\nintegrity_halt_kind=reconcile\n"), "{text}");
+    assert!(text.contains("\nintegrity_halt_block=0\n"), "{text}");
+    assert!(
+        text.contains("\nintegrity_halt_reason=reconcile MISMATCH at block 0\n"),
+        "{text}"
+    );
 }
 
 fn now_unix() -> u64 {
@@ -538,6 +547,11 @@ async fn healthz_ok_first_line_unchanged() {
             "follow_exit_kind",
             "follow_exit_reason",
             "degraded",
+            "integrity_halted",
+            "integrity_halt_kind",
+            "integrity_halt_block",
+            "integrity_halt_unix",
+            "integrity_halt_reason",
         ]
     );
     assert!(text.contains("follow_configured=1\n"));
@@ -545,6 +559,8 @@ async fn healthz_ok_first_line_unchanged() {
     assert!(text.contains("follow_exit_kind=none\n"));
     assert!(text.contains("follow_exit_reason=none\n"));
     assert!(text.contains("degraded=none\n"));
+    assert!(text.contains("integrity_halted=0\n"));
+    assert!(text.contains("integrity_halt_kind=none\n"));
 }
 
 #[tokio::test]
@@ -578,7 +594,9 @@ async fn healthz_503_when_follow_stopped_integrity() {
     let (status, text) = healthz_text(&app).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
     assert!(
-        text.starts_with("unhealthy follow_stopped_integrity,follow_not_alive 0\n"),
+        text.starts_with(
+            "unhealthy integrity_halted,follow_stopped_integrity,follow_not_alive 0\n"
+        ),
         "{text}"
     );
     assert!(text.contains("follow_exit_kind=integrity\n"));
@@ -1026,4 +1044,195 @@ async fn seed_history_makes_seeded_blocks_immediately_servable() {
         coalesced,
         BlockDelta::coalesce(&deltas).expect("contiguous by construction")
     );
+}
+
+// ── ADR-0054: fail closed on an integrity halt ─────────────────────────
+
+/// Every route that serves store-derived data, as a `(method, uri)` for a
+/// node whose lineage epoch is `epoch`. `/delta/{block}` is deliberately
+/// asked for a block the ring does retain once blocks have been applied
+/// (here: none yet, so a *healthy* node answers 404 — the halted one must
+/// answer 503 before it even looks).
+fn data_routes(epoch: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("POST", format!("/answer?epoch={epoch}")),
+        ("GET", format!("/sync?from=0&to=1&epoch={epoch}")),
+        ("GET", format!("/delta/1?epoch={epoch}")),
+        ("GET", "/setup".to_string()),
+        ("GET", "/head".to_string()),
+        ("GET", "/recent".to_string()),
+    ]
+}
+
+async fn call(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (status, headers, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// A halted node answers nothing derived from the store: every data route
+/// is `503` with `retry-after: 3600`, `cache-control: no-store` and the
+/// short `halted: <kind> at block <n>` body (no reason text), while
+/// `/healthz` (503, with the reason), `/mode` and `/metrics` stay up.
+#[tokio::test]
+async fn halted_node_refuses_data_routes_with_503() {
+    let (state, _feed) = build_node();
+    let app = NodeState::router(state.clone());
+    let epoch = state.epoch().to_string();
+
+    // Sanity: before the halt these routes are served (so the 503s below
+    // are the halt's doing, not a malformed request).
+    let (st, _, _) = call(&app, "GET", "/head").await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = get(&app, "/setup").await;
+    assert_eq!(st, StatusCode::OK);
+    let resp = answer_response(&state, &app).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    assert!(state.halt(
+        HaltKind::Integrity,
+        "verified read failed: secret detail that must not leak"
+    ));
+    assert!(state.is_halted());
+
+    for (method, uri) in data_routes(&epoch) {
+        let (status, headers, body) = call(&app, method, &uri).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}");
+        assert_eq!(
+            headers.get("retry-after").map(|v| v.to_str().unwrap()),
+            Some("3600"),
+            "{method} {uri}"
+        );
+        assert_eq!(
+            headers.get("cache-control").map(|v| v.to_str().unwrap()),
+            Some("no-store"),
+            "{method} {uri}"
+        );
+        assert_eq!(body, "halted: integrity at block 0", "{method} {uri}");
+    }
+    // A real, well-formed answer request is refused too, not just the
+    // empty-bodied probes above.
+    let resp = answer_response(&state, &app).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // HEAD /setup (axum derives it from the GET handler) as well.
+    let (status, _, _) = call(&app, "HEAD", "/setup").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // What stays up.
+    let (status, body) = get(&app, "/mode").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, vec![1u8]);
+    let (status, body) = get(&app, "/metrics").await;
+    assert_eq!(status, StatusCode::OK);
+    let metrics = String::from_utf8(body).unwrap();
+    assert!(
+        metrics.contains("risepir_integrity_halted 1\n"),
+        "{metrics}"
+    );
+    // The refusals are classed, so they are visible in the error metrics.
+    assert!(
+        metrics.contains("risepir_request_errors_total{route=\"answer\",class=\"Halted\"}"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("risepir_request_errors_total{route=\"setup\",class=\"Halted\"}"),
+        "{metrics}"
+    );
+    let (status, body) = get(&app, "/healthz").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.starts_with("unhealthy integrity_halted 0\n"), "{text}");
+    assert!(text.contains("\nintegrity_halted=1\n"), "{text}");
+    assert!(text.contains("\nintegrity_halt_kind=integrity\n"), "{text}");
+    assert!(
+        text.contains(
+            "integrity_halt_reason=verified read failed: secret detail that must not leak"
+        ),
+        "{text}"
+    );
+}
+
+/// The halt records the head the node was at, so the `503` body says which
+/// block is suspect.
+#[tokio::test]
+async fn halt_records_the_head_block() {
+    let (state, mut feed) = build_node();
+    let app = NodeState::router(state.clone());
+    for _ in 0..3 {
+        let update = feed.next_block().unwrap().unwrap();
+        state.apply_block(&update).await.unwrap();
+    }
+    state.halt(HaltKind::Reconcile, "mismatch");
+    let (status, _, body) = call(&app, "GET", "/head").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body, "halted: reconcile at block 3");
+    assert_eq!(state.halt_info().unwrap().block, 3);
+}
+
+/// The first halt wins: a later report (the supervisor noticing the task
+/// ended, a second reconcile failure) never overwrites the specific cause,
+/// and reports that it did not raise the halt.
+#[tokio::test]
+async fn halt_is_idempotent_and_first_wins() {
+    let (state, _feed) = build_node();
+    assert!(!state.is_halted());
+    assert!(state.halt_info().is_none());
+    assert!(state.halt(HaltKind::Reconcile, "first"));
+    assert!(!state.halt(HaltKind::Integrity, "second"));
+    let info = state.halt_info().unwrap();
+    assert_eq!(info.kind, HaltKind::Reconcile);
+    assert_eq!(info.reason, "first");
+    // `record_follow_stop(Integrity)` after a reconcile halt keeps it too.
+    state.record_follow_stop(StopKind::Integrity, "follow stop");
+    assert_eq!(state.halt_info().unwrap().reason, "first");
+    // The reconcile gauge is set by a reconcile halt only.
+    assert!(state.reconcile_health().halted);
+}
+
+/// A non-reconcile integrity stop halts too, without claiming the reconcile
+/// check failed.
+#[tokio::test]
+async fn integrity_follow_stop_halts_answering_but_not_the_reconcile_gauge() {
+    let (state, _feed) = build_node();
+    let app = NodeState::router(state.clone());
+    state.record_follow_stop(StopKind::Integrity, "follow task panicked");
+    assert!(state.is_halted());
+    assert!(!state.reconcile_health().halted);
+    let (status, _, body) = call(&app, "GET", "/head").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body, "halted: integrity at block 0");
+}
+
+/// A `Dead` follow stop leaves the store consistent (stale, never wrong):
+/// every data route keeps answering, and only `/healthz` goes `503`.
+#[tokio::test]
+async fn dead_follow_stop_does_not_refuse_data_routes() {
+    let (state, _feed) = build_node();
+    let app = NodeState::router(state.clone());
+    state.record_follow_stop(StopKind::Dead, "apply_block(7) failed: table is full");
+    assert!(!state.is_halted());
+    for (path, ok) in [("/head", true), ("/setup", true), ("/recent", true)] {
+        let (status, _) = get(&app, path).await;
+        assert_eq!(status == StatusCode::OK, ok, "{path}");
+    }
+    let resp = answer_response(&state, &app).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (status, _) = get(&app, "/healthz").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }

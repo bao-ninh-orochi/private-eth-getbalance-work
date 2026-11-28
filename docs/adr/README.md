@@ -4223,7 +4223,7 @@ from either side.
 
 **Status:** implemented for #57.
 
-### ADR-0053 — A supervised follow loop and a tri-state /healthz **[NEW]**
+### ADR-0053 — A supervised follow loop and a tri-state /healthz **[NEW]** **[AMENDED IN PART by ADR-0054 — an integrity stop no longer leaves the service answering: the data routes return `503`, saves stop, and a persisted marker refuses a restart on the suspect state; the follow-loop funnel, `StopKind`, the heartbeat and the tri-state `/healthz` are unchanged]**
 
 **Context:** issue #70. `GET /healthz` returned `200` whatever the follow loop was doing. The loop itself was a detached `tokio::spawn` whose `JoinHandle` was dropped, and five `return` sites ended it silently (a prefetch block-number mismatch, two verified reads, a failed `apply_block`, a reconcile halt). Only the last one set any flag. A panic ended following with nothing recorded at all. The live log also held 295 `CRITICAL` lines, nearly all the benign reconcile dark/deferred streak of a catch-up, so a real `CRITICAL` was easy to miss.
 
@@ -4251,3 +4251,34 @@ from either side.
 - **Polling the `JoinHandle` from `/healthz`.** It would not see a loop that is wedged rather than ended; the heartbeat does.
 
 **Status:** implemented for #70 (the code part; the external probe and alerting are operator steps).
+
+### ADR-0054 — Fail closed on an integrity halt: stop answering, persist a marker, refuse to restart on it **[NEW]**
+
+**Context:** issue #56. When reconcile caught a mismatch, the block that failed the check was already applied, journaled and being served, and the follow loop merely stopped. The halt was an in-memory flag read only by `/healthz`. `/answer`, `/head`, `/sync` and the JSON-RPC front end kept answering from the store that had just been found wrong. The shutdown save (and any autosave tick before the loop exited) persisted that store and its hints and rotated the journal over the last good one. And a restart, which is routine on a spot instance, loaded the poisoned state and resumed following on top of it. The old log line said serving "stays at the last good block", which was false: it served the last *applied* block. ADR-0053 classified the stops and made them loud; it deliberately left the service answering.
+
+**Chosen:** an *integrity halt* is raised whenever the follow loop stops with `StopKind::Integrity` (a reconcile mismatch or verified-read error, `CorruptStoredValue`, a prefetch block-number inconsistency, a verified-read error while filtering credits or corrections, a panicked follow task). `StopKind::Dead` does not raise it: after ADR-0052 the store is consistent at its head, merely stale, and it keeps answering with `/healthz` at `503`.
+- **One source of truth.** `NodeState::halt(kind, reason)` records `{kind, reason, block, unix}` (first halt wins, idempotent) and sets an `AtomicBool`. `record_follow_stop(Integrity, ..)` and the reconcile mismatch path both end there. `risepir_reconcile_halted` stays, set only by a reconcile-kind halt; the new `risepir_integrity_halted` gauge covers every kind.
+- **Stop answering.** `/answer`, `/sync`, `/delta/{block}`, `/setup`, `/head` and `/recent` return `503` with `Retry-After: 3600`, `Cache-Control: no-store` and the body `halted: <kind> at block <n>`, classed `Halted` in the request-error metrics. Each handler checks the atomic first. The body carries fixed tokens only; the cause lives in `/healthz` and the marker. `/healthz`, `/mode`, `/metrics` and the static assets stay up, so the operator and the status page can see why. The in-process JSON-RPC front end calls `/head` first and maps the `503` to a `-32000 "server halted: ..."` error; the native client already treats any non-`200` as `ClientError::Status` with the body; the browser client already throws it, and the status page now names it.
+- **No state writes while halted.** `StateSaver::maybe_save`, `save_now` (the shutdown save included) and `append_delta` check `NodeState::is_halted()` and write nothing, logging once. The on-disk base and journal stay at whatever was last saved before the halt.
+- **Persist the halt.** The follow-loop funnel writes `<state>.halted`, a one-line JSON `{version, kind, reason, block, unix}`, atomically (tmp, fsync, rename, directory fsync). A write failure is logged `CRITICAL` and the in-memory halt stands.
+- **Refuse to restart on it.** `mainnet::spawn`, right after taking the state-path lock, checks the marker. Marker plus state file: print the marker and the recovery steps and exit with status 78. Marker without a state file (the operator deleted it to re-bootstrap): remove the stale marker and bootstrap. `ops/systemd/risepir.service` gets `RestartPreventExitStatus=78` so systemd does not spin on the refusal. Recovery is the already documented one, now enforced: delete the state file and re-bootstrap. Deleting only the marker is an explicit operator act for a halt that was investigated and found spurious. After a re-bootstrap the lineage epoch changes (ADR-0033), so any stale client gets a `409` and re-bootstraps itself; no new client logic.
+- **Re-confirm a mismatch before halting** (R-A §3.3). A confirmed mismatch now costs hours of downtime, so one disagreeing observation is not enough. On a mismatch `compare_one` fetches the reference once more and re-reads the store. If they now agree it logs `DEGRADED` and counts the sample as matched; if they still differ, or the re-check fetch fails (a mismatch that cannot be cleared stays one), it halts. One re-check, not a retry loop.
+
+**Why not roll back to a "last good block":** nothing defines one. Reconcile compares at most 8 accounts, drawn from the block's own changes, every 30 blocks, so a clean checkpoint certifies a handful of accounts, not the block 30 back; rolling back k blocks would serve unverified blocks while looking verified. A mismatch found while draining the deferred reservoir can implicate a block far older than the one being applied. And clients are the blocker: they have already ingested the deltas of the blocks being rolled back, the protocol has no negative delta, and `epoch = block` is monotone, so a retraction would need an inverse delta under a reused block number, which is a protocol change. Stopping, and re-bootstrapping into a new lineage, is the only recovery with defined semantics.
+
+**The availability trade-off, stated plainly:** a confirmed reconcile mismatch now means `503` on every data route until an operator deletes the state file and re-bootstraps, which is hours at the complete-set scale. Before, it meant serving a store known to disagree with an independent provider, which breaks the product's one binding rule. The re-confirm filters the transient cases that would otherwise cost that downtime for nothing. What it cannot filter is a real mismatch caused by the reference provider being wrong while the feed was right; reconcile cannot tell the two apart, so the cost is paid. Reconcile's strength (how many accounts it samples, #55) is a separate change and does not alter this policy.
+
+**Consequences:**
+- ADR-0053's "the service still answers after an integrity stop" no longer holds; every other ADR-0053 behaviour (funnel, `StopKind`, heartbeat, tri-state `/healthz`) is unchanged. `/healthz` gains `integrity_halted`, `integrity_halt_kind`, `integrity_halt_block`, `integrity_halt_unix` and `integrity_halt_reason`, appended after `degraded`, and an `integrity_halted` unhealthy reason for a non-reconcile halt.
+- `mock` and `demo` are never halted, so `/healthz` stays `200` for them.
+- The marker is also the second line of defence for a race the saver gate cannot close: a shutdown save that started in the instant before the halt landed. The state it wrote is then refused at the next start because the marker sits beside it.
+- Exit status 78 joins the exit codes an operator's supervisor must not blindly restart on.
+- `docs/threat-model.md` §6 and `docs/deploy.md` §4 describe the new behaviour.
+
+**Rejected:**
+- **In-process rollback.** See above.
+- **Staying up in a degraded "halted" mode after a restart,** serving only `/healthz`. It needs a second boot path that loads or fakes a `NodeState` for no gain over exit 78 plus the external probe. Revisit if the public page should say "halted" across a restart.
+- **Exiting the process on a halt.** Staying up keeps `/healthz` and `/metrics` readable and avoids a restart loop, as in ADR-0053. Only the *start* is refused.
+- **Halting on a single mismatch observation.** See the re-confirm above.
+
+**Status:** implemented for #56.

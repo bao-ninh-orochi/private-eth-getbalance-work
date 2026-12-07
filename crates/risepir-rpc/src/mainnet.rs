@@ -80,6 +80,28 @@
 //!   checkpoint could not verify is queued in a bounded reservoir and
 //!   drained a couple at a time once checkpoints resume normally (ADR-0036
 //!   §4) — deferring verification rather than skipping it outright.
+//! - Which blocks and which accounts a checkpoint compares is **unpredictable
+//!   to the feed provider** (ADR-0059, #55): every applied block independently
+//!   runs a checkpoint with probability `1/reconcile_every` from a
+//!   process-private CSPRNG, the accounts are a uniform draw (not the lowest
+//!   addresses) of the deduplicated touched set, and in complete mode one
+//!   withdrawal recipient is always drawn as well. Sampling bounds a feed that
+//!   corrupts *many* accounts; it does not catch a single-account, single-block
+//!   lie with any useful probability (`docs/threat-model.md` §6).
+//! - Each checkpoint also **cross-checks the whole block against the
+//!   reference** (ADR-0060, #55/#61): one `eth_getBlockByNumber(n, true)`
+//!   whose hash, parent hash, ordered transaction hashes and withdrawals must
+//!   equal the feed's and whose every sender must be in the feed's `changed`
+//!   set. A mismatch is re-fetched once and then halts like a value mismatch;
+//!   a `null` or failed reference answer is dark, never a halt.
+//! - A balance the feed sets to `0` only because the trace omitted the
+//!   account from `post` (ADR-0061, #77) is confirmed against the reference
+//!   **before** the block is applied (`confirm_zeroed`). A contradicted zero
+//!   holds the block back (re-fetched; the third contradiction at one height
+//!   stops following as *dead*, since nothing wrong was applied). A reference
+//!   that is unavailable or too far behind does not stall following: the block
+//!   is applied and the address is queued for the next checkpoint, which
+//!   confirms it before its ordinary candidates and halts on a mismatch.
 
 use std::collections::{HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -88,11 +110,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ikpir_common::SimpleConfig;
-use risepir_feed::rpc::{Address, FetchedBlock, RpcClient, RpcFeed};
+use rand::rngs::StdRng;
+use rand::seq::{index, IndexedRandom, SliceRandom};
+use rand::{Rng, SeedableRng};
+use risepir_feed::rpc::{Address, FetchedBlock, ReferenceBlock, RpcClient, RpcFeed};
 use risepir_feed::snapshot;
 use risepir_feed::FeedError;
 use risepir_http::{
-    BlockApplyOutcome, HaltKind, NodeState, PirHttpClient, ReconcileHealth, StopKind,
+    BlockApplyOutcome, BlockCheckResult, HaltKind, NodeState, PirHttpClient, ReconcileHealth,
+    StopKind, ZeroedTally, REFERENCE_BEHIND_THRESHOLD,
 };
 use risepir_proto::{keccak256, Backend, Balance, BlockDelta, Geometry, ValueCodec};
 use risepir_server::{
@@ -132,21 +158,64 @@ const POLL_INTERVAL: Duration = Duration::from_secs(6);
 /// Pause between retries after a transient feed error.
 const RETRY_INTERVAL: Duration = Duration::from_secs(3);
 
+/// How many consecutive times block `n` may fail to link to the block
+/// applied before it (ADR-0058) before following stops as an integrity
+/// failure. Fewer would let one flaky provider that answered a stale or
+/// forked body halt a healthy deployment; more would only repeat the
+/// same disagreement.
+const LINK_MAX_STRIKES: u32 = 3;
+
+/// What the follow loop does with a fetched block, given the hash of the
+/// block it applied last (ADR-0058).
+#[derive(Debug, PartialEq, Eq)]
+enum LinkResult {
+    /// Apply it: it names the last applied block as its parent, or there
+    /// is no previous hash in memory to compare against.
+    Link,
+    /// Do not apply it; fetch the same height again. Carries the
+    /// consecutive-mismatch count including this one.
+    Retry(u32),
+    /// Do not apply it, and stop: the same height has failed to link
+    /// [`LINK_MAX_STRIKES`] times, so either it or the block already
+    /// applied is not canonical and only the reference could say which.
+    Integrity(u32),
+}
+
+/// The pure decision behind the parent-hash link check. `last_hash` is the
+/// `hash` of the last block this loop applied — `None` for the first block
+/// after a (re)start, which is therefore **unchecked** here (the
+/// checkpoint's reference cross-check is what authenticates it). `strikes`
+/// is how many times this same height has already failed to link.
+fn check_link(last_hash: Option<[u8; 32]>, fetched: &FetchedBlock, strikes: u32) -> LinkResult {
+    match last_hash {
+        Some(h) if fetched.parent_hash != h => {
+            let strikes = strikes + 1;
+            if strikes >= LINK_MAX_STRIKES {
+                LinkResult::Integrity(strikes)
+            } else {
+                LinkResult::Retry(strikes)
+            }
+        }
+        _ => LinkResult::Link,
+    }
+}
+
 /// After how many **consecutive dark** reconcile checkpoints (`reconcile`
 /// attempted ≥1 comparison and every attempt failed) to escalate to a
 /// `DEGRADED` log line (ADR-0053; formerly `CRITICAL`) — without halting
 /// the follow loop; see the module docs and ADR-0027 for why only a value
 /// mismatch halts.
 ///
-/// Chosen from the actual cadence, not a round number picked in the air:
-/// at the default `reconcile_every` (30 blocks) and mainnet's ~12 s block
-/// time, one checkpoint runs every 30 × 12 s = 360 s = **6 min** of chain
-/// time. `20` consecutive dark checkpoints is therefore 20 × 6 min =
-/// **120 min (~2 h)** — comfortably past a single transient hiccup at the
-/// reference provider, and matching the ~2-hour completely-dark catch-up
-/// this repo actually hit on 2026-07-26 (`docs/deploy.md` §5.3), which is
-/// the incident this constant exists to make loud the *next* time it
-/// happens instead of the operator finding out afterward from the log.
+/// Calibrated when the cadence was fixed at one checkpoint per 30 blocks
+/// (30 × 12 s = **6 min** of chain time, so `20` consecutive dark checkpoints
+/// were ~2 h, matching the ~2-hour completely-dark catch-up this repo hit on
+/// 2026-07-26, `docs/deploy.md` §5.3 — the incident this constant exists to
+/// make loud). Since ADR-0059 a checkpoint runs on average once per
+/// `reconcile_every` blocks, and the default is 8: one per ~96 s of chain
+/// time on average, so `20` consecutive dark checkpoints are now ~32 min on
+/// average (and vary run to run). The threshold is a count of checkpoints and
+/// was left alone; an operator who wants the old ~2 h wall-clock window can
+/// raise it in `risepir-http`.
 ///
 /// That `~2 h` is **chain** time, and only equals wall-clock while the
 /// deployment is following the head. A catch-up replay applies blocks far
@@ -188,6 +257,50 @@ const DEFERRED_RESERVOIR_CAP: usize = 256;
 /// once the provider is reachable again, not a burst that would recreate
 /// the very request storm ADR-0036 exists to stop.
 const RESERVOIR_DRAIN_PER_CHECKPOINT: usize = 2;
+
+/// How many zeroed-by-absence addresses one block's pre-apply gate confirms
+/// against the reference (ADR-0061). The set is tiny (a few per day on
+/// mainnet, EIP-6780), so this is a safety bound against a feed that lists
+/// thousands, not a working limit. Beyond it, this many are chosen uniformly
+/// and the rest go to the priority queue.
+const ZEROED_CONFIRM_CAP: usize = 32;
+
+/// Attempts (first try included) to fetch one zeroed address's reference
+/// balance before the reference counts as unavailable for it (ADR-0061).
+const ZEROED_CONFIRM_ATTEMPTS: u32 = 3;
+
+/// How many times in a row block `n` may be held back because the reference
+/// contradicts the feed's zero before following stops ([`StopKind::Dead`],
+/// ADR-0061) — the same patience as [`LINK_MAX_STRIKES`].
+const ZEROED_MAX_STRIKES: u32 = 3;
+
+/// Wall-clock budget for one block's pre-apply confirmations (ADR-0061),
+/// checked between addresses, so a slow reference cannot stall following for
+/// `ZEROED_CONFIRM_CAP` full request timeouts. Addresses not reached in time
+/// are applied and queued like any other unconfirmed zero.
+const ZEROED_GATE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Capacity of the priority queue of zeros applied without a confirmation
+/// (ADR-0061). When full, the **oldest** entry is dropped (with a `DEGRADED`
+/// log): unlike the deferred reservoir, a newer unconfirmed zero is no less
+/// worth checking than an older one, and a store that has since moved on from
+/// an old zero is no longer wrong by it.
+const PRIORITY_QUEUE_CAP: usize = 1024;
+
+/// How many priority-queue addresses one (non-deferred) checkpoint confirms,
+/// before its ordinary candidates (ADR-0061).
+const PRIORITY_DRAIN_PER_CHECKPOINT: usize = ZEROED_CONFIRM_CAP;
+
+/// Wall-clock budget for one reconcile checkpoint's reference fetches
+/// (ADR-0057). Reconcile runs inline on the follow loop, so a slow or
+/// trickling reference provider would otherwise stall following (and
+/// autosave) for up to `2 × samples` requests plus the reservoir drain. The
+/// deadline is checked **between** attempts, never by cancelling the
+/// checkpoint future: [`reconcile`] mutates the [`DeferredReservoir`] across
+/// awaits, so a cancelled drain would silently lose popped addresses. Worst
+/// case inline stall is this budget plus one request (each capped by the
+/// feed client's own per-request total timeout).
+const RECONCILE_CHECKPOINT_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Hard ceiling on `--prefetch` (ADR-0047): how many block fetches the
 /// follow loop may have in flight at once.
@@ -320,9 +433,12 @@ pub struct MainnetConfig {
     /// up*, `finalized` is at most a block or two ahead, so the lookahead
     /// naturally degenerates to 0–1 and this changes nothing.
     pub prefetch: usize,
-    /// Reconcile every N applied blocks (`0` disables — not recommended).
+    /// Reconcile on average once per N applied blocks: each block
+    /// independently runs a checkpoint with probability `1/N` (ADR-0059).
+    /// `1` = every block; `0` disables (not recommended).
     pub reconcile_every: u64,
-    /// Sampled addresses per reconciliation.
+    /// Addresses drawn uniformly from the touched set per checkpoint (plus
+    /// one withdrawal recipient in complete mode).
     pub reconcile_samples: usize,
     /// Delta-ring retention, blocks.
     pub ring_capacity: usize,
@@ -426,8 +542,11 @@ impl Default for MainnetConfig {
             // deployment posture is "following the head", where it does
             // nothing. An operator facing a long replay asks for it.
             prefetch: 1,
-            reconcile_every: 30,
-            reconcile_samples: 8,
+            // ADR-0059: a mean interval, not a fixed one. 8 / 2 (+1
+            // withdrawal recipient in complete mode) costs ~0.375-0.5
+            // reference requests per block, against ~0.27-0.33 before.
+            reconcile_every: 8,
+            reconcile_samples: 2,
             ring_capacity: 600,
             lwe_dim: None,
             web_dir: None,
@@ -1294,8 +1413,10 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
     node.set_follow_configured(true);
     if cfg.reconcile_every > 0 {
         logln!(
-            "risepir-rpc mainnet: reconcile: every {} block(s), {} sample(s) per checkpoint against {} — \
-             GET /healthz reports this check's own health (reconcile_* fields, ADR-0027)",
+            "risepir-rpc mainnet: reconcile: a checkpoint on average once per {} block(s) (each block \
+             independently, unpredictably), {} random sample(s) per checkpoint (+1 withdrawal recipient on a \
+             complete set) against {} — GET /healthz reports this check's own health (reconcile_* \
+             fields, ADR-0027, ADR-0059)",
             cfg.reconcile_every, cfg.reconcile_samples, cfg.confirm_url
         );
     } else {
@@ -1691,6 +1812,10 @@ async fn follow_loop(
     // §4) — addresses queued here during a blind checkpoint are verified
     // later, a couple at a time, once checkpoints run normally again.
     let mut reservoir = DeferredReservoir::default();
+    // Seeds every reconcile choice (ADR-0059): one ChaCha12 stream from the
+    // OS, private to this process, created once. `StdRng` is `Send`, so it
+    // can live across the `.await`s below (`rand::rng()` could not).
+    let mut rng = StdRng::from_os_rng();
     // Cumulative `/answer` compute count/seconds as of the *previous*
     // applied block — `None` until this run has actually applied one
     // (the CSV's `answers_since_prev_block`/
@@ -1701,6 +1826,15 @@ async fn follow_loop(
     // see `NodeState::answer_compute_totals`'s own docs) regardless of
     // whether `--block-metrics-csv` is set.
     let mut prev_answer_totals: Option<(u64, f64)> = None;
+    // Hash of the last block this run applied (ADR-0058). Starts `None`
+    // and is lost on restart, so the first block after a (re)start is not
+    // linked to anything. `link_strikes` is `(height, consecutive
+    // mismatches at that height)`.
+    let mut last_hash: Option<[u8; 32]> = None;
+    let mut link_strikes: (u64, u32) = (0, 0);
+    // `(height, consecutive times the reference contradicted the feed's
+    // zero-by-absence at that height)`, like `link_strikes` (ADR-0061).
+    let mut zeroed_strikes: (u64, u32) = (0, 0);
     loop {
         // Heartbeat (ADR-0053), first thing in every iteration — retries
         // included — so `GET /healthz` can tell a loop that is waiting on a
@@ -1773,10 +1907,55 @@ async fn follow_loop(
                 }
             };
             let feed_fetch_ms = fetch_t0.elapsed().as_secs_f64() * 1000.0;
+            // Never apply a block that does not link to the one before it
+            // (ADR-0058). `prefetch.fetch(n)` has already cleared block
+            // `n`'s slot, so the `continue` re-issues `block_update(n)`
+            // from the top of the endpoint chain: a mixed-endpoint or
+            // reorged-view mismatch heals on the retry.
+            let strikes = if link_strikes.0 == n {
+                link_strikes.1
+            } else {
+                0
+            };
+            match check_link(last_hash, &fetched, strikes) {
+                LinkResult::Link => {}
+                LinkResult::Retry(k) => {
+                    link_strikes = (n, k);
+                    logln!(
+                        "risepir-rpc mainnet: follow: block {n} does not link to block {last}: \
+                         parentHash 0x{} != applied hash 0x{} (mismatch {k} of {LINK_MAX_STRIKES}); \
+                         refetching",
+                        hex32(&fetched.parent_hash),
+                        hex32(&last_hash.unwrap_or_default()),
+                    );
+                    tokio::time::sleep(RETRY_INTERVAL).await;
+                    continue; // same n, fresh fetch
+                }
+                LinkResult::Integrity(k) => {
+                    stop_following(
+                        &node,
+                        cfg.saver.as_deref(),
+                        StopKind::Integrity,
+                        &format!(
+                            "block {n} failed to link to the applied block {last} {k} times in a row \
+                             (parentHash 0x{} != applied hash 0x{}): block {last} or block {n} is not \
+                             canonical and the follow loop cannot tell which",
+                            hex32(&fetched.parent_hash),
+                            hex32(&last_hash.unwrap_or_default()),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            }
             let FetchedBlock {
                 mut update,
                 changed,
+                zeroed,
                 credited,
+                hash: fetched_hash,
+                parent_hash: fetched_parent_hash,
+                tx_hashes,
             } = fetched;
             // Defence in depth, not a fix: `BlockPrefetch::fetch(n)`
             // returns block `n`'s own task or nothing, so this cannot
@@ -1802,6 +1981,74 @@ async fn follow_loop(
                 )
                 .await;
                 return;
+            }
+
+            // A zero the feed inferred from absence is confirmed against the
+            // independent reference *before* the block is applied (ADR-0061):
+            // a wrong zero served even briefly is the forbidden outcome. A
+            // contradicted block is never applied; it is re-fetched (a
+            // different backend may trace it correctly), and the third
+            // contradiction at the same height stops following. The store is
+            // untouched by a held-back block, so that stop is `Dead`, not
+            // `Integrity`.
+            if !zeroed.is_empty() {
+                let lag = finalized.saturating_sub(n);
+                match confirm_zeroed(
+                    &confirm,
+                    n,
+                    lag,
+                    &zeroed,
+                    &credited,
+                    &mut rng,
+                    &mut reservoir,
+                )
+                .await
+                {
+                    ZeroedGate::Apply(tally) => {
+                        node.record_zeroed(tally);
+                        node.set_zeroed_priority_len(reservoir.priority_len() as u64);
+                    }
+                    ZeroedGate::Contradicted {
+                        addr,
+                        expected,
+                        reference,
+                    } => {
+                        node.record_zeroed(ZeroedTally {
+                            contradicted: 1,
+                            ..ZeroedTally::default()
+                        });
+                        node.set_zeroed_priority_len(reservoir.priority_len() as u64);
+                        let strike = zeroed_strike(&mut zeroed_strikes, n);
+                        let what = format!(
+                            "block {n}: the feed zeroed 0x{} by omission (in the trace's pre, absent from \
+                             post) but the independent reference says {reference} wei there, expected \
+                             {expected} wei",
+                            hex20(&addr)
+                        );
+                        match strike {
+                            ZeroedStrike::Dead(k) => {
+                                stop_following(
+                                    &node,
+                                    cfg.saver.as_deref(),
+                                    StopKind::Dead,
+                                    &format!(
+                                        "{what} ({k} times in a row); block {n} was not applied, so the \
+                                         store holds no wrong value, but no endpoint in the feed chain \
+                                         traces it consistently with the reference"
+                                    ),
+                                )
+                                .await;
+                                return;
+                            }
+                            ZeroedStrike::Retry(k) => logln!(
+                                "risepir-rpc mainnet: follow: {what} (contradiction {k} of \
+                                 {ZEROED_MAX_STRIKES}); block not applied, refetching"
+                            ),
+                        }
+                        tokio::time::sleep(RETRY_INTERVAL).await;
+                        continue; // same n, fresh fetch
+                    }
+                }
             }
 
             // Partial mode cannot honestly resolve a credit for an
@@ -1913,6 +2160,9 @@ async fn follow_loop(
                 quarantine_added,
             } = outcome;
             last = n;
+            last_hash = Some(fetched_hash);
+            link_strikes = (0, 0);
+            zeroed_strikes = (0, 0);
             // Keys the apply could not place or identify (ADR-0056): the
             // block applied without them. Every insertion is an
             // operator-visible attack/capacity signal.
@@ -2027,7 +2277,7 @@ async fn follow_loop(
             node.note_recent(changed.iter().map(|(addr, _)| *addr))
                 .await;
 
-            if cfg.reconcile_every > 0 && n.is_multiple_of(cfg.reconcile_every) {
+            if checkpoint_due(&mut rng, cfg.reconcile_every) {
                 // Free: `finalized` and `n` (the block just applied) are
                 // both already in hand, so this adds no new trust
                 // dependency (ADR-0036 §3).
@@ -2037,11 +2287,17 @@ async fn follow_loop(
                     &node,
                     n,
                     lag,
-                    &changed,
-                    &credited,
+                    &FeedBlock {
+                        hash: fetched_hash,
+                        parent_hash: fetched_parent_hash,
+                        tx_hashes: &tx_hashes,
+                        changed: &changed,
+                        credited: &credited,
+                    },
                     cfg.complete,
                     cfg.reconcile_samples,
                     cfg.reconcile_every,
+                    &mut rng,
                     &mut reservoir,
                 )
                 .await;
@@ -2056,6 +2312,79 @@ async fn follow_loop(
 
         tokio::time::sleep(POLL_INTERVAL).await;
     }
+}
+
+/// Whether this applied block runs a reconcile checkpoint (ADR-0059): an
+/// independent Bernoulli trial with probability `1 / every`, so *which*
+/// blocks are checked is unpredictable to anyone without the process-private
+/// seed — unlike the old `n % every == 0`, which named the checked blocks in
+/// advance. `0` never (reconcile disabled); `1` always, without consuming
+/// randomness. Not conditioned on `lag`: a trial that hits during a catch-up
+/// is *deferred* by [`reconcile`] (ADR-0036), which is what feeds the
+/// deferred reservoir and the catch-up health fields.
+fn checkpoint_due<R: Rng + ?Sized>(rng: &mut R, every: u64) -> bool {
+    match every {
+        0 => false,
+        1 => true,
+        n => rng.random_range(0..n) == 0,
+    }
+}
+
+/// `addrs` without duplicates, keeping first occurrences in order. (The
+/// `Vec::dedup` this replaces removed only *adjacent* duplicates, so an
+/// address in both `changed` and `credited` was usually kept twice and spent
+/// two of the checkpoint's samples on one account — #55.)
+fn dedup_addresses(addrs: impl IntoIterator<Item = Address>) -> Vec<Address> {
+    let mut seen = HashSet::new();
+    addrs.into_iter().filter(|a| seen.insert(*a)).collect()
+}
+
+/// Choose which accounts one checkpoint asks the reference about (ADR-0059).
+///
+/// `pool` is the deduplicated, non-quarantined touched set (`changed`, plus
+/// `credited` in complete mode); `credited` is the deduplicated,
+/// non-quarantined withdrawal recipients — **empty in partial mode**, where
+/// credits to untracked recipients are skipped and so are never sampled.
+///
+/// Returns `(ordered, want)`. The first `want` entries are the checkpoint's
+/// samples: `min(samples, pool.len())` addresses drawn uniformly without
+/// replacement from `pool` (no dependence on address order), then, if
+/// `credited` has a recipient not already drawn, one more drawn uniformly from
+/// those (the withdrawal stratum: ~16 recipients against ~300 changed
+/// accounts, so a uniform draw over the union would reach them ~5% of the
+/// time). The rest of `ordered` are uniformly drawn fallbacks, up to
+/// `2 × want` entries in all, which [`sample_reference`] walks only when a
+/// fetch fails — the old attempt budget (ADR-0036 §1), unchanged.
+fn pick_samples<R: Rng + ?Sized>(
+    rng: &mut R,
+    pool: &[Address],
+    credited: &[Address],
+    samples: usize,
+) -> (Vec<Address>, usize) {
+    // Enough random distinct indices for the largest possible budget.
+    let draw = pool.len().min(samples.saturating_add(1).saturating_mul(2));
+    let mut idx = index::sample(rng, pool.len(), draw).into_vec();
+    // `sample` does not promise a uniformly random order.
+    idx.shuffle(rng);
+    let k = samples.min(pool.len());
+    let mut ordered: Vec<Address> = idx[..k].iter().map(|&i| pool[i]).collect();
+    let taken: HashSet<Address> = ordered.iter().copied().collect();
+    let remaining: Vec<Address> = credited
+        .iter()
+        .copied()
+        .filter(|a| !taken.contains(a))
+        .collect();
+    let stratum = remaining.choose(rng).copied();
+    ordered.extend(stratum);
+    let want = ordered.len();
+    ordered.extend(
+        idx[k..]
+            .iter()
+            .map(|&i| pool[i])
+            .filter(|a| Some(*a) != stratum),
+    );
+    ordered.truncate(want.saturating_mul(2));
+    (ordered, want)
 }
 
 /// The reconcile loop's view of "ask an independent source for the balance
@@ -2080,11 +2409,224 @@ trait ConfirmSource: Sync {
         addr: &Address,
         block: u64,
     ) -> impl std::future::Future<Output = Result<Balance, FeedError>> + Send;
+
+    /// `eth_getBlockByNumber(n, true)` against the independent provider,
+    /// parsed (ADR-0060): `Ok(None)` is the provider's `null`, `Err` a failed
+    /// or malformed answer. Neither is ever a verdict on the feed.
+    fn block_full(
+        &self,
+        n: u64,
+    ) -> impl std::future::Future<Output = Result<Option<ReferenceBlock>, FeedError>> + Send;
 }
 
 impl ConfirmSource for RpcClient {
     async fn balance_at(&self, addr: &Address, block: u64) -> Result<Balance, FeedError> {
         RpcClient::balance_at(self, addr, block).await
+    }
+
+    async fn block_full(&self, n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+        RpcClient::block_full(self, n).await
+    }
+}
+
+/// What the feed claims about the checkpointed block — the left-hand side of
+/// the reference cross-check (ADR-0060). Borrowed from the [`FetchedBlock`]
+/// the follow loop already holds; `credited` is the **full** withdrawal list
+/// (the partial-mode credit filter only ever touches the server-facing
+/// update, never this).
+struct FeedBlock<'a> {
+    hash: [u8; 32],
+    parent_hash: [u8; 32],
+    tx_hashes: &'a [[u8; 32]],
+    changed: &'a [(Address, Balance)],
+    credited: &'a [(Address, Balance)],
+}
+
+/// First index where two sequences differ, as `"index i"` or, when one is a
+/// strict prefix of the other, `"length"`.
+fn first_difference<T: PartialEq>(a: &[T], b: &[T]) -> String {
+    match a.iter().zip(b).position(|(x, y)| x != y) {
+        Some(i) => format!("first difference at index {i}"),
+        None => "one is a prefix of the other".to_string(),
+    }
+}
+
+/// The pure cross-check (ADR-0060): the feed's block against the
+/// reference's, no I/O. `Err` names the **first** failed check precisely
+/// (`number`, `hash`, `parentHash`, `transactions`, `withdrawals`,
+/// `sender completeness`) — it is what the operator reads in the halt
+/// reason.
+///
+/// Sender completeness: every transaction's sender pays gas (post-London a
+/// transaction's effective gas price is at least the base fee, which is
+/// positive), so its balance changes in its own transaction and it must
+/// appear in `changed`. Only *presence* is compared, never the value (a
+/// later transaction in the block may move it again).
+fn cross_check_block(n: u64, feed: &FeedBlock<'_>, r: &ReferenceBlock) -> Result<(), String> {
+    if r.number != n {
+        return Err(format!(
+            "number: the reference's block body is for height {}, asked for {n}",
+            r.number
+        ));
+    }
+    if r.hash != feed.hash {
+        return Err(format!(
+            "hash: feed says 0x{}, reference says 0x{}",
+            hex32(&feed.hash),
+            hex32(&r.hash)
+        ));
+    }
+    if r.parent_hash != feed.parent_hash {
+        return Err(format!(
+            "parentHash: feed says 0x{}, reference says 0x{}",
+            hex32(&feed.parent_hash),
+            hex32(&r.parent_hash)
+        ));
+    }
+    if r.tx_hashes != feed.tx_hashes {
+        return Err(format!(
+            "transactions: feed lists {} transaction(s), reference {} ({})",
+            feed.tx_hashes.len(),
+            r.tx_hashes.len(),
+            first_difference(feed.tx_hashes, &r.tx_hashes)
+        ));
+    }
+    if r.withdrawals != feed.credited {
+        return Err(format!(
+            "withdrawals: feed lists {} withdrawal(s), reference {} ({})",
+            feed.credited.len(),
+            r.withdrawals.len(),
+            first_difference(feed.credited, &r.withdrawals)
+        ));
+    }
+    let touched: HashSet<&Address> = feed.changed.iter().map(|(a, _)| a).collect();
+    for (i, from) in r.senders.iter().enumerate() {
+        if !touched.contains(from) {
+            return Err(format!(
+                "sender completeness: transaction {i} (0x{}) is sent by 0x{}, which is absent from \
+                 the feed's {} changed account(s)",
+                hex32(&r.tx_hashes[i]),
+                hex20(from),
+                feed.changed.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One checkpoint's reference-block cross-check (ADR-0060). `Ok` is how it
+/// ended short of a mismatch; `Err(reason)` is a confirmed mismatch — the
+/// integrity halt has **already been raised** on `node` ([`NodeState::halt`],
+/// as a value mismatch does) and the caller returns
+/// [`ReconcileOutcome::Halted`].
+///
+/// The first fetch is bounded by `deadline` (the checkpoint's, ADR-0057): a
+/// reference that is `null`, errors, is malformed, or is too slow is
+/// *dark* — it says nothing about the feed and never halts. A mismatch is
+/// re-fetched **once** (the discipline of ADR-0054): if the re-fetched block
+/// agrees with the feed it is logged `DEGRADED` and counts as verified;
+/// anything else — still different, `null`, or a failed fetch — halts, since
+/// a mismatch that cannot be cleared stays a mismatch. The re-fetch is not
+/// cut by `deadline` (it may already have passed on a slow first answer);
+/// the client's own 60 s / 32 MiB bound still applies, and it happens only
+/// on a mismatch.
+async fn crosscheck_block<C: ConfirmSource>(
+    confirm: &C,
+    node: &Arc<NodeState>,
+    n: u64,
+    feed: &FeedBlock<'_>,
+    deadline: tokio::time::Instant,
+) -> Result<BlockCheckResult, String> {
+    let first = match tokio::time::timeout_at(deadline, confirm.block_full(n)).await {
+        Ok(r) => r,
+        Err(_) => Err(FeedError::Rpc {
+            method: "eth_getBlockByNumber".to_string(),
+            detail: format!(
+                "no answer within the checkpoint deadline ({}s)",
+                RECONCILE_CHECKPOINT_DEADLINE.as_secs()
+            ),
+        }),
+    };
+    let detail = match first {
+        Ok(Some(r)) => match cross_check_block(n, feed, &r) {
+            Ok(()) => return Ok(BlockCheckResult::Verified),
+            Err(detail) => detail,
+        },
+        Ok(None) => return Ok(BlockCheckResult::ReferenceNull),
+        Err(e) => {
+            logln!(
+                "risepir-rpc mainnet: reconcile: block cross-check fetch at {n} failed ({e}); not verified"
+            );
+            return Ok(BlockCheckResult::Failed);
+        }
+    };
+    let outcome = match confirm.block_full(n).await {
+        Ok(Some(r2)) => match cross_check_block(n, feed, &r2) {
+            Ok(()) => {
+                degraded(&format!(
+                    "reconcile at block {n}: a block cross-check mismatch ({detail}) cleared on \
+                     re-fetch — treated as a transient reference disagreement, not a halt; if this \
+                     repeats, investigate the reference provider"
+                ));
+                return Ok(BlockCheckResult::Verified);
+            }
+            Err(d2) => format!("persisted on re-fetch ({d2})"),
+        },
+        Ok(None) => "the re-fetch returned null, so the mismatch could not be cleared".to_string(),
+        Err(e) => format!("the re-fetch failed ({e}), so the mismatch could not be cleared"),
+    };
+    let msg = format!(
+        "reconcile BLOCK MISMATCH at block {n} against the independent provider: {detail}; {outcome}"
+    );
+    node.halt(HaltKind::Reconcile, &msg);
+    Err(msg)
+}
+
+/// Logs one checkpoint's cross-check outcome and escalates a long
+/// not-verified streak (ADR-0060). Never `CRITICAL`, never a halt.
+fn note_block_check(
+    health: &ReconcileHealth,
+    result: BlockCheckResult,
+    n: u64,
+    feed: &FeedBlock<'_>,
+) {
+    match result {
+        BlockCheckResult::Verified => logln!(
+            "risepir-rpc mainnet: reconcile at block {n}: block cross-check ok vs independent provider \
+             ({} transaction(s), {} withdrawal(s), every sender present)",
+            feed.tx_hashes.len(),
+            feed.credited.len()
+        ),
+        BlockCheckResult::ReferenceNull => {
+            logln!(
+                "risepir-rpc mainnet: reconcile: WARNING: block {n}: the independent provider has no \
+                 such block (null) although the feed calls it finalized; block not cross-checked \
+                 ({} in a row)",
+                health.reference_behind
+            );
+            if health.reference_behind >= REFERENCE_BEHIND_THRESHOLD
+                && health
+                    .reference_behind
+                    .is_multiple_of(REFERENCE_BEHIND_THRESHOLD)
+            {
+                degraded(&format!(
+                    "the independent provider has answered null for {} consecutive checkpointed \
+                     blocks the feed calls finalized (last: {n}) — either the reference is lagging or \
+                     the feed's `finalized` is wrong; the blocks are unverified; following continues",
+                    health.reference_behind
+                ));
+            }
+        }
+        BlockCheckResult::Failed => {
+            if should_escalate(health.block_check_dark) {
+                degraded(&format!(
+                    "the reference-block cross-check has not completed for {} consecutive checkpoints \
+                     (last: {n}) — the independent provider's block fetches fail or are malformed; \
+                     blocks are unverified; following continues",
+                    health.block_check_dark
+                ));
+            }
+        }
     }
 }
 
@@ -2221,6 +2763,11 @@ enum ReconcileOutcome {
 #[derive(Debug, Default)]
 struct DeferredReservoir {
     addrs: VecDeque<Address>,
+    /// Zeros applied without a confirmation (ADR-0061), oldest first. Kept
+    /// apart from `addrs` because it is consumed *before* ordinary
+    /// candidates, is bounded by its own cap, and evicts the oldest entry
+    /// when full where `addrs` keeps its oldest.
+    priority: VecDeque<Address>,
 }
 
 impl DeferredReservoir {
@@ -2269,6 +2816,46 @@ impl DeferredReservoir {
         }
     }
 
+    /// Queue zeros the feed inferred from absence that were applied without a
+    /// reference confirmation (ADR-0061), for the next non-deferred
+    /// checkpoint to confirm before its ordinary candidates. Already-queued
+    /// addresses are not queued twice. At [`PRIORITY_QUEUE_CAP`] the oldest
+    /// entry is dropped to make room; returns how many were dropped so the
+    /// caller can log it.
+    fn push_priority(&mut self, addrs: impl IntoIterator<Item = Address>) -> usize {
+        let mut dropped = 0;
+        for addr in addrs {
+            if self.priority.contains(&addr) {
+                continue;
+            }
+            if self.priority.len() >= PRIORITY_QUEUE_CAP {
+                self.priority.pop_front();
+                dropped += 1;
+            }
+            self.priority.push_back(addr);
+        }
+        dropped
+    }
+
+    /// Pop the oldest priority address, if any.
+    fn pop_priority(&mut self) -> Option<Address> {
+        self.priority.pop_front()
+    }
+
+    /// Put a priority address whose confirmation could not be fetched back at
+    /// the **end** (nothing popped is lost). Bounded like
+    /// [`Self::push_priority`].
+    fn requeue_priority(&mut self, addr: Address) {
+        if self.priority.len() < PRIORITY_QUEUE_CAP {
+            self.priority.push_back(addr);
+        }
+    }
+
+    /// Priority-queue size — `risepir_feed_zeroed_priority_queue_len`.
+    fn priority_len(&self) -> usize {
+        self.priority.len()
+    }
+
     /// Current reservoir size — surfaced via `GET /healthz`
     /// (`reconcile_reservoir_len`, ADR-0036 §4).
     fn len(&self) -> usize {
@@ -2280,9 +2867,194 @@ impl DeferredReservoir {
     }
 }
 
+/// What the pre-apply gate decided for one block's zeros-by-absence
+/// (ADR-0061).
+#[derive(Debug, PartialEq, Eq)]
+enum ZeroedGate {
+    /// Apply the block. Every zeroed address was confirmed or has been pushed
+    /// onto the priority queue; the tally says which.
+    Apply(ZeroedTally),
+    /// Do not apply: the reference contradicts the feed's zero for `addr`
+    /// (it says `reference` wei where the block's own withdrawals imply
+    /// `expected`).
+    Contradicted {
+        addr: Address,
+        expected: Balance,
+        reference: Balance,
+    },
+}
+
+/// What the follow loop does after the reference contradicted block `n`'s
+/// zero (ADR-0061).
+#[derive(Debug, PartialEq, Eq)]
+enum ZeroedStrike {
+    /// Re-fetch `n` (a different backend may trace it correctly); carries the
+    /// consecutive-contradiction count including this one.
+    Retry(u32),
+    /// Stop following as [`StopKind::Dead`]: `n` was contradicted
+    /// [`ZEROED_MAX_STRIKES`] times in a row, and nothing was applied.
+    Dead(u32),
+}
+
+/// Counts a contradiction of block `n` in `strikes` (`(height, consecutive
+/// contradictions at that height)`; a different height starts over).
+fn zeroed_strike(strikes: &mut (u64, u32), n: u64) -> ZeroedStrike {
+    let k = if strikes.0 == n { strikes.1 + 1 } else { 1 };
+    *strikes = (n, k);
+    if k >= ZEROED_MAX_STRIKES {
+        ZeroedStrike::Dead(k)
+    } else {
+        ZeroedStrike::Retry(k)
+    }
+}
+
+/// One reference balance, up to [`ZEROED_CONFIRM_ATTEMPTS`] tries with the
+/// hard-refresh jittered backoff between them; a depth refusal is not retried.
+async fn reference_balance_with_retry<C: ConfirmSource>(
+    confirm: &C,
+    addr: &Address,
+    n: u64,
+) -> Result<Balance, FeedError> {
+    let mut attempt = 1;
+    loop {
+        match confirm.balance_at(addr, n).await {
+            Ok(b) => return Ok(b),
+            Err(e) if e.is_depth_refusal() || attempt >= ZEROED_CONFIRM_ATTEMPTS => return Err(e),
+            Err(_) => {
+                tokio::time::sleep(hard_refresh::backoff_delay(attempt, addr)).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// The pre-apply gate for a block's zeros-by-absence (ADR-0061), run before
+/// `apply_block`: a trace that lists an account in `pre` and omits it from
+/// `post` yields a balance of `0` only on the tracer's say-so.
+///
+/// Up to [`ZEROED_CONFIRM_CAP`] of `zeroed` (chosen uniformly with `rng` when
+/// there are more) are confirmed against the reference at block `n`, within
+/// [`ZEROED_GATE_DEADLINE`]. The expected value is `0` plus the account's
+/// withdrawals in this block (`credited`), which the trace cannot see and the
+/// reference's post-state includes.
+///
+/// - A reference value equal to the expectation confirms the address.
+/// - **A different value contradicts the feed: [`ZeroedGate::Contradicted`]**,
+///   nothing queued, the block must not be applied.
+/// - A reference that cannot answer (error, still failing after
+///   [`ZEROED_CONFIRM_ATTEMPTS`], past the deadline) or is too far behind
+///   (`lag` > [`RECENT_DEPTH_BLOCKS`], where the keyless reference refuses
+///   archive reads, ADR-0036) does **not** stall following (ADR-0027): the
+///   rest of the chosen addresses skip straight to unconfirmed, and every
+///   unconfirmed address (those, plus any beyond the cap) is pushed onto the
+///   reservoir's priority queue for the next non-deferred checkpoint
+///   ([`reconcile`]). The queue is pushed only when the block is applied.
+async fn confirm_zeroed<C: ConfirmSource>(
+    confirm: &C,
+    n: u64,
+    lag: u64,
+    zeroed: &[Address],
+    credited: &[(Address, Balance)],
+    rng: &mut (impl Rng + Send),
+    reservoir: &mut DeferredReservoir,
+) -> ZeroedGate {
+    let mut tally = ZeroedTally {
+        seen: zeroed.len() as u64,
+        ..ZeroedTally::default()
+    };
+    // Which addresses to confirm now; the rest are queued.
+    let mut chosen: Vec<Address> = Vec::new();
+    let mut unconfirmed: Vec<(Address, String)> = Vec::new();
+    if zeroed.len() > ZEROED_CONFIRM_CAP {
+        let mut idx = index::sample(rng, zeroed.len(), ZEROED_CONFIRM_CAP).into_vec();
+        idx.sort_unstable();
+        let picked: HashSet<usize> = idx.iter().copied().collect();
+        for (i, a) in zeroed.iter().enumerate() {
+            if picked.contains(&i) {
+                chosen.push(*a);
+            } else {
+                unconfirmed.push((
+                    *a,
+                    format!("beyond the per-block cap of {ZEROED_CONFIRM_CAP}"),
+                ));
+            }
+        }
+    } else {
+        chosen.extend_from_slice(zeroed);
+    }
+
+    let deadline = tokio::time::Instant::now() + ZEROED_GATE_DEADLINE;
+    let mut unavailable: Option<String> = (lag > RECENT_DEPTH_BLOCKS).then(|| {
+        format!(
+            "{lag} block(s) behind the finalized head, deeper than the reference serves without a token"
+        )
+    });
+    for addr in chosen {
+        if unavailable.is_none() && tokio::time::Instant::now() >= deadline {
+            unavailable = Some(format!(
+                "the {}s confirmation budget ran out",
+                ZEROED_GATE_DEADLINE.as_secs()
+            ));
+        }
+        if let Some(why) = &unavailable {
+            unconfirmed.push((addr, format!("reference unavailable: {why}")));
+            continue;
+        }
+        let expected = credited
+            .iter()
+            .filter(|(a, _)| *a == addr)
+            .fold(Balance::default(), |acc, (_, w)| acc.saturating_add(*w));
+        match reference_balance_with_retry(confirm, &addr, n).await {
+            Ok(reference) if reference == expected => {
+                tally.confirmed += 1;
+                logln!(
+                    "risepir-rpc mainnet: INFO: feed: block {n}: 0x{} zeroed by absence, confirmed \
+                     {expected} wei by the reference",
+                    hex20(&addr)
+                );
+            }
+            Ok(reference) => {
+                logln!(
+                    "risepir-rpc mainnet: INFO: feed: block {n}: 0x{} zeroed by absence, CONTRADICTED \
+                     (reference says {reference} wei, expected {expected})",
+                    hex20(&addr)
+                );
+                return ZeroedGate::Contradicted {
+                    addr,
+                    expected,
+                    reference,
+                };
+            }
+            Err(e) => {
+                unavailable = Some(format!("fetch failed ({e})"));
+                unconfirmed.push((addr, format!("reference unavailable: fetch failed ({e})")));
+            }
+        }
+    }
+
+    for (addr, why) in &unconfirmed {
+        logln!(
+            "risepir-rpc mainnet: INFO: feed: block {n}: 0x{} zeroed by absence, UNCONFIRMED ({why}); \
+             applied, queued for the next checkpoint",
+            hex20(addr)
+        );
+    }
+    tally.unconfirmed = unconfirmed.len() as u64;
+    let dropped = reservoir.push_priority(unconfirmed.into_iter().map(|(a, _)| a));
+    if dropped > 0 {
+        degraded(&format!(
+            "the zero-by-absence priority queue is full ({PRIORITY_QUEUE_CAP}): dropped the {dropped} \
+             oldest unconfirmed address(es) at block {n}; they will not be checked"
+        ));
+    }
+    ZeroedGate::Apply(tally)
+}
+
 /// Attempt reference-balance fetches for `candidates` in order, stopping
 /// once either `samples` fetches have **succeeded** or `budget` fetches
-/// have been **attempted** — whichever comes first (ADR-0036 §1). Returns
+/// have been **attempted** — whichever comes first (ADR-0036 §1) — or
+/// `deadline` has passed (ADR-0057; checked between attempts, so an
+/// in-flight fetch is never cancelled). Returns
 /// every attempted outcome, in the order attempted, index-aligned with
 /// `candidates`' own prefix.
 ///
@@ -2302,11 +3074,15 @@ async fn sample_reference<C: ConfirmSource>(
     candidates: &[Address],
     samples: usize,
     budget: usize,
+    deadline: tokio::time::Instant,
 ) -> Vec<Result<Balance, FeedError>> {
     let mut succeeded = 0usize;
     let mut outcomes = Vec::new();
     for addr in candidates {
-        if succeeded >= samples || outcomes.len() >= budget {
+        if succeeded >= samples
+            || outcomes.len() >= budget
+            || tokio::time::Instant::now() >= deadline
+        {
             break;
         }
         let outcome = confirm.balance_at(addr, block).await;
@@ -2381,9 +3157,23 @@ enum CompareOutcome {
     Halted(String),
 }
 
-/// Runs one [`CompareOutcome`] comparison. `reservoir_entry` only changes
+/// Where a compared address came from; changes only the halt message's
+/// wording — the halt behaviour is identical for all three.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompareOrigin {
+    /// A normal candidate of this checkpoint.
+    Sample,
+    /// An entry of the deferred reservoir (ADR-0036 §4).
+    Reservoir,
+    /// A zero the feed inferred from absence that was applied unconfirmed
+    /// (ADR-0061).
+    Zeroed,
+}
+
+/// Runs one [`CompareOutcome`] comparison. `origin` only changes
 /// the halt message's wording (naming that the address came from the
-/// deferred reservoir, ADR-0036 §4) — the halt behavior and the message's
+/// deferred reservoir, ADR-0036 §4, or the zero-by-absence priority queue,
+/// ADR-0061) — the halt behavior and the message's
 /// shape are otherwise identical to a normal candidate's.
 ///
 /// **A mismatch is re-confirmed before it halts** (ADR-0054). A confirmed
@@ -2402,7 +3192,7 @@ async fn compare_one<C: ConfirmSource>(
     addr: &Address,
     n: u64,
     reference: Balance,
-    reservoir_entry: bool,
+    origin: CompareOrigin,
 ) -> CompareOutcome {
     let key = keccak256(addr);
     // Quarantined after it was queued (a deferred-reservoir entry): never
@@ -2413,10 +3203,14 @@ async fn compare_one<C: ConfirmSource>(
     let ours = match node.balance_of(&key).await {
         Ok(v) => v.unwrap_or(0),
         Err(e) => {
-            let suffix = if reservoir_entry {
-                " (this address was a deferred-reservoir entry, ADR-0036 §4)"
-            } else {
-                ""
+            let suffix = match origin {
+                CompareOrigin::Sample => "",
+                CompareOrigin::Reservoir => {
+                    " (this address was a deferred-reservoir entry, ADR-0036 §4)"
+                }
+                CompareOrigin::Zeroed => {
+                    " (this address was a zero-by-absence awaiting confirmation, ADR-0061)"
+                }
             };
             let msg = format!("verified read during reconcile failed: {e}{suffix}");
             node.halt(HaltKind::Reconcile, &msg);
@@ -2445,10 +3239,14 @@ async fn compare_one<C: ConfirmSource>(
             }
             (_, Err(e)) => format!("the re-check read of our own store failed ({e})"),
         };
-        let suffix = if reservoir_entry {
-            " — this address was a deferred-reservoir entry (ADR-0036 §4), verified at the current checkpoint's block"
-        } else {
-            ""
+        let suffix = match origin {
+            CompareOrigin::Sample => "",
+            CompareOrigin::Reservoir => {
+                " — this address was a deferred-reservoir entry (ADR-0036 §4), verified at the current checkpoint's block"
+            }
+            CompareOrigin::Zeroed => {
+                " — this address was zeroed by omission in the feed's trace and applied without a confirmation (ADR-0061), verified at the current checkpoint's block"
+            }
         };
         let msg = format!(
             "reconcile MISMATCH at block {n} for 0x{}: store says {ours} wei, independent provider says {reference} wei{suffix}; {detail}",
@@ -2526,8 +3324,13 @@ fn maybe_escalate(health: &ReconcileHealth, reconcile_every: u64) {
     ));
 }
 
-/// Diff up to `samples` of block `n`'s own touched accounts against the
-/// independent provider at height `n`, classify the checkpoint
+/// First cross-check block `n` against the reference's own copy of it
+/// ([`crosscheck_block`], ADR-0060): a confirmed mismatch halts before any
+/// sampling, a `null`/failed/slow reference is dark and sampling goes on.
+/// Then diff a random sample of block `n`'s own touched accounts against the
+/// independent provider at height `n` ([`pick_samples`], ADR-0059: `samples`
+/// uniform draws from the deduplicated touched set, plus one withdrawal
+/// recipient in complete mode), classify the checkpoint
 /// ([`classify_checkpoint`]), record it into `node`'s reconcile health
 /// ([`risepir_http::NodeState::record_reconcile_checkpoint`]), and log it —
 /// every checkpoint, including a dark or deferred one.
@@ -2544,10 +3347,11 @@ fn maybe_escalate(health: &ReconcileHealth, reconcile_every: u64) {
 /// are verified later (ADR-0036 §4) once checkpoints are no longer
 /// deferred.
 ///
-/// Otherwise, up to `samples.saturating_mul(2)` fetches are attempted
+/// Otherwise, up to twice the number of picked samples are attempted
 /// ([`sample_reference`], ADR-0036 §1) — bounding a fully-failing
 /// checkpoint's request volume without needing the whole ~300-address
-/// candidate list to be walked first. A fetch failure is not evidence of
+/// candidate list to be walked first; a failed fetch is replaced by the next
+/// uniformly drawn fallback. A fetch failure is not evidence of
 /// anything wrong with *this* deployment; it only marks that sample
 /// [`SampleResult::FetchFailed`] (logged verbatim at most
 /// [`FailureLogger::VERBATIM_CAP`] times, ADR-0036 §5). A value
@@ -2574,31 +3378,37 @@ async fn reconcile<C: ConfirmSource>(
     node: &Arc<NodeState>,
     n: u64,
     lag: u64,
-    changed: &[(Address, Balance)],
-    credited: &[(Address, Balance)],
+    block: &FeedBlock<'_>,
     complete: bool,
     samples: usize,
     reconcile_every: u64,
+    rng: &mut (impl Rng + Send),
     reservoir: &mut DeferredReservoir,
 ) -> ReconcileOutcome {
+    let (changed, credited_all) = (block.changed, block.credited);
     // Tx-changed accounts are exact in both modes; credited recipients
-    // are only guaranteed tracked in complete mode.
-    let mut candidates: Vec<Address> = changed.iter().map(|(a, _)| *a).collect();
-    if complete {
-        candidates.extend(credited.iter().map(|(a, _)| *a));
-    }
-    candidates.dedup();
+    // are only guaranteed tracked in complete mode (in partial mode the
+    // withdrawal stratum is empty too).
+    let credited: &[(Address, Balance)] = if complete { credited_all } else { &[] };
+    let union = dedup_addresses(changed.iter().chain(credited.iter()).map(|(a, _)| *a));
     // A quarantined key has no trustworthy slot (ADR-0056): the store would
     // read `0` for an unplaced key and another account's balance for an
     // alias, so comparing it against the reference would halt a healthy
     // deployment. Never sampled.
-    let mut kept = Vec::with_capacity(candidates.len());
-    for a in candidates {
+    let mut candidates = Vec::with_capacity(union.len());
+    let mut kept: HashSet<Address> = HashSet::with_capacity(union.len());
+    for a in union {
         if !node.is_quarantined(&keccak256(&a)).await {
-            kept.push(a);
+            kept.insert(a);
+            candidates.push(a);
         }
     }
-    let candidates = kept;
+    let credited_pool = dedup_addresses(
+        credited
+            .iter()
+            .map(|(a, _)| *a)
+            .filter(|a| kept.contains(a)),
+    );
     let candidate_count = candidates.len();
 
     // Deferred: decided from `lag` alone, via the same pure classifier the
@@ -2618,24 +3428,86 @@ async fn reconcile<C: ConfirmSource>(
         return ReconcileOutcome::Continued;
     }
 
-    let budget = samples.saturating_mul(2);
-    let outcomes = sample_reference(confirm, n, &candidates, samples, budget).await;
+    // The whole-block cross-check comes first (ADR-0060): it is the one
+    // deterministic check, and it counts against the checkpoint's deadline.
+    let deadline = tokio::time::Instant::now() + RECONCILE_CHECKPOINT_DEADLINE;
+    match crosscheck_block(confirm, node, n, block, deadline).await {
+        Err(msg) => return ReconcileOutcome::Halted(msg),
+        Ok(result) => {
+            let health = node.record_block_check(result);
+            note_block_check(&health, result, n, block);
+        }
+    }
+
+    // Zeros applied without a reference confirmation come first (ADR-0061):
+    // they are the likeliest wrong values in the store, and each is compared
+    // at *this* block, which is as sound as at the block that zeroed it (a
+    // later correct value simply matches). One unreachable reference ends
+    // the drain rather than burning a timeout per address.
+    for _ in 0..PRIORITY_DRAIN_PER_CHECKPOINT {
+        let Some(addr) = reservoir.pop_priority() else {
+            break;
+        };
+        if tokio::time::Instant::now() >= deadline {
+            logln!(
+                "risepir-rpc mainnet: reconcile: block {n}: checkpoint deadline ({}s) reached; \
+                 deferring the rest of the zero-by-absence confirmations",
+                RECONCILE_CHECKPOINT_DEADLINE.as_secs()
+            );
+            reservoir.requeue_priority(addr);
+            break;
+        }
+        match confirm.balance_at(&addr, n).await {
+            Err(e) => {
+                logln!(
+                    "risepir-rpc mainnet: reconcile: zero-by-absence confirmation for 0x{} at {n} \
+                     failed ({e}); requeued",
+                    hex20(&addr)
+                );
+                reservoir.requeue_priority(addr);
+                break;
+            }
+            Ok(reference) => {
+                match compare_one(confirm, node, &addr, n, reference, CompareOrigin::Zeroed).await {
+                    CompareOutcome::Matched => node.record_zeroed(ZeroedTally {
+                        confirmed: 1,
+                        ..ZeroedTally::default()
+                    }),
+                    CompareOutcome::Halted(msg) => {
+                        node.record_zeroed(ZeroedTally {
+                            contradicted: 1,
+                            ..ZeroedTally::default()
+                        });
+                        node.set_zeroed_priority_len(reservoir.priority_len() as u64);
+                        return ReconcileOutcome::Halted(msg);
+                    }
+                }
+            }
+        }
+    }
+    node.set_zeroed_priority_len(reservoir.priority_len() as u64);
+
+    let (picked, want) = pick_samples(rng, &candidates, &credited_pool, samples);
+    let budget = want.saturating_mul(2);
+    let outcomes = sample_reference(confirm, n, &picked, want, budget, deadline).await;
 
     let mut failures = FailureLogger::new();
     let mut results: Vec<SampleResult> = Vec::with_capacity(outcomes.len());
-    for (addr, outcome) in candidates.iter().zip(outcomes.iter()) {
+    for (addr, outcome) in picked.iter().zip(outcomes.iter()) {
         match outcome {
             Err(e) => {
                 failures.log(addr, n, e);
                 results.push(SampleResult::FetchFailed);
             }
-            Ok(reference) => match compare_one(confirm, node, addr, n, *reference, false).await {
-                CompareOutcome::Matched => results.push(SampleResult::Matched),
-                CompareOutcome::Halted(msg) => {
-                    failures.finish();
-                    return ReconcileOutcome::Halted(msg);
+            Ok(reference) => {
+                match compare_one(confirm, node, addr, n, *reference, CompareOrigin::Sample).await {
+                    CompareOutcome::Matched => results.push(SampleResult::Matched),
+                    CompareOutcome::Halted(msg) => {
+                        failures.finish();
+                        return ReconcileOutcome::Halted(msg);
+                    }
                 }
-            },
+            }
         }
     }
     failures.finish();
@@ -2676,7 +3548,22 @@ async fn reconcile<C: ConfirmSource>(
     // normally (not deferred), so a couple of backlog addresses from an
     // earlier blind spell get a chance to verify at *this* block's height.
     let had_entries = !reservoir.is_empty();
+    let mut deadline_logged = false;
     for addr in reservoir.pop_front_up_to(RESERVOIR_DRAIN_PER_CHECKPOINT) {
+        // Past the checkpoint deadline (ADR-0057): put the address back
+        // untouched instead of fetching — nothing popped is ever lost.
+        if tokio::time::Instant::now() >= deadline {
+            if !deadline_logged {
+                logln!(
+                    "risepir-rpc mainnet: reconcile: block {n}: checkpoint deadline ({}s) reached; \
+                     deferring the rest of the reservoir drain",
+                    RECONCILE_CHECKPOINT_DEADLINE.as_secs()
+                );
+                deadline_logged = true;
+            }
+            reservoir.requeue(addr);
+            continue;
+        }
         match confirm.balance_at(&addr, n).await {
             Err(e) => {
                 logln!(
@@ -2685,13 +3572,17 @@ async fn reconcile<C: ConfirmSource>(
                 );
                 reservoir.requeue(addr);
             }
-            Ok(reference) => match compare_one(confirm, node, &addr, n, reference, true).await {
-                CompareOutcome::Matched => node.record_reservoir_check(),
-                CompareOutcome::Halted(msg) => {
-                    node.set_reservoir_len(reservoir.len() as u64);
-                    return ReconcileOutcome::Halted(msg);
+            Ok(reference) => {
+                match compare_one(confirm, node, &addr, n, reference, CompareOrigin::Reservoir)
+                    .await
+                {
+                    CompareOutcome::Matched => node.record_reservoir_check(),
+                    CompareOutcome::Halted(msg) => {
+                        node.set_reservoir_len(reservoir.len() as u64);
+                        return ReconcileOutcome::Halted(msg);
+                    }
                 }
-            },
+            }
         }
     }
     node.set_reservoir_len(reservoir.len() as u64);
@@ -2983,8 +3874,32 @@ mod tests {
         a
     }
 
+    /// A feed block with no transactions and zeroed hashes: for the tests
+    /// that exercise sampling, where the reference's block is `null` and the
+    /// cross-check is dark.
+    fn plain_block<'a>(
+        changed: &'a [(Address, Balance)],
+        credited: &'a [(Address, Balance)],
+    ) -> FeedBlock<'a> {
+        FeedBlock {
+            hash: [0; 32],
+            parent_hash: [0; 32],
+            tx_hashes: &[],
+            changed,
+            credited,
+        }
+    }
+
+    /// A deadline that never matters to the test using it.
+    fn far_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_secs(3600)
+    }
+
     struct AlwaysFails;
     impl ConfirmSource for AlwaysFails {
+        async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+            Ok(None)
+        }
         async fn balance_at(&self, _addr: &Address, _block: u64) -> Result<Balance, FeedError> {
             Err(FeedError::Rpc {
                 method: "eth_getBalance".to_string(),
@@ -2995,6 +3910,9 @@ mod tests {
 
     struct AlwaysSucceeds;
     impl ConfirmSource for AlwaysSucceeds {
+        async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+            Ok(None)
+        }
         async fn balance_at(&self, _addr: &Address, _block: u64) -> Result<Balance, FeedError> {
             Ok(0)
         }
@@ -3010,7 +3928,15 @@ mod tests {
         let candidates: Vec<Address> = (0..300u32).map(addr_for).collect();
         let samples = 8usize;
         let budget = samples.saturating_mul(2);
-        let outcomes = sample_reference(&AlwaysFails, 1, &candidates, samples, budget).await;
+        let outcomes = sample_reference(
+            &AlwaysFails,
+            1,
+            &candidates,
+            samples,
+            budget,
+            far_deadline(),
+        )
+        .await;
         assert_eq!(
             outcomes.len(),
             budget,
@@ -3027,7 +3953,15 @@ mod tests {
         let candidates: Vec<Address> = (0..300u32).map(addr_for).collect();
         let samples = 8usize;
         let budget = samples.saturating_mul(2);
-        let outcomes = sample_reference(&AlwaysSucceeds, 1, &candidates, samples, budget).await;
+        let outcomes = sample_reference(
+            &AlwaysSucceeds,
+            1,
+            &candidates,
+            samples,
+            budget,
+            far_deadline(),
+        )
+        .await;
         assert_eq!(
             outcomes.len(),
             samples,
@@ -3036,12 +3970,49 @@ mod tests {
         assert!(outcomes.iter().all(Result::is_ok));
     }
 
+    /// A slow reference provider must not stall the follow loop: once the
+    /// checkpoint deadline passes, sampling stops between attempts even
+    /// though neither `samples` nor `budget` is reached (ADR-0057, #62).
+    /// Paused tokio time makes each stub fetch cost exactly 20 virtual
+    /// seconds, so a 50 s deadline admits attempts at t=0, 20, 40 and stops
+    /// before the one at t=60.
+    #[tokio::test(start_paused = true)]
+    async fn sample_reference_stops_at_deadline() {
+        struct Slow;
+        impl ConfirmSource for Slow {
+            async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+                Ok(None)
+            }
+            async fn balance_at(&self, _addr: &Address, _block: u64) -> Result<Balance, FeedError> {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                Err(FeedError::Rpc {
+                    method: "eth_getBalance".to_string(),
+                    detail: "stub: slow failure".to_string(),
+                })
+            }
+        }
+        let candidates: Vec<Address> = (0..300u32).map(addr_for).collect();
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(50);
+        let outcomes = sample_reference(&Slow, 1, &candidates, 8, 16, deadline).await;
+        assert_eq!(
+            outcomes.len(),
+            3,
+            "must stop between attempts once the deadline passes, well under the budget of 16"
+        );
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(60),
+            "an in-flight attempt is finished, never cancelled"
+        );
+    }
+
     /// Fewer candidates than either bound: sampling stops when candidates
     /// run out, attempting neither `samples` successes nor the full budget.
     #[tokio::test]
     async fn attempt_budget_stops_early_when_candidates_run_out() {
         let candidates: Vec<Address> = (0..3u32).map(addr_for).collect();
-        let outcomes = sample_reference(&AlwaysFails, 1, &candidates, 8, 16).await;
+        let outcomes = sample_reference(&AlwaysFails, 1, &candidates, 8, 16, far_deadline()).await;
         assert_eq!(outcomes.len(), 3);
     }
 
@@ -3248,6 +4219,79 @@ mod tests {
         }
     }
 
+    // ── parent-hash linkage (ADR-0058) ──────────────────────────────────
+
+    fn fetched_with_parent(parent: u8) -> FetchedBlock {
+        FetchedBlock {
+            update: risepir_proto::BlockUpdate {
+                block: 2,
+                changes: Vec::new(),
+                credits: Vec::new(),
+            },
+            changed: Vec::new(),
+            zeroed: Vec::new(),
+            credited: Vec::new(),
+            hash: [0xee; 32],
+            parent_hash: [parent; 32],
+            tx_hashes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn first_block_after_start_is_not_linked_to_anything() {
+        assert_eq!(
+            check_link(None, &fetched_with_parent(0x99), 0),
+            LinkResult::Link
+        );
+    }
+
+    #[test]
+    fn matching_parent_hash_links() {
+        assert_eq!(
+            check_link(Some([0x11; 32]), &fetched_with_parent(0x11), 0),
+            LinkResult::Link
+        );
+        // Strikes from an earlier attempt do not matter once it links.
+        assert_eq!(
+            check_link(Some([0x11; 32]), &fetched_with_parent(0x11), 2),
+            LinkResult::Link
+        );
+    }
+
+    #[test]
+    fn mismatching_parent_hash_is_retried_and_counted() {
+        assert_eq!(
+            check_link(Some([0x11; 32]), &fetched_with_parent(0x22), 0),
+            LinkResult::Retry(1)
+        );
+        assert_eq!(
+            check_link(Some([0x11; 32]), &fetched_with_parent(0x22), 1),
+            LinkResult::Retry(2)
+        );
+    }
+
+    #[test]
+    fn three_consecutive_mismatches_end_in_an_integrity_stop() {
+        let f = fetched_with_parent(0x22);
+        let mut strikes = 0;
+        let mut results = Vec::new();
+        for _ in 0..LINK_MAX_STRIKES {
+            let r = check_link(Some([0x11; 32]), &f, strikes);
+            if let LinkResult::Retry(k) = r {
+                strikes = k;
+            }
+            results.push(r);
+        }
+        assert_eq!(
+            results,
+            vec![
+                LinkResult::Retry(1),
+                LinkResult::Retry(2),
+                LinkResult::Integrity(3)
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn stop_following_records_the_kind_and_reason_and_clears_alive() {
         let node = tiny_node(5, addr_for(1), 10).await;
@@ -3292,6 +4336,9 @@ mod tests {
     async fn reconcile_mismatch_halts_with_a_cause_and_a_match_continues() {
         struct Reference(Balance);
         impl ConfirmSource for Reference {
+            async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+                Ok(None)
+            }
             async fn balance_at(&self, _a: &Address, _b: u64) -> Result<Balance, FeedError> {
                 Ok(self.0)
             }
@@ -3306,11 +4353,11 @@ mod tests {
             &node,
             3,
             0,
-            &changed,
-            &[],
+            &plain_block(&changed, &[]),
             true,
             8,
             1,
+            &mut StdRng::seed_from_u64(1),
             &mut reservoir,
         )
         .await;
@@ -3322,11 +4369,11 @@ mod tests {
             &node,
             3,
             0,
-            &changed,
-            &[],
+            &plain_block(&changed, &[]),
             true,
             8,
             1,
+            &mut StdRng::seed_from_u64(1),
             &mut reservoir,
         )
         .await;
@@ -3371,6 +4418,9 @@ mod tests {
         }
     }
     impl ConfirmSource for Scripted {
+        async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+            Ok(None)
+        }
         async fn balance_at(&self, _a: &Address, _b: u64) -> Result<Balance, FeedError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             match self.answers.lock().unwrap().pop_front() {
@@ -3394,11 +4444,11 @@ mod tests {
             node,
             3,
             0,
-            &[(addr, 100u128)],
-            &[],
+            &plain_block(&[(addr, 100u128)], &[]),
             true,
             8,
             1,
+            &mut StdRng::seed_from_u64(1),
             &mut reservoir,
         )
         .await
@@ -3497,6 +4547,256 @@ mod tests {
         let confirm = Scripted::new([Ok(12_345), Ok(12_345)]);
         let out = reconcile_one(&confirm, &node, other).await;
         assert!(matches!(out, ReconcileOutcome::Halted(_)));
+    }
+
+    // ── ADR-0059 (#55): unpredictable sampling ──────────────────────────
+
+    /// A reference that answers `0` for everything (the stores in these
+    /// tests hold none of the sampled addresses, which read as `0`) and
+    /// records which addresses it was asked about, in order.
+    struct Recording {
+        seen: std::sync::Mutex<Vec<Address>>,
+    }
+    impl Recording {
+        fn new() -> Self {
+            Self {
+                seen: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn seen(&self) -> Vec<Address> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+    impl ConfirmSource for Recording {
+        async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+            Ok(None)
+        }
+        async fn balance_at(&self, a: &Address, _b: u64) -> Result<Balance, FeedError> {
+            self.seen.lock().unwrap().push(*a);
+            Ok(0)
+        }
+    }
+
+    /// One checkpoint at block 3 against a recording reference, seeded.
+    async fn checkpoint_seen(
+        node: &Arc<NodeState>,
+        changed: &[Address],
+        credited: &[Address],
+        complete: bool,
+        samples: usize,
+        seed: u64,
+    ) -> Vec<Address> {
+        let confirm = Recording::new();
+        let to_pairs = |v: &[Address]| v.iter().map(|a| (*a, 0u128)).collect::<Vec<_>>();
+        let mut reservoir = DeferredReservoir::default();
+        let out = reconcile(
+            &confirm,
+            node,
+            3,
+            0,
+            &plain_block(&to_pairs(changed), &to_pairs(credited)),
+            complete,
+            samples,
+            8,
+            &mut StdRng::seed_from_u64(seed),
+            &mut reservoir,
+        )
+        .await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        confirm.seen()
+    }
+
+    /// The old selection took the lowest addresses of the (sorted) touched
+    /// set; the draw is now uniform over it. 300 sorted candidates, 2 draws
+    /// per checkpoint, 10,000 checkpoints from a fixed seed: each index is
+    /// expected `10_000 * 2 / 300 = 66.7` times with sigma
+    /// `sqrt(10_000 * (2/300) * (1 - 2/300)) = 8.1`. The bound below is 5
+    /// sigma (a deterministic seed makes this a fixed outcome, not a flaky
+    /// one; the margin only guards against a future seed/algorithm change).
+    /// The old first-`k` behaviour gives index 0 and 1 a count of 10,000 and
+    /// everything else 0, so it fails by orders of magnitude.
+    #[test]
+    fn uniform_sampling_is_not_address_ordered() {
+        let pool: Vec<Address> = (0..300u32).map(addr_for).collect();
+        let mut rng = StdRng::seed_from_u64(0x55_0001);
+        let (draws, samples) = (10_000usize, 2usize);
+        let mut counts = vec![0usize; pool.len()];
+        for _ in 0..draws {
+            let (ordered, want) = pick_samples(&mut rng, &pool, &[], samples);
+            assert_eq!(want, samples);
+            for a in &ordered[..want] {
+                counts[pool.iter().position(|p| p == a).unwrap()] += 1;
+            }
+        }
+        let p = samples as f64 / pool.len() as f64;
+        let mean = draws as f64 * p;
+        let sigma = (draws as f64 * p * (1.0 - p)).sqrt();
+        for (i, c) in counts.iter().enumerate() {
+            assert!(
+                (*c as f64 - mean).abs() < 5.0 * sigma,
+                "index {i} drawn {c} times; expected {mean:.1} +/- {:.1}",
+                5.0 * sigma
+            );
+        }
+        assert_eq!(counts.iter().sum::<usize>(), draws * samples);
+    }
+
+    /// `checkpoint_due` fires with probability `1/every`: 100,000 seeded
+    /// blocks land within 5 sigma of `100_000 / every` (sigma 104.6 at
+    /// `every = 8`); `1` fires on every block and `0` never fires.
+    #[test]
+    fn checkpoint_probability_matches_reconcile_every() {
+        let mut rng = StdRng::seed_from_u64(0x55_0002);
+        let blocks = 100_000u64;
+        for every in [2u64, 8, 30] {
+            let hits = (0..blocks)
+                .filter(|_| checkpoint_due(&mut rng, every))
+                .count() as f64;
+            let p = 1.0 / every as f64;
+            let mean = blocks as f64 * p;
+            let sigma = (blocks as f64 * p * (1.0 - p)).sqrt();
+            assert!(
+                (hits - mean).abs() < 5.0 * sigma,
+                "every={every}: {hits} checkpoints, expected {mean:.0} +/- {:.0}",
+                5.0 * sigma
+            );
+        }
+        assert!(
+            (0..blocks).all(|_| checkpoint_due(&mut rng, 1)),
+            "N=1: every block"
+        );
+        assert!(
+            !(0..blocks).any(|_| checkpoint_due(&mut rng, 0)),
+            "N=0: never"
+        );
+    }
+
+    /// The checked blocks are not a function of the height: consecutive
+    /// hits are not spaced `every` apart.
+    #[test]
+    fn checkpoint_blocks_are_not_a_fixed_cadence() {
+        let mut rng = StdRng::seed_from_u64(0x55_0003);
+        let hits: Vec<u64> = (1..=2_000u64)
+            .filter(|_| checkpoint_due(&mut rng, 8))
+            .collect();
+        let gaps: HashSet<u64> = hits.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.len() > 4, "gaps {gaps:?} look periodic");
+    }
+
+    fn pool_with_credits() -> (Vec<Address>, Vec<Address>) {
+        // 300 touched accounts, 16 of which are also withdrawal recipients
+        // (spread through the sorted order, not clustered at the front).
+        let pool: Vec<Address> = (0..300u32).map(addr_for).collect();
+        let credited: Vec<Address> = (0..16usize).map(|i| pool[i * 18 + 5]).collect();
+        (pool, credited)
+    }
+
+    /// Complete mode: every checkpoint carries exactly one withdrawal
+    /// recipient beyond its `samples` draws — over many seeds, with the
+    /// recipient never a duplicate of a drawn account.
+    #[test]
+    fn withdrawal_stratum_is_always_sampled_in_complete_mode() {
+        let (pool, credited) = pool_with_credits();
+        for seed in 0..2_000u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (ordered, want) = pick_samples(&mut rng, &pool, &credited, 2);
+            assert_eq!(want, 3, "2 uniform draws + 1 withdrawal recipient");
+            let primary = &ordered[..want];
+            assert_eq!(
+                primary.iter().collect::<HashSet<_>>().len(),
+                want,
+                "distinct"
+            );
+            assert!(
+                primary.iter().any(|a| credited.contains(a)),
+                "seed {seed}: no withdrawal recipient among {primary:?}"
+            );
+            assert!(
+                credited.contains(&primary[2]),
+                "the stratum draw is a credited address"
+            );
+        }
+    }
+
+    /// Partial mode never samples a withdrawal recipient: `reconcile` hands
+    /// the picker an empty `credited` pool, so `want == samples` and no
+    /// credited-only address is ever fetched.
+    #[tokio::test]
+    async fn withdrawal_stratum_is_never_sampled_in_partial_mode() {
+        let (pool, _) = pool_with_credits();
+        let mut rng = StdRng::seed_from_u64(7);
+        let (_, want) = pick_samples(&mut rng, &pool, &[], 2);
+        assert_eq!(want, 2);
+
+        // End to end through `reconcile`: recipients disjoint from `changed`
+        // (a partial store would not track them), partial mode, many seeds.
+        let node = tiny_node(3, addr_for(1_000_000), 100).await;
+        let changed: Vec<Address> = (0..50u32).map(addr_for).collect();
+        let credited: Vec<Address> = (500..516u32).map(addr_for).collect();
+        for seed in 0..100u64 {
+            let seen = checkpoint_seen(&node, &changed, &credited, false, 2, seed).await;
+            assert_eq!(seen.len(), 2, "partial mode: exactly `samples` fetches");
+            assert!(seen.iter().all(|a| !credited.contains(a)), "seed {seed}");
+        }
+        // Control: the same inputs in complete mode do sample a recipient.
+        for seed in 0..100u64 {
+            let seen = checkpoint_seen(&node, &changed, &credited, true, 2, seed).await;
+            assert_eq!(seen.len(), 3);
+            assert!(seen.iter().any(|a| credited.contains(a)), "seed {seed}");
+        }
+    }
+
+    /// An address in both `changed` and `credited` is one candidate. The old
+    /// adjacent-only `Vec::dedup` kept `[A, B, A]` as three, so the checkpoint
+    /// fetched `A` twice; now it fetches `A` and `B` once each.
+    #[tokio::test]
+    async fn duplicate_address_in_changed_and_credited_counts_once() {
+        assert_eq!(
+            dedup_addresses([addr_for(1), addr_for(2), addr_for(1), addr_for(1)]),
+            vec![addr_for(1), addr_for(2)]
+        );
+        let node = tiny_node(3, addr_for(1_000_000), 100).await;
+        let (a, b) = (addr_for(1), addr_for(2));
+        let seen = checkpoint_seen(&node, &[a, b], &[a], true, 3, 11).await;
+        assert_eq!(
+            seen.len(),
+            2,
+            "two distinct accounts, one fetch each: {seen:?}"
+        );
+        assert_eq!(seen.iter().collect::<HashSet<_>>().len(), 2);
+    }
+
+    /// A quarantined key is never drawn, from either list, whatever the
+    /// seed (ADR-0056); the ordinary keys around it still are.
+    #[tokio::test]
+    async fn quarantined_key_is_never_selected() {
+        let held = addr_for(1_000_000);
+        let quarantined = addr_for(9);
+        let node = tiny_node_quarantining(3, held, 100, quarantined).await;
+        let changed = [addr_for(1), quarantined, addr_for(2), addr_for(3)];
+        let credited = [quarantined];
+        for seed in 0..200u64 {
+            let seen = checkpoint_seen(&node, &changed, &credited, true, 8, seed).await;
+            assert!(!seen.contains(&quarantined), "seed {seed}: {seen:?}");
+            assert_eq!(seen.len(), 3, "the three ordinary accounts are all sampled");
+        }
+    }
+
+    /// The picked list is `want` primaries followed by distinct fallbacks
+    /// (for fetch failures), `2 * want` long at most, with no repeats.
+    #[test]
+    fn pick_samples_orders_primary_then_distinct_fallbacks() {
+        let (pool, credited) = pool_with_credits();
+        let mut rng = StdRng::seed_from_u64(3);
+        let (ordered, want) = pick_samples(&mut rng, &pool, &credited, 2);
+        assert_eq!((want, ordered.len()), (3, 6));
+        assert_eq!(ordered.iter().collect::<HashSet<_>>().len(), ordered.len());
+        // Fewer candidates than samples: take them all, no more.
+        let small: Vec<Address> = (0..2u32).map(addr_for).collect();
+        let (ordered, want) = pick_samples(&mut rng, &small, &[], 8);
+        assert_eq!((want, ordered.len()), (2, 2));
+        // Nothing to pick from.
+        assert_eq!(pick_samples(&mut rng, &[], &[], 8), (vec![], 0));
     }
 
     fn halt_test_saver(name: &str) -> (Arc<StateSaver>, std::path::PathBuf) {
@@ -3652,5 +4952,925 @@ mod tests {
         supervise_follow(node.clone(), None, handle).await;
         assert_eq!(node.follow_exit(), None);
         assert!(node.health_verdict(unix_now(), 1).healthy());
+    }
+
+    // ── ADR-0060 (#55/#61): reference-block cross-check ─────────────────
+
+    /// An honest checkpointed block, owned, so a test can mutate either side.
+    #[derive(Clone)]
+    struct Fx {
+        hash: [u8; 32],
+        parent_hash: [u8; 32],
+        tx_hashes: Vec<[u8; 32]>,
+        changed: Vec<(Address, Balance)>,
+        credited: Vec<(Address, Balance)>,
+    }
+
+    impl Fx {
+        /// Two transactions from `addr_for(1)` / `addr_for(2)` (one touched
+        /// account besides: `addr_for(3)`), one 5-gwei withdrawal to
+        /// `addr_for(4)` — at height 3, the tiny test node's head.
+        fn honest() -> Self {
+            Self {
+                hash: [0x11; 32],
+                parent_hash: [0x22; 32],
+                tx_hashes: vec![[0xa1; 32], [0xa2; 32]],
+                changed: vec![
+                    (addr_for(1), 10),
+                    (addr_for(2), 20),
+                    (addr_for(3), 30),
+                    (addr_for(4), 40),
+                ],
+                credited: vec![(addr_for(4), 5_000_000_000)],
+            }
+        }
+        fn view(&self) -> FeedBlock<'_> {
+            FeedBlock {
+                hash: self.hash,
+                parent_hash: self.parent_hash,
+                tx_hashes: &self.tx_hashes,
+                changed: &self.changed,
+                credited: &self.credited,
+            }
+        }
+        /// What an honest reference says about the same block.
+        fn reference(&self) -> ReferenceBlock {
+            ReferenceBlock {
+                number: 3,
+                hash: self.hash,
+                parent_hash: self.parent_hash,
+                tx_hashes: self.tx_hashes.clone(),
+                senders: vec![addr_for(1), addr_for(2)],
+                withdrawals: self.credited.clone(),
+            }
+        }
+    }
+
+    /// A reference whose `block_full` answers from a script, one entry per
+    /// call (`Ok(None)` = `null`, `Err` = a failed fetch; exhausted = a
+    /// failed fetch), counting calls. Balance fetches always fail, so a
+    /// checkpoint's sampling is dark and the cross-check is all that speaks.
+    struct BlockScript {
+        blocks: std::sync::Mutex<VecDeque<Result<Option<ReferenceBlock>, ()>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl BlockScript {
+        fn new(blocks: impl IntoIterator<Item = Result<Option<ReferenceBlock>, ()>>) -> Self {
+            Self {
+                blocks: std::sync::Mutex::new(blocks.into_iter().collect()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn always(block: ReferenceBlock) -> Self {
+            Self::new(std::iter::repeat_n(Ok(Some(block)), 8))
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl ConfirmSource for BlockScript {
+        async fn balance_at(&self, _a: &Address, _b: u64) -> Result<Balance, FeedError> {
+            Err(FeedError::Rpc {
+                method: "eth_getBalance".to_string(),
+                detail: "stub: no balances".to_string(),
+            })
+        }
+        async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.blocks.lock().unwrap().pop_front() {
+                Some(Ok(b)) => Ok(b),
+                _ => Err(FeedError::Rpc {
+                    method: "eth_getBlockByNumber".to_string(),
+                    detail: "stub: scripted failure".to_string(),
+                }),
+            }
+        }
+    }
+
+    /// One checkpoint at block 3 of `fx` against `confirm`.
+    async fn checkpoint_of(
+        confirm: &BlockScript,
+        node: &Arc<NodeState>,
+        fx: &Fx,
+    ) -> ReconcileOutcome {
+        let mut reservoir = DeferredReservoir::default();
+        reconcile(
+            confirm,
+            node,
+            3,
+            0,
+            &fx.view(),
+            true,
+            8,
+            1,
+            &mut StdRng::seed_from_u64(1),
+            &mut reservoir,
+        )
+        .await
+    }
+
+    /// Asserts a checkpoint halted on the block cross-check, with the
+    /// failed check named; returns the reason.
+    fn assert_halted_on(out: ReconcileOutcome, node: &Arc<NodeState>, check: &str) -> String {
+        match out {
+            ReconcileOutcome::Halted(msg) => {
+                assert!(msg.contains("BLOCK MISMATCH at block 3"), "{msg}");
+                assert!(msg.contains(check), "expected `{check}` in: {msg}");
+                // Through the same path a value mismatch takes.
+                assert!(node.is_halted());
+                assert!(node.reconcile_health().halted);
+                let info = node.halt_info().unwrap();
+                assert_eq!(info.kind, HaltKind::Reconcile);
+                assert!(info.reason.contains(check), "{}", info.reason);
+                msg
+            }
+            ReconcileOutcome::Continued => panic!("a `{check}` mismatch must halt"),
+        }
+    }
+
+    #[tokio::test]
+    async fn crosscheck_passes_on_matching_block() {
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let confirm = BlockScript::always(fx.reference());
+        let out = checkpoint_of(&confirm, &node, &fx).await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(confirm.calls(), 1, "one block request per checkpoint");
+        assert!(!node.is_halted());
+        let h = node.reconcile_health();
+        assert_eq!((h.block_checks_total, h.block_check_dark), (1, 0));
+    }
+
+    /// Only presence is compared for senders: a sender whose balance in
+    /// `changed` is whatever a later transaction left it at passes.
+    #[test]
+    fn sender_presence_not_value_is_what_is_compared() {
+        let mut fx = Fx::honest();
+        fx.changed[0].1 = 0;
+        assert_eq!(cross_check_block(3, &fx.view(), &fx.reference()), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn crosscheck_halts_on_hash_mismatch() {
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let mut bad = fx.reference();
+        bad.hash = [0x99; 32];
+        let confirm = BlockScript::always(bad);
+        let out = checkpoint_of(&confirm, &node, &fx).await;
+        let msg = assert_halted_on(out, &node, "hash: feed says 0x1111");
+        assert!(msg.contains("persisted on re-fetch"), "{msg}");
+        assert_eq!(confirm.calls(), 2, "one re-fetch, no retry loop");
+    }
+
+    #[tokio::test]
+    async fn crosscheck_halts_on_parent_hash_mismatch() {
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let mut bad = fx.reference();
+        bad.parent_hash = [0x99; 32];
+        let out = checkpoint_of(&BlockScript::always(bad), &node, &fx).await;
+        assert_halted_on(out, &node, "parentHash: feed says 0x2222");
+    }
+
+    #[tokio::test]
+    async fn crosscheck_halts_on_a_reference_body_for_another_height() {
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let mut bad = fx.reference();
+        bad.number = 4;
+        let out = checkpoint_of(&BlockScript::always(bad), &node, &fx).await;
+        assert_halted_on(
+            out,
+            &node,
+            "number: the reference's block body is for height 4",
+        );
+    }
+
+    #[tokio::test]
+    async fn crosscheck_halts_on_tx_list_mismatch() {
+        // Reordered.
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let mut reordered = fx.reference();
+        reordered.tx_hashes.reverse();
+        let out = checkpoint_of(&BlockScript::always(reordered), &node, &fx).await;
+        let msg = assert_halted_on(out, &node, "transactions: feed lists 2");
+        assert!(msg.contains("first difference at index 0"), "{msg}");
+
+        // The feed dropped the last transaction.
+        let mut fx = Fx::honest();
+        let reference = fx.reference();
+        fx.tx_hashes.pop();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let out = checkpoint_of(&BlockScript::always(reference), &node, &fx).await;
+        let msg = assert_halted_on(
+            out,
+            &node,
+            "transactions: feed lists 1 transaction(s), reference 2",
+        );
+        assert!(msg.contains("prefix"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn crosscheck_halts_on_withdrawals_mismatch() {
+        // The feed dropped the withdrawal.
+        let mut fx = Fx::honest();
+        let reference = fx.reference();
+        fx.credited.clear();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let out = checkpoint_of(&BlockScript::always(reference), &node, &fx).await;
+        assert_halted_on(out, &node, "withdrawals: feed lists 0");
+
+        // The feed altered an amount.
+        let mut fx = Fx::honest();
+        let reference = fx.reference();
+        fx.credited[0].1 += 1_000_000_000;
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let out = checkpoint_of(&BlockScript::always(reference), &node, &fx).await;
+        assert_halted_on(
+            out,
+            &node,
+            "withdrawals: feed lists 1 withdrawal(s), reference 1",
+        );
+
+        // The feed invented one.
+        let mut fx = Fx::honest();
+        let reference = fx.reference();
+        fx.credited.push((addr_for(9), 7));
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let out = checkpoint_of(&BlockScript::always(reference), &node, &fx).await;
+        assert_halted_on(out, &node, "withdrawals: feed lists 2");
+    }
+
+    /// The #55 omission attack: the feed's `changed` set simply lacks an
+    /// account the block's transactions touched, so no sample can ever land
+    /// on it. The reference names the sender; the checkpoint halts.
+    #[tokio::test]
+    async fn feed_omitting_a_sender_is_halted() {
+        let mut fx = Fx::honest();
+        let reference = fx.reference();
+        fx.changed.retain(|(a, _)| *a != addr_for(2));
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let out = checkpoint_of(&BlockScript::always(reference), &node, &fx).await;
+        let msg = assert_halted_on(out, &node, "sender completeness: transaction 1");
+        assert!(msg.contains(&hex20(&addr_for(2))), "{msg}");
+    }
+
+    /// ADR-0054's discipline for the block check: a mismatch the re-fetch
+    /// clears is `DEGRADED`, not a halt.
+    #[tokio::test]
+    async fn transient_reference_mismatch_cleared_by_refetch_does_not_halt() {
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let mut bad = fx.reference();
+        bad.tx_hashes.pop();
+        bad.senders.pop();
+        let confirm = BlockScript::new([Ok(Some(bad)), Ok(Some(fx.reference()))]);
+        let out = checkpoint_of(&confirm, &node, &fx).await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(confirm.calls(), 2);
+        assert!(!node.is_halted());
+        assert_eq!(node.reconcile_health().block_checks_total, 1);
+    }
+
+    /// A mismatch that cannot be cleared stays a mismatch, as for values:
+    /// the re-fetch returning `null` or failing halts.
+    #[tokio::test]
+    async fn crosscheck_mismatch_with_unclearable_refetch_halts() {
+        for second in [Ok(None), Err(())] {
+            let fx = Fx::honest();
+            let node = tiny_node(3, addr_for(1), 10).await;
+            let mut bad = fx.reference();
+            bad.hash = [0x99; 32];
+            let confirm = BlockScript::new([Ok(Some(bad)), second]);
+            let out = checkpoint_of(&confirm, &node, &fx).await;
+            let msg = assert_halted_on(out, &node, "hash: feed says");
+            assert!(msg.contains("could not be cleared"), "{msg}");
+        }
+    }
+
+    /// A reference that does not answer says nothing about the feed: `null`
+    /// and a failed fetch are dark, never a halt, and make no re-fetch.
+    #[tokio::test]
+    async fn reference_null_or_error_is_dark_not_halt() {
+        for answer in [Ok(None), Err(())] {
+            let fx = Fx::honest();
+            let node = tiny_node(3, addr_for(1), 10).await;
+            let confirm = BlockScript::new([answer]);
+            let out = checkpoint_of(&confirm, &node, &fx).await;
+            assert!(matches!(out, ReconcileOutcome::Continued));
+            assert_eq!(confirm.calls(), 1, "no re-fetch without a mismatch");
+            assert!(!node.is_halted());
+            let h = node.reconcile_health();
+            assert_eq!((h.block_checks_total, h.block_check_dark), (0, 1));
+        }
+    }
+
+    /// Over the checkpoint deadline is dark too: paused time makes the stub
+    /// reference take 120 virtual seconds against the 60 s deadline.
+    #[tokio::test(start_paused = true)]
+    async fn reference_over_deadline_is_dark_not_halt() {
+        struct Slow;
+        impl ConfirmSource for Slow {
+            async fn balance_at(&self, _a: &Address, _b: u64) -> Result<Balance, FeedError> {
+                Ok(0)
+            }
+            async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                Ok(Some(Fx::honest().reference()))
+            }
+        }
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let mut reservoir = DeferredReservoir::default();
+        let out = reconcile(
+            &Slow,
+            &node,
+            3,
+            0,
+            &fx.view(),
+            true,
+            8,
+            1,
+            &mut StdRng::seed_from_u64(1),
+            &mut reservoir,
+        )
+        .await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert!(!node.is_halted());
+        assert_eq!(node.reconcile_health().block_check_dark, 1);
+    }
+
+    /// R-B §3.3 item 8: a run of `null`s for blocks the feed calls
+    /// finalized degrades `/healthz` at the threshold; one completed
+    /// cross-check clears it; never a halt.
+    #[tokio::test]
+    async fn reference_behind_counter_degrades_after_threshold() {
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        for k in 1..=REFERENCE_BEHIND_THRESHOLD {
+            let confirm = BlockScript::new([Ok(None)]);
+            let out = checkpoint_of(&confirm, &node, &fx).await;
+            assert!(matches!(out, ReconcileOutcome::Continued));
+            let degraded = node
+                .health_verdict(unix_now(), 3)
+                .degraded
+                .contains(&"reference_behind");
+            assert_eq!(
+                degraded,
+                k >= REFERENCE_BEHIND_THRESHOLD,
+                "after {k} null(s)"
+            );
+        }
+        assert_eq!(
+            node.reconcile_health().reference_behind,
+            REFERENCE_BEHIND_THRESHOLD
+        );
+        assert!(!node.is_halted());
+
+        let confirm = BlockScript::always(fx.reference());
+        checkpoint_of(&confirm, &node, &fx).await;
+        assert_eq!(node.reconcile_health().reference_behind, 0);
+        assert!(!node
+            .health_verdict(unix_now(), 3)
+            .degraded
+            .contains(&"reference_behind"));
+    }
+
+    /// A deferred (catch-up) checkpoint asks the reference nothing.
+    #[tokio::test]
+    async fn deferred_checkpoint_makes_no_block_request() {
+        let fx = Fx::honest();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let confirm = BlockScript::always(fx.reference());
+        let mut reservoir = DeferredReservoir::default();
+        let out = reconcile(
+            &confirm,
+            &node,
+            3,
+            RECENT_DEPTH_BLOCKS + 1,
+            &fx.view(),
+            true,
+            8,
+            1,
+            &mut StdRng::seed_from_u64(1),
+            &mut reservoir,
+        )
+        .await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(confirm.calls(), 0);
+    }
+
+    /// The cross-check compares the FULL withdrawal list even in partial
+    /// mode, where sampling's own credited set is empty.
+    #[tokio::test]
+    async fn partial_mode_still_compares_the_full_withdrawal_list() {
+        let mut fx = Fx::honest();
+        let reference = fx.reference();
+        fx.credited.clear();
+        let node = tiny_node(3, addr_for(1), 10).await;
+        let mut reservoir = DeferredReservoir::default();
+        let out = reconcile(
+            &BlockScript::always(reference),
+            &node,
+            3,
+            0,
+            &fx.view(),
+            false,
+            8,
+            1,
+            &mut StdRng::seed_from_u64(1),
+            &mut reservoir,
+        )
+        .await;
+        assert_halted_on(out, &node, "withdrawals: feed lists 0");
+    }
+
+    // ── live gate (ADR-0060) ────────────────────────────────────────────
+
+    /// **The false-positive gate.** For recent finalized mainnet blocks, the
+    /// feed's block (dRPC, as `RpcFeed` builds it) must pass the full
+    /// cross-check against the reference's (publicnode) — hash, parent hash,
+    /// transactions, withdrawals and sender completeness. A failure here
+    /// would be a false positive in production, and a false positive is an
+    /// outage until re-bootstrap. Read-only, sequential, ~20 blocks:
+    /// `cargo test -p risepir-rpc --release -- --ignored live_crosscheck`.
+    #[tokio::test]
+    #[ignore = "live network: dRPC + publicnode"]
+    async fn live_crosscheck_passes_on_honest_blocks() {
+        const BLOCKS: u64 = 20;
+        let feed = RpcFeed::new("https://eth.drpc.org", 1)
+            .await
+            .expect("connect + chain id 1");
+        let reference = RpcClient::new("https://ethereum-rpc.publicnode.com");
+        let finalized = feed.finalized().await.expect("finalized");
+        let (mut passed, mut failures) = (0u64, Vec::new());
+        let (mut txs, mut credited) = (0usize, 0usize);
+        for n in (finalized - BLOCKS + 1)..=finalized {
+            let fetched = feed.block_update(n).await.expect("feed block_update");
+            let r = reference
+                .block_full(n)
+                .await
+                .expect("reference block_full")
+                .unwrap_or_else(|| {
+                    panic!("the reference has no block {n} (finalized {finalized})")
+                });
+            let view = FeedBlock {
+                hash: fetched.hash,
+                parent_hash: fetched.parent_hash,
+                tx_hashes: &fetched.tx_hashes,
+                changed: &fetched.changed,
+                credited: &fetched.credited,
+            };
+            txs += fetched.tx_hashes.len();
+            credited += fetched.credited.len();
+            match cross_check_block(n, &view, &r) {
+                Ok(()) => passed += 1,
+                Err(why) => failures.push(format!("block {n}: {why}")),
+            }
+        }
+        println!(
+            "live cross-check: {passed}/{BLOCKS} honest blocks passed ({txs} transactions, \
+             {credited} withdrawals) up to finalized {finalized}"
+        );
+        assert!(failures.is_empty(), "FALSE POSITIVES: {failures:#?}");
+    }
+
+    // ── ADR-0061 (#77): a zero inferred from absence needs confirmation ─
+
+    /// A reference whose `eth_getBalance` answers `default` for every
+    /// address except those in `overrides`, counting calls (`Err(())` = a
+    /// failed fetch). `block_full` is always `null`.
+    struct ZeroRef {
+        default: Result<Balance, ()>,
+        overrides: std::collections::HashMap<Address, Balance>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl ZeroRef {
+        fn answering(default: Result<Balance, ()>) -> Self {
+            Self {
+                default,
+                overrides: std::collections::HashMap::new(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn with(mut self, addr: Address, balance: Balance) -> Self {
+            self.overrides.insert(addr, balance);
+            self
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl ConfirmSource for ZeroRef {
+        async fn block_full(&self, _n: u64) -> Result<Option<ReferenceBlock>, FeedError> {
+            Ok(None)
+        }
+        async fn balance_at(&self, a: &Address, _b: u64) -> Result<Balance, FeedError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match (self.overrides.get(a), &self.default) {
+                (Some(v), _) => Ok(*v),
+                (None, Ok(v)) => Ok(*v),
+                (None, Err(())) => Err(FeedError::Rpc {
+                    method: "eth_getBalance".to_string(),
+                    detail: "stub: reference unavailable".to_string(),
+                }),
+            }
+        }
+    }
+
+    fn tally(seen: u64, confirmed: u64, contradicted: u64, unconfirmed: u64) -> ZeroedTally {
+        ZeroedTally {
+            seen,
+            confirmed,
+            contradicted,
+            unconfirmed,
+        }
+    }
+
+    async fn gate(
+        confirm: &ZeroRef,
+        lag: u64,
+        zeroed: &[Address],
+        credited: &[(Address, Balance)],
+        reservoir: &mut DeferredReservoir,
+    ) -> ZeroedGate {
+        confirm_zeroed(
+            confirm,
+            7,
+            lag,
+            zeroed,
+            credited,
+            &mut StdRng::seed_from_u64(1),
+            reservoir,
+        )
+        .await
+    }
+
+    /// Reference says `0`: the block is applied, nothing is queued.
+    #[tokio::test(start_paused = true)]
+    async fn zeroed_gate_applies_when_the_reference_confirms_zero() {
+        let confirm = ZeroRef::answering(Ok(0));
+        let mut r = DeferredReservoir::default();
+        let out = gate(&confirm, 0, &[addr_for(1), addr_for(2)], &[], &mut r).await;
+        assert_eq!(out, ZeroedGate::Apply(tally(2, 2, 0, 0)));
+        assert_eq!(confirm.calls(), 2);
+        assert_eq!(r.priority_len(), 0);
+    }
+
+    /// Reference says non-zero: the feed's zero is contradicted, the block
+    /// must not be applied, and nothing is queued (the block never applies).
+    /// This is the wrong-zero-served-even-briefly case.
+    #[tokio::test(start_paused = true)]
+    async fn zeroed_gate_does_not_apply_when_the_reference_contradicts() {
+        let confirm = ZeroRef::answering(Ok(0)).with(addr_for(2), 777);
+        let mut r = DeferredReservoir::default();
+        let out = gate(&confirm, 0, &[addr_for(1), addr_for(2)], &[], &mut r).await;
+        assert_eq!(
+            out,
+            ZeroedGate::Contradicted {
+                addr: addr_for(2),
+                expected: 0,
+                reference: 777
+            }
+        );
+        assert_eq!(r.priority_len(), 0, "a held-back block queues nothing");
+    }
+
+    /// The trace cannot see withdrawals, but the reference's post-state
+    /// includes them: a zeroed address that also received a withdrawal is
+    /// expected to hold exactly the credited amount, not `0`.
+    #[tokio::test(start_paused = true)]
+    async fn zeroed_gate_expects_the_blocks_withdrawals_on_top_of_zero() {
+        let a = addr_for(1);
+        let credited = [(a, 5), (addr_for(9), 1), (a, 6)];
+        let mut r = DeferredReservoir::default();
+        let ok = ZeroRef::answering(Ok(0)).with(a, 11);
+        assert_eq!(
+            gate(&ok, 0, &[a], &credited, &mut r).await,
+            ZeroedGate::Apply(tally(1, 1, 0, 0))
+        );
+        let bad = ZeroRef::answering(Ok(0));
+        assert_eq!(
+            gate(&bad, 0, &[a], &credited, &mut r).await,
+            ZeroedGate::Contradicted {
+                addr: a,
+                expected: 11,
+                reference: 0
+            }
+        );
+    }
+
+    /// Reference unavailable: following is not stalled (ADR-0027) — the block
+    /// applies, the address is queued, and a dark reference is asked once
+    /// per block (3 attempts for the first address), not once per address.
+    #[tokio::test(start_paused = true)]
+    async fn zeroed_gate_applies_and_queues_when_the_reference_errors() {
+        let confirm = ZeroRef::answering(Err(()));
+        let mut r = DeferredReservoir::default();
+        let out = gate(&confirm, 0, &[addr_for(1), addr_for(2)], &[], &mut r).await;
+        assert_eq!(out, ZeroedGate::Apply(tally(2, 0, 0, 2)));
+        assert_eq!(confirm.calls() as u32, ZEROED_CONFIRM_ATTEMPTS);
+        assert_eq!(r.priority_len(), 2);
+        assert_eq!(r.pop_priority(), Some(addr_for(1)), "oldest first");
+    }
+
+    /// Catch-up (lag beyond the recent-depth bound): the keyless reference
+    /// refuses archive reads, so no request is made; apply and queue.
+    #[tokio::test(start_paused = true)]
+    async fn zeroed_gate_does_not_ask_the_reference_during_catch_up() {
+        let confirm = ZeroRef::answering(Ok(999));
+        let mut r = DeferredReservoir::default();
+        let out = gate(
+            &confirm,
+            RECENT_DEPTH_BLOCKS + 1,
+            &[addr_for(1)],
+            &[],
+            &mut r,
+        )
+        .await;
+        assert_eq!(out, ZeroedGate::Apply(tally(1, 0, 0, 1)));
+        assert_eq!(confirm.calls(), 0);
+        assert_eq!(r.priority_len(), 1);
+        // At the bound itself the reference is still asked.
+        let confirm = ZeroRef::answering(Ok(0));
+        let out = gate(&confirm, RECENT_DEPTH_BLOCKS, &[addr_for(1)], &[], &mut r).await;
+        assert_eq!(out, ZeroedGate::Apply(tally(1, 1, 0, 0)));
+    }
+
+    /// More than the cap: exactly `ZEROED_CONFIRM_CAP` distinct addresses are
+    /// confirmed, every other one is queued, none is lost or doubled.
+    #[tokio::test(start_paused = true)]
+    async fn zeroed_gate_confirms_the_cap_and_queues_the_rest() {
+        let zeroed: Vec<Address> = (1..=40).map(addr_for).collect();
+        let confirm = ZeroRef::answering(Ok(0));
+        let mut r = DeferredReservoir::default();
+        let out = gate(&confirm, 0, &zeroed, &[], &mut r).await;
+        assert_eq!(
+            out,
+            ZeroedGate::Apply(tally(40, ZEROED_CONFIRM_CAP as u64, 0, 8))
+        );
+        assert_eq!(confirm.calls(), ZEROED_CONFIRM_CAP);
+        assert_eq!(r.priority_len(), 8);
+        let queued: HashSet<Address> = std::iter::from_fn(|| r.pop_priority()).collect();
+        assert_eq!(queued.len(), 8);
+        assert!(queued.iter().all(|a| zeroed.contains(a)));
+    }
+
+    /// A contradiction among the capped addresses still holds the block back.
+    #[tokio::test(start_paused = true)]
+    async fn zeroed_gate_contradiction_wins_over_an_unavailable_tail() {
+        let confirm = ZeroRef::answering(Ok(0)).with(addr_for(1), 3);
+        let mut r = DeferredReservoir::default();
+        let out = gate(&confirm, 0, &[addr_for(1), addr_for(2)], &[], &mut r).await;
+        assert!(matches!(out, ZeroedGate::Contradicted { .. }), "{out:?}");
+    }
+
+    /// The priority queue is bounded: past the cap the OLDEST entry goes, the
+    /// count is reported, and a duplicate is not queued twice.
+    #[test]
+    fn priority_queue_is_bounded_and_drops_the_oldest() {
+        let mut r = DeferredReservoir::default();
+        let all: Vec<Address> = (0..PRIORITY_QUEUE_CAP as u32 + 6).map(addr_for).collect();
+        assert_eq!(r.push_priority(all.iter().copied()), 6);
+        assert_eq!(r.priority_len(), PRIORITY_QUEUE_CAP);
+        assert_eq!(r.pop_priority(), Some(all[6]), "the 6 oldest were dropped");
+        // A queued address is not queued twice; room was made by the pop.
+        assert_eq!(r.push_priority([all[7]]), 0);
+        assert_eq!(r.priority_len(), PRIORITY_QUEUE_CAP - 1);
+        // Independent of the deferred reservoir's own queue.
+        assert_eq!(r.len(), 0);
+    }
+
+    /// Three contradictions of the same height stop following; another
+    /// height starts the count over.
+    #[test]
+    fn zeroed_strikes_count_per_height_and_the_third_is_dead() {
+        let mut s = (0, 0);
+        assert_eq!(zeroed_strike(&mut s, 10), ZeroedStrike::Retry(1));
+        assert_eq!(zeroed_strike(&mut s, 10), ZeroedStrike::Retry(2));
+        assert_eq!(zeroed_strike(&mut s, 11), ZeroedStrike::Retry(1));
+        assert_eq!(zeroed_strike(&mut s, 11), ZeroedStrike::Retry(2));
+        assert_eq!(zeroed_strike(&mut s, 11), ZeroedStrike::Dead(3));
+    }
+
+    /// The Dead classification itself: three contradictions, then the stop
+    /// funnel, leave the store untouched and unhalted — a `Dead` stop, not an
+    /// `Integrity` one (nothing wrong was applied).
+    #[tokio::test(start_paused = true)]
+    async fn three_contradictions_stop_following_as_dead_with_the_store_untouched() {
+        let held = addr_for(7);
+        let node = tiny_node(6, held, 100).await;
+        let confirm = ZeroRef::answering(Ok(0)).with(addr_for(1), 5);
+        let mut r = DeferredReservoir::default();
+        let mut strikes = (0, 0);
+        let mut last = None;
+        for _ in 0..ZEROED_MAX_STRIKES {
+            let out = gate(&confirm, 0, &[addr_for(1)], &[], &mut r).await;
+            assert!(matches!(out, ZeroedGate::Contradicted { .. }));
+            last = Some(zeroed_strike(&mut strikes, 7));
+        }
+        assert_eq!(last, Some(ZeroedStrike::Dead(ZEROED_MAX_STRIKES)));
+        stop_following(&node, None, StopKind::Dead, "block 7: contradicted").await;
+        assert_eq!(node.follow_exit().unwrap().0, StopKind::Dead);
+        assert!(!node.is_halted(), "nothing wrong was applied");
+        assert_eq!(
+            node.with_server(|s| s.block()).await,
+            6,
+            "block 7 not applied"
+        );
+        assert_eq!(node.balance_of(&keccak256(&held)).await.unwrap(), Some(100));
+    }
+
+    /// One checkpoint at block 3 of a block that touched only `held`
+    /// (balance 100), with `priority` already queued.
+    async fn checkpoint_with_priority(
+        confirm: &ZeroRef,
+        node: &Arc<NodeState>,
+        held: Address,
+        priority: &[Address],
+        lag: u64,
+        reservoir: &mut DeferredReservoir,
+    ) -> ReconcileOutcome {
+        reservoir.push_priority(priority.iter().copied());
+        reconcile(
+            confirm,
+            node,
+            3,
+            lag,
+            &plain_block(&[(held, 100u128)], &[]),
+            true,
+            8,
+            1,
+            &mut StdRng::seed_from_u64(1),
+            reservoir,
+        )
+        .await
+    }
+
+    /// The next non-deferred checkpoint confirms queued zeros BEFORE its
+    /// ordinary candidates: here the reference contradicts the queued zero, so
+    /// the checkpoint halts (after the usual one re-check) without ever
+    /// fetching the ordinary candidate.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_zero_contradicted_at_the_checkpoint_halts_before_ordinary_samples() {
+        let (held, zeroed) = (addr_for(7), addr_for(1));
+        let node = tiny_node(3, held, 100).await;
+        let confirm = ZeroRef::answering(Ok(100)).with(zeroed, 999);
+        let mut r = DeferredReservoir::default();
+        match checkpoint_with_priority(&confirm, &node, held, &[zeroed], 0, &mut r).await {
+            ReconcileOutcome::Halted(msg) => {
+                assert!(msg.contains("persisted on re-check"), "{msg}");
+                assert!(msg.contains("zeroed by omission"), "{msg}");
+                assert!(msg.contains("provider says 999 wei"), "{msg}");
+            }
+            ReconcileOutcome::Continued => panic!("a contradicted queued zero must halt"),
+        }
+        assert_eq!(
+            confirm.calls(),
+            2,
+            "the queued address, then its re-check; nothing else"
+        );
+        assert!(node.is_halted());
+        assert_eq!(node.halt_info().unwrap().kind, HaltKind::Reconcile);
+    }
+
+    /// A queued zero the reference confirms leaves the queue and is counted;
+    /// the ordinary sample still runs afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_zero_confirmed_at_the_checkpoint_is_drained_and_counted() {
+        let (held, zeroed) = (addr_for(7), addr_for(1));
+        let node = tiny_node(3, held, 100).await;
+        let confirm = ZeroRef::answering(Ok(100)).with(zeroed, 0);
+        let mut r = DeferredReservoir::default();
+        let out = checkpoint_with_priority(&confirm, &node, held, &[zeroed], 0, &mut r).await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(r.priority_len(), 0);
+        assert_eq!(
+            confirm.calls(),
+            2,
+            "the queued zero, then the ordinary sample"
+        );
+        let metrics = node.render_metrics().await;
+        assert!(
+            metrics.contains("risepir_feed_zeroed_confirmed_total 1\n"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("risepir_feed_zeroed_priority_queue_len 0\n"),
+            "{metrics}"
+        );
+    }
+
+    /// An unreachable reference keeps the zero queued (nothing popped is
+    /// lost) and does not halt; a deferred (catch-up) checkpoint does not
+    /// consume the queue at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_zero_survives_an_unavailable_reference_and_a_deferred_checkpoint() {
+        let (held, zeroed) = (addr_for(7), addr_for(1));
+        let node = tiny_node(3, held, 100).await;
+        let mut r = DeferredReservoir::default();
+
+        let dark = ZeroRef::answering(Err(()));
+        let out = checkpoint_with_priority(&dark, &node, held, &[zeroed], 0, &mut r).await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(r.priority_len(), 1, "requeued, not lost");
+        assert!(!node.is_halted());
+
+        let live = ZeroRef::answering(Ok(999));
+        let out =
+            checkpoint_with_priority(&live, &node, held, &[], RECENT_DEPTH_BLOCKS + 1, &mut r)
+                .await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(live.calls(), 0, "a deferred checkpoint asks nothing");
+        assert_eq!(r.priority_len(), 1);
+    }
+
+    /// One checkpoint drains at most `PRIORITY_DRAIN_PER_CHECKPOINT`.
+    #[tokio::test(start_paused = true)]
+    async fn a_checkpoint_drains_at_most_its_priority_budget() {
+        let held = addr_for(7);
+        let node = tiny_node(3, held, 100).await;
+        let queued: Vec<Address> = (100..140).map(addr_for).collect();
+        let confirm = ZeroRef::answering(Ok(0)).with(held, 100);
+        let mut r = DeferredReservoir::default();
+        let out = checkpoint_with_priority(&confirm, &node, held, &queued, 0, &mut r).await;
+        assert!(matches!(out, ReconcileOutcome::Continued));
+        assert_eq!(r.priority_len(), 40 - PRIORITY_DRAIN_PER_CHECKPOINT);
+    }
+
+    /// **The frequency measurement and false-positive gate for ADR-0061.**
+    /// Over the most recent finalized mainnet blocks, counts how many
+    /// accounts the feed's trace zeroes by absence, and requires that the
+    /// independent reference (publicnode) contradicts none of them (a
+    /// contradiction here would be either a real tracer bug or a false
+    /// positive that holds a block back in production). A zero the reference
+    /// is too far behind its head to serve is reported as unconfirmed. Read-only,
+    /// sequential: `cargo test -p risepir-rpc --release -- --ignored
+    /// live_zeroed_by_absence_scan --nocapture`. The window defaults to 50
+    /// blocks; `ZEROED_SCAN_BLOCKS` overrides it.
+    #[tokio::test]
+    #[ignore = "live network: dRPC + publicnode"]
+    async fn live_zeroed_by_absence_scan() {
+        let blocks: u64 = std::env::var("ZEROED_SCAN_BLOCKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(50);
+        let feed = RpcFeed::new("https://eth.drpc.org", 1)
+            .await
+            .expect("connect + chain id 1");
+        let reference = RpcClient::new("https://ethereum-rpc.publicnode.com");
+        let finalized = feed.finalized().await.expect("finalized");
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut reservoir = DeferredReservoir::default();
+        // Phase 1 (slow: one trace per block): collect every block's zeroed
+        // set. Phase 2 confirms newest first, because the keyless reference
+        // serves state only ~100 blocks behind its head; older blocks come
+        // back as depth refusals, i.e. `unconfirmed`, never a contradiction.
+        let mut found = Vec::new();
+        for n in (finalized - blocks + 1)..=finalized {
+            let fetched = feed.block_update(n).await.expect("feed block_update");
+            if !fetched.zeroed.is_empty() {
+                found.push((n, fetched.zeroed, fetched.credited));
+            }
+        }
+        let blocks_with = found.len();
+        let zeroed_total: usize = found.iter().map(|(_, z, _)| z.len()).sum();
+        let (mut confirmed, mut unconfirmed) = (0, 0);
+        let mut contradicted = Vec::new();
+        for (n, zeroed, credited) in found.iter().rev() {
+            match confirm_zeroed(
+                &reference,
+                *n,
+                0,
+                zeroed,
+                credited,
+                &mut rng,
+                &mut reservoir,
+            )
+            .await
+            {
+                ZeroedGate::Apply(t) => {
+                    confirmed += t.confirmed;
+                    unconfirmed += t.unconfirmed;
+                }
+                ZeroedGate::Contradicted {
+                    addr,
+                    expected,
+                    reference,
+                } => contradicted.push(format!(
+                    "block {n}: 0x{} expected {expected}, reference {reference}",
+                    hex20(&addr)
+                )),
+            }
+        }
+        println!(
+            "live zeroed-by-absence scan: {zeroed_total} zeroed address(es) in {blocks_with} of {blocks} \
+             block(s) ({}..={finalized}); {confirmed} confirmed, {unconfirmed} unconfirmed, {} contradicted",
+            finalized - blocks + 1,
+            contradicted.len()
+        );
+        assert!(contradicted.is_empty(), "CONTRADICTED: {contradicted:#?}");
     }
 }

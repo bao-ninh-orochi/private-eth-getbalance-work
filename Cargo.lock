@@ -1053,6 +1053,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "ikpir-common",
+ "rand 0.9.5",
  "rayon",
  "reqwest",
  "risepir-client",

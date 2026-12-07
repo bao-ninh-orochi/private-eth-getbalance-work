@@ -714,6 +714,38 @@ async fn healthz_200_degraded_on_dark_streak() {
     assert!(text.contains("degraded=reconcile_catchup\n"), "{text}");
 }
 
+/// ADR-0060: a run of `null` reference-block answers is `degraded=
+/// reference_behind` (still `200`); a completed cross-check clears it.
+#[tokio::test]
+async fn healthz_200_degraded_when_the_reference_is_behind() {
+    use risepir_http::{BlockCheckResult, REFERENCE_BEHIND_THRESHOLD};
+    let (state, app) = follow_node();
+    for _ in 0..REFERENCE_BEHIND_THRESHOLD - 1 {
+        state.record_block_check(BlockCheckResult::ReferenceNull);
+    }
+    let (_, text) = healthz_text(&app).await;
+    assert!(text.contains("degraded=none\n"), "below threshold: {text}");
+
+    state.record_block_check(BlockCheckResult::ReferenceNull);
+    let (status, text) = healthz_text(&app).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("degraded=reference_behind\n"), "{text}");
+
+    state.record_block_check(BlockCheckResult::Verified);
+    let (status, text) = healthz_text(&app).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("degraded=none\n"), "cleared: {text}");
+
+    // Failures (not nulls) never read as "reference_behind"; they surface
+    // as `crosscheck_dark` only at the long dark threshold.
+    for _ in 0..risepir_http::DARK_ESCALATION_THRESHOLD {
+        state.record_block_check(BlockCheckResult::Failed);
+    }
+    let (status, text) = healthz_text(&app).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("degraded=crosscheck_dark\n"), "{text}");
+}
+
 #[tokio::test]
 async fn healthz_200_degraded_on_broken_journal_and_reconcile_off() {
     let (state, _feed) = build_node();

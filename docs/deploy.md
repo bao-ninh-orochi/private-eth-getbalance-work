@@ -28,7 +28,10 @@ recorded evidence).
   `debug_traceBlockByNumber` + `prestateTracer` — the per-block balance change set.
 - **Confirm** (default `https://ethereum-rpc.publicnode.com`, keyless, free): an
   *independent operator* whose `eth_getBalance` the follow loop diffs sampled
-  accounts against every `--reconcile-every` blocks. A mismatch (re-checked once
+  accounts against, on average, every `--reconcile-every` blocks (a per-block
+  random trial, not a fixed cadence: ADR-0059), and whose `eth_getBlockByNumber`
+  for the same block (hash, transactions, withdrawals, every sender) the
+  follow loop compares with the feed's at each checkpoint (ADR-0060). A mismatch (re-checked once
   before it counts) halts the deployment: it stops following *and stops
   answering* (`503` on every data route) until it is re-bootstrapped (ADR-0054)
   — the never-wrong-answer backstop against a buggy or lying feed.
@@ -1125,6 +1128,29 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   quarantined key. The ingest now runs every row through the verified
   fp ∧ `key_tag` scan (one extra bucket scan per row, small next to the
   16-minute ingest).
+- **A `reconcile BLOCK MISMATCH` halt (ADR-0060)** means the reference's copy of
+  a checkpointed block differs from the feed's in the named way (`hash`,
+  `parentHash`, `transactions`, `withdrawals`, or `sender completeness`), and
+  still did after one re-fetch. It halts exactly like a balance mismatch
+  (`503`, `<state>.halted`, exit 78 on restart): re-bootstrap from a different
+  feed. A `null`, failed or slow reference block is never a halt; look for
+  `block cross-check` lines and `degraded=reference_behind` instead.
+- **`--reconcile-every N` is a mean interval, not a cadence (ADR-0059).** Each
+  applied block independently runs a checkpoint with probability `1/N`, so the
+  checked blocks are unpredictable (a fixed cadence told a lying feed which
+  blocks to behave on); `1` checks every block, `0` turns the check off. A
+  checkpoint compares `--reconcile-samples` accounts drawn uniformly from the
+  block's touched set (not the lowest addresses), plus one withdrawal recipient
+  on a complete set. The defaults moved from `30` / `8` to `8` / `2`: about 900
+  checkpoints a day and 0.375-0.5 reference requests per block (partial /
+  complete), against 0.27 before: 0.25-0.375 balance requests plus, since
+  ADR-0060, one `eth_getBlockByNumber(n, true)` per checkpoint (a ~0.3-1 MB body, so
+  roughly 0.3-0.9 GB a day of extra download from the keyless reference;
+  up to 0.625-0.75 per block while the deferred reservoir drains). Expect more, shorter `reconcile at block ...`
+  lines (one per checkpoint) at irregular spacing. Raise `N` (e.g. `12`) to cut
+  the request rate to roughly the old one; the count of checkpoints per
+  `DEGRADED` escalation is unchanged, so the escalation now fires after ~32 min
+  of dark checkpoints on average rather than ~2 h.
 - **`DEGRADED` in the log** (ADR-0053) is the reconcile backstop being dark
   for a long streak — a safety net is down, following and answering
   continue. It was `CRITICAL` before ADR-0053, which is why the live log held
@@ -1169,7 +1195,8 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   present. The signal to watch for the reconcile check is a climbing
   `reconcile_consecutive_dark` alongside a `reconcile_last_success_unix` that
   stops advancing — the log itself escalates at 20 consecutive dark
-  checkpoints (~2h, `DARK_ESCALATION_THRESHOLD`) with a `DEGRADED` line, so
+  checkpoints (~2h at the original one-per-30-blocks cadence, ~32 min at the
+  ADR-0059 default of one per 8 blocks on average, `DARK_ESCALATION_THRESHOLD`) with a `DEGRADED` line, so
   this need not be polled continuously, but a dashboard on these fields
   catches it sooner.
 - **`GET /healthz` is a tri-state probe (ADR-0053).** Alert on the status
@@ -1178,6 +1205,10 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
     still name something to look at without failing the probe:
     `reconcile_dark` (a dark streak of failed fetches at the escalation
     threshold), `reconcile_catchup` (the streak is only catch-up deferrals),
+    `reference_behind` (the reference answered `null` for 5 consecutive
+    checkpointed blocks the feed calls finalized: a lagging reference or a lying
+    feed, ADR-0060), `crosscheck_dark` (the reference-block cross-check could not
+    complete for 20 consecutive checkpoints),
     `journal_broken`, `quarantine` (a non-empty quarantine set, ADR-0056),
     `reconcile_not_configured` (a follow deployment run with
     `--reconcile-every 0`). `degraded=none` otherwise.
@@ -1208,6 +1239,21 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
     once the data routes answer `503`, whatever raised the halt, while
     `risepir_reconcile_halted` stays 1 only for a reconcile-raised one;
     `risepir_quarantined_keys` (ADR-0056) is the quarantine set's size.
+  - **Zero-by-absence confirmation (ADR-0061).** An account the feed's trace
+    lists in `pre` and omits from `post` is set to `0`; the follow loop confirms
+    it against the reference before applying the block. `GET /metrics` counts
+    them: `risepir_feed_zeroed_by_absence_total` (the real frequency of the rule,
+    measured at roughly 5 per 100 blocks on 2026-11-22, all pre-funded same-transaction create-and-destroy addresses),
+    `risepir_feed_zeroed_confirmed_total`, `risepir_feed_zeroed_contradicted_total`
+    (the block was held back; rising while `risepir_follow_last_apply_unix` stands
+    still means a backend traces differently from the reference),
+    `risepir_feed_zeroed_unconfirmed_total` and the gauge
+    `risepir_feed_zeroed_priority_queue_len` (zeros applied while the reference
+    was dark or too far behind, waiting for the next checkpoint). Each zeroed
+    address also logs one `INFO: feed: block N: 0x.. zeroed by absence, <verdict>`
+    line. Three contradictions at one height stop following as `dead` (the store is
+    consistent; reorder the feed endpoints and restart, no re-bootstrap); a queued
+    zero the reference later contradicts is a reconcile mismatch and halts.
 - **`GET /metrics` and `GET /status` (ADR-0039)** answer "is the follow loop
   behind, and by how much" without SSH-ing in and tailing a log — the gap
   that took 35 minutes to close by hand on 2026-07-28. `/metrics` is
@@ -1232,6 +1278,15 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   the binary.
 - **Transient feed errors** (rate limits, truncated bodies) retry the same block
   forever and are routine on keyless tiers; only evidence of *drift* halts.
+  Every feed request is bounded (ADR-0057): a total deadline (trace 120 s, block
+  60 s, everything else 15 s) and a body cap (trace 128 MiB, block 32 MiB,
+  everything else 256 KiB). A trickling provider logs `timed out (total
+  deadline ...)`; an oversized one logs `response exceeded N bytes`. Either
+  falls through to the next configured endpoint like any other failure. A
+  trace body over 10 MB also logs its size (`risepir-feed: debug_traceBlockByNumber
+  body from <url> was N bytes`): if you see that line, check it against the cap before
+  raising `--prefetch`. A reconcile checkpoint stops fetching after 60 s
+  (a slow reference provider shows up as a dark checkpoint).
 - **Replay safety**: tx-derived changes are absolute post-state values, so
   re-applying an already-included block is harmless — with one exception:
   withdrawal credits are relative, which is why `--snapshot-block` must not

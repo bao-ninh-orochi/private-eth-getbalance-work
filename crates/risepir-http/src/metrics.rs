@@ -295,6 +295,9 @@ pub(crate) struct Snapshot {
     /// Whether an integrity halt has been raised (`NodeState::halt`,
     /// ADR-0054) — the data routes are answering `503`.
     pub integrity_halted: bool,
+    /// Keys the server has quarantined (ADR-0056): unplaceable or
+    /// unidentifiable accounts clients refuse to answer for.
+    pub quarantined_keys: u64,
     /// Follow-loop liveness and the `GET /healthz` verdict (ADR-0053).
     pub follow: FollowSnapshot,
     /// Most recent state-save / journal outcome.
@@ -737,6 +740,15 @@ pub(crate) fn render(s: &Snapshot) -> String {
         u8::from(s.integrity_halted),
     );
 
+    write_metric(
+        &mut out,
+        "risepir_quarantined_keys",
+        "Accounts the server could not place in the filter or tell apart from another (a full table, an identity alias) and quarantined (ADR-0056); GET /quarantine lists them and clients refuse to answer for them. Non-zero is an attack or capacity signal; the cap is 1024, past which following stops.",
+        "gauge",
+        &[],
+        s.quarantined_keys,
+    );
+
     // ── follow-loop liveness / health verdict (ADR-0053) ─────────────────
     write_metric(
         &mut out,
@@ -811,6 +823,7 @@ mod tests {
             setup_regenerations: 2,
             reconcile: empty_reconcile(),
             integrity_halted: false,
+            quarantined_keys: 0,
             follow: FollowSnapshot::default(),
             save: empty_save(),
             requests: BTreeMap::new(),

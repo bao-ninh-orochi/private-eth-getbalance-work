@@ -35,6 +35,11 @@ pub const STATUS_UNTRACKED: i32 = 2;
 /// [`risepir_finish`]: the value's checksum did not verify. An error,
 /// never a number.
 pub const STATUS_DECODE_FAILED: i32 = 3;
+/// [`risepir_finish`]: the server has quarantined this account (ADR-0056).
+/// Returned for **every** decode outcome — a quarantined key's read is
+/// `NotFound`, another account's balance, or a failed checksum, and none of
+/// them is a balance. The host must surface it as an error.
+pub const STATUS_QUARANTINED: i32 = 4;
 /// Any entry point: failed; see the error buffer.
 pub const STATUS_ERROR: i32 = -1;
 
@@ -310,6 +315,47 @@ pub extern "C" fn risepir_delta_cells() -> usize {
     with_session(|s| Ok(s.delta_cells())).unwrap_or(0)
 }
 
+// ─── the quarantine list (ADR-0056) ────────────────────────────────────
+
+/// Ingest `GET /quarantine`'s body (`count:u32-le ‖ count × 32B`),
+/// replacing the session's list. Validates the count against the cap and the
+/// exact length before allocating. Returns the number of keys held, or `-1`
+/// cast to `i64` on failure (the previous list is kept).
+#[unsafe(no_mangle)]
+pub extern "C" fn risepir_quarantine_set(len: usize) -> i64 {
+    clear_err();
+    let result = IN.with(|i| {
+        let buf = i.borrow();
+        let n = len.min(buf.len());
+        let bytes = buf[..n].to_vec();
+        drop(buf);
+        with_session(|s| s.set_quarantine(&bytes))
+    });
+    match result {
+        Ok(n) => n as i64,
+        Err(e) => i64::from(set_err(e)),
+    }
+}
+
+/// How many quarantined keys the session holds; `0` if uninitialised.
+#[unsafe(no_mangle)]
+pub extern "C" fn risepir_quarantine_count() -> u32 {
+    with_session(|s| Ok(s.quarantine_len() as u32)).unwrap_or(0)
+}
+
+/// Report the `x-risepir-quarantine` count the last `/answer` carried.
+/// [`risepir_finish`] then refuses (recoverably — fetch, set, finish again)
+/// while the server holds more keys than the session. Returns `0`, or
+/// [`STATUS_ERROR`] for a count above the cap or an uninitialised session.
+#[unsafe(no_mangle)]
+pub extern "C" fn risepir_quarantine_advertise(count: u32) -> i32 {
+    clear_err();
+    match with_session(|s| s.advertise_quarantine(u64::from(count))) {
+        Ok(()) => 0,
+        Err(e) => set_err(e),
+    }
+}
+
 // ─── the query conversation ────────────────────────────────────────────
 
 /// Ingest a `GET /sync` body. Returns the new pending head, or `-1` cast
@@ -374,10 +420,14 @@ pub extern "C" fn risepir_answer(len: usize) -> i64 {
 
 /// Complete the lookup. Returns one of [`STATUS_FOUND`] (balance in the
 /// output buffer as 16 little-endian bytes), [`STATUS_ZERO`],
-/// [`STATUS_UNTRACKED`], [`STATUS_DECODE_FAILED`], or [`STATUS_ERROR`].
+/// [`STATUS_UNTRACKED`], [`STATUS_DECODE_FAILED`], [`STATUS_QUARANTINED`],
+/// or [`STATUS_ERROR`].
 ///
 /// A [`SessionError::SyncRequired`] failure is recoverable: sync the
-/// delta to the block [`risepir_answer`] reported and call this again.
+/// delta to the block [`risepir_answer`] reported and call this again. So is
+/// [`SessionError::QuarantineStale`] (its message contains `quarantine
+/// stale`): fetch `GET /quarantine`, [`risepir_quarantine_set`], and call
+/// this again.
 #[unsafe(no_mangle)]
 pub extern "C" fn risepir_finish() -> i32 {
     clear_err();
@@ -390,6 +440,7 @@ pub extern "C" fn risepir_finish() -> i32 {
         Ok(Outcome::Zero) => STATUS_ZERO,
         Ok(Outcome::Untracked) => STATUS_UNTRACKED,
         Ok(Outcome::DecodeFailed) => STATUS_DECODE_FAILED,
+        Ok(Outcome::Quarantined) => STATUS_QUARANTINED,
         Err(e) => set_err(e),
     }
 }

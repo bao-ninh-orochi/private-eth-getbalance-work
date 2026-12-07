@@ -110,6 +110,9 @@ pub struct StateSaver {
     /// `<path>`'s halt marker ([`crate::halt::marker_path_for`]) — derived
     /// once, handed to [`crate::halt::persist_halt`] by the follow loop.
     halt_marker_path: PathBuf,
+    /// `<path>`'s quarantine sidecar ([`crate::quarantine::path_for`],
+    /// ADR-0056).
+    quarantine_path: PathBuf,
     /// Whether the "refusing to write: halted" line has been logged — once
     /// per process, not once per refused call.
     halt_logged: AtomicBool,
@@ -235,10 +238,12 @@ impl StateSaver {
     ) -> Self {
         let journal_path = journal::journal_path_for(&path);
         let halt_marker_path = crate::halt::marker_path_for(&path);
+        let quarantine_path = crate::quarantine::path_for(&path);
         Self {
             path,
             journal_path,
             halt_marker_path,
+            quarantine_path,
             halt_logged: AtomicBool::new(false),
             codec,
             complete,
@@ -266,6 +271,44 @@ impl StateSaver {
     /// Where this saver's integrity-halt marker lives (`<state>.halted`).
     pub fn halt_marker_path(&self) -> &Path {
         &self.halt_marker_path
+    }
+
+    /// Where this saver's quarantine sidecar lives (`<state>.quarantine`).
+    pub fn quarantine_path(&self) -> &Path {
+        &self.quarantine_path
+    }
+
+    /// Persists `node`'s quarantine set to the sidecar, atomically and
+    /// fsynced — called by the follow loop **before** it journals a block
+    /// that added entries, so the sidecar is never older than the base plus
+    /// the journal (`crate::quarantine`). A no-op once `node` has raised an
+    /// integrity halt, and when the set is empty (nothing to protect; an
+    /// absent file means empty).
+    ///
+    /// If the write fails the journal is disabled for the rest of the run
+    /// (`CRITICAL`): a journal record for a block whose quarantine additions
+    /// are not on disk could replay, after a crash, into a store that serves
+    /// the quarantined key as an ordinary account. Serving is unaffected, and
+    /// the next base save retries the sidecar (and refuses to save without
+    /// it).
+    pub async fn persist_quarantine(&self, node: &NodeState) {
+        if self.refuse_while_halted(node, "quarantine sidecar write") {
+            return;
+        }
+        let q = node.with_server(|s| s.quarantine().clone()).await;
+        if q.is_empty() {
+            return;
+        }
+        let path = &self.quarantine_path;
+        if let Err(e) = run_blocking(|| crate::quarantine::write(path, &q)) {
+            crate::mainnet::critical(&format!(
+                "could not write the quarantine sidecar {} ({e}) — disabling the journal for the                  rest of this run so no block that added quarantine entries is journaled without                  them; the next state save will retry the sidecar",
+                path.display()
+            ));
+            let mut guard = self.inner.lock().await;
+            guard.journal = None;
+            guard.journal_broken = true;
+        }
     }
 
     /// `true` (and logs once) iff `node` has raised an integrity halt — the
@@ -440,6 +483,19 @@ impl StateSaver {
                 let block = server.block();
                 if !force && last_saved == Some(block) {
                     return Ok((SaveOutcome::Unchanged { block }, None));
+                }
+                // The sidecar first: a base file must never exist without the
+                // quarantine set that goes with it (`crate::quarantine`).
+                if !server.quarantine().is_empty() {
+                    run_blocking(|| {
+                        crate::quarantine::write(&self.quarantine_path, server.quarantine())
+                    })
+                    .map_err(|e| {
+                        StateError::Io(format!(
+                            "writing the quarantine sidecar {}: {e}",
+                            self.quarantine_path.display()
+                        ))
+                    })?;
                 }
                 logln!(
                     "risepir-rpc mainnet: saving state ({reason}) at block {block} to {} ...",

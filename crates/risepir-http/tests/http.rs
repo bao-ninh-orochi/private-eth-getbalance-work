@@ -552,6 +552,7 @@ async fn healthz_ok_first_line_unchanged() {
             "integrity_halt_block",
             "integrity_halt_unix",
             "integrity_halt_reason",
+            "quarantined_keys",
         ]
     );
     assert!(text.contains("follow_configured=1\n"));

@@ -36,7 +36,19 @@ today** and there is a **live GCP deployment** (below).
 - Store writes go through the verified fp ∧ `key_tag` scan
   (`risepir-server/src/verified.rs`, ADR-0017) — never call the store's
   key-addressed `update`/`delete` directly (fp-only first-match corrupts
-  colliding entries).
+  colliding entries). A *shadowed* key (a foreign entry with the same
+  fingerprint precedes its own in probe order) is written slot-addressed:
+  `locate` returns its `(bucket, slot)` and the server applies a
+  `SlotMutation` through `CuckooKVStore::apply_mutation`, logged in commit
+  order like any other write (ADR-0055). Never write a slot you did not
+  locate by fp ∧ `key_tag`.
+- **A quarantined key is never answered (ADR-0056).** Keys the server cannot
+  place (`TableFull`) or tell apart (`DuplicateTag`, a within-block identity
+  alias) go into a public quarantine set (`GET /quarantine`, size in
+  `x-risepir-quarantine`). Every client must check it **after decoding, for
+  every outcome** — `NotFound` (`0x0` in complete mode), another account's
+  balance, a failed checksum — and return an error, never a number. A new
+  client path that maps `NotFound` to `0x0` must do the same.
 
 ## Build & test
 

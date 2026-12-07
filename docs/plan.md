@@ -125,6 +125,12 @@ sync(from_block) → (coalesced delta, E')     # identical bytes for every clien
 Epoch = block (ADR-0004): all of a block's changes fold into **one** hint patch and
 **one** delta bundle (not ~300, as the upstream one-epoch-per-mutation path would).
 
+A third, address-free read rides along (ADR-0056): `GET /quarantine` →
+`count:u32-le ‖ count × 32B`, the public list of keys the server could not place
+or tell apart; `/answer`, `/head`, `/setup` and `/sync` carry
+`x-risepir-quarantine: <count>` so a client refetches only when it changes. Every
+client checks it after decoding, for every outcome, and errors for a listed key.
+
 ### 3.5 The value field (ADR-0009) — a 64-bit-effective fingerprint + integrity
 
 The SCF keeps its **32-bit** positioning fingerprint (`fingerprint_bits = 32`,
@@ -270,7 +276,7 @@ apply time, answer latency, and setup time.
 | hazard | enforcement |
 |---|---|
 | balance ≥ 2^balance_bits | hard-fail at ingest, never truncate (ADR-0009) |
-| fp-only store op hits a colliding foreign entry | verified fp ∧ `key_tag` scan before every update/delete; absent-delete = no-op; shadowed/duplicate → loud `FingerprintAmbiguity` (ADR-0017) |
+| fp-only store op hits a colliding foreign entry | verified fp ∧ `key_tag` scan before every update/delete; absent-delete = no-op; shadowed key → written slot-addressed (ADR-0055); `TableFull` / duplicate fp ∧ tag / a within-block identity alias → quarantined, public list, every client errors for it (ADR-0056) |
 | cuckoo false positive | 64-bit effective fingerprint → ~2⁻⁶⁰ (§3.5); conformance includes nonexistent addrs |
 | decode corrupts a balance cell | value checksum → `DecodeFailed` (error), never a number |
 | step-4/5 ordering | `ordering_trap_is_real`; conformance includes created-during-run accounts |

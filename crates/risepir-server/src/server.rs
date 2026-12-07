@@ -20,6 +20,7 @@
 //! (`docs/verification.md` Correction 3) — a deliberate, measured
 //! decision, not a shortcut.
 
+use std::collections::{hash_map::Entry, HashMap};
 use std::time::{Duration, Instant};
 
 use ikpir_common::{BackendWireSize, HintPatchMode, IncrementalPirBackend, IndexPirBackend};
@@ -31,6 +32,7 @@ use risepir_proto::{AddressHash, Balance, BlockDelta, BlockUpdate, SegmentRowDel
 
 use crate::error::ServerError;
 use crate::fold::fold_mutations_into_row_deltas;
+use crate::quarantine::Quarantine;
 use crate::verified::{self, Located};
 
 /// Snapshot of a [`RisePirServer`]'s full preprocessing state, e.g. for
@@ -80,13 +82,35 @@ impl<B: IndexPirBackend> Clone for SetupBundle<B> {
 enum ChangeKind {
     /// `Located::Absent` + nonzero balance ⇒ [`CuckooKVStore::insert`].
     Insert,
-    /// `Located::Own` + nonzero balance ⇒ [`CuckooKVStore::update`].
+    /// `Located::Own` + nonzero balance ⇒ [`CuckooKVStore::update`] (or,
+    /// for a shadowed key, the equivalent slot-addressed write).
     Update,
-    /// `Located::Own` + zero balance ⇒ [`CuckooKVStore::delete`].
+    /// `Located::Own` + zero balance ⇒ [`CuckooKVStore::delete`] (or, for
+    /// a shadowed key, the equivalent slot-addressed write).
     Delete,
     /// `Located::Absent` + zero balance ⇒ no store op at all (ADR-0017's
     /// load-bearing no-op arm — see [`RisePirServer::apply_change`]).
     NoopDelete,
+    /// The key is quarantined (ADR-0056): it was already, or this change
+    /// just quarantined it (`TableFull`, an identity alias,
+    /// `DuplicateTag`). No store write happened for it.
+    Quarantined,
+}
+
+/// The identity a key is stored and looked up under: its SCF fingerprint,
+/// its value `key_tag`, and its candidate buckets (masked to the arity).
+/// Two *distinct* keys with equal identity are indistinguishable to the
+/// store and to every client (an alias).
+type Identity = (u64, u64, [u32; 4]);
+
+/// One block's working state: the ordered mutation log (the fold's input on
+/// success, the undo log on failure — #57), the identities already touched
+/// in this block (within-block alias detection, ADR-0056), and where the
+/// quarantine stood when the block began (rollback truncates back to it).
+struct BlockCtx {
+    log: Vec<SlotMutation>,
+    identities: HashMap<Identity, AddressHash>,
+    quarantine_start: usize,
 }
 
 /// Per-block measurement report [`RisePirServer::apply_block_reporting`]
@@ -103,7 +127,7 @@ enum ChangeKind {
 ///   no-op delete (ADR-0017: a zero-balance change for an address the
 ///   store never held) performs no store mutation at all.
 /// - `changes + credits` equals `inserts + updates + deletes +
-///   noop_deletes`: every entry of `BlockUpdate::changes` and
+///   noop_deletes + quarantined`: every entry of `BlockUpdate::changes` and
 ///   `BlockUpdate::credits` resolves to exactly one `ChangeKind`.
 /// - `touched_cells` is the number of `(row, offset)` delta entries across
 ///   every segment's [`SegmentRowDeltas`] in the returned [`BlockDelta`]
@@ -120,6 +144,12 @@ pub struct BlockApplyReport {
     /// Zero-balance changes for an address the store never held — ADR-0017's
     /// load-bearing no-op arm; not a store operation.
     pub noop_deletes: u64,
+    /// Changes and credits skipped because their key is quarantined
+    /// (ADR-0056) — already, or newly by this very change.
+    pub quarantined: u64,
+    /// Keys this block *added* to the quarantine set (a subset of the keys
+    /// behind `quarantined`; an alias pair adds two).
+    pub quarantine_added: u64,
     /// `update.changes.len()` — absolute balance changes carried by this
     /// block, before classification.
     pub changes: u64,
@@ -182,8 +212,22 @@ pub struct RisePirServer<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> 
     /// touch the store's private `num_items`; this field carries the net
     /// inserts-minus-deletes of every undone log so [`Self::num_items`]
     /// stays exact (it is persisted in the state file and every journal
-    /// record). Zero at construction and after [`Self::from_parts`].
+    /// record). It also carries the `-1` of every slot-addressed delete
+    /// (ADR-0055): that write goes through `apply_mutation` too, so the
+    /// store's counter never sees it; rollback's accounting
+    /// (`new_fp != 0` vs `old_fp != 0` per undone mutation) reverses it
+    /// exactly like an upstream delete. Zero at construction and after
+    /// [`Self::from_parts`].
     items_adjust: i64,
+    /// Keys the server cannot place or identify (ADR-0056, #54 tier 2):
+    /// skipped by every later write, published to clients, persisted by
+    /// the caller beside the state file. Not part of the cells or hints.
+    quarantine: Quarantine,
+    /// Test-only: route every `Own` write through the slot-addressed path
+    /// (normally taken only for shadowed keys), so the differential test
+    /// can compare it against the upstream key-addressed path.
+    #[cfg(test)]
+    force_slot_addressed: bool,
 }
 
 impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> {
@@ -262,6 +306,9 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
             block: genesis_block,
             value_codec,
             items_adjust: 0,
+            quarantine: Quarantine::new(),
+            #[cfg(test)]
+            force_slot_addressed: false,
         }
     }
 
@@ -329,7 +376,30 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
             block,
             value_codec,
             items_adjust: 0,
+            quarantine: Quarantine::new(),
+            #[cfg(test)]
+            force_slot_addressed: false,
         }
+    }
+
+    /// The quarantine set (ADR-0056): keys this server cannot place or
+    /// identify. Empty at construction; the restart path restores it with
+    /// [`Self::set_quarantine`] from the sidecar the caller persisted.
+    pub fn quarantine(&self) -> &Quarantine {
+        &self.quarantine
+    }
+
+    /// Whether `key` is quarantined. A quarantined key has no trustworthy
+    /// slot: [`Self::balance_of`] must not be compared for it.
+    pub fn is_quarantined(&self, key: &AddressHash) -> bool {
+        self.quarantine.contains(key)
+    }
+
+    /// Installs a quarantine set — the restart path (the sidecar) and the
+    /// bootstrap ingest (`ingest_row`'s quarantined rows). Replaces the
+    /// current set.
+    pub fn set_quarantine(&mut self, quarantine: Quarantine) {
+        self.quarantine = quarantine;
     }
 
     /// A copy of the store's flat cell array — together with
@@ -416,7 +486,10 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
     /// they need no undo. `items_adjust` absorbs the net insert/delete
     /// count of the undone log, since `apply_mutation` leaves the store's
     /// own counter alone.
-    fn rollback(&mut self, mut log: Vec<SlotMutation>, err: ServerError) -> ServerError {
+    fn rollback(&mut self, ctx: BlockCtx, err: ServerError) -> ServerError {
+        // The block's quarantine additions are part of its undoable effect.
+        self.quarantine.truncate(ctx.quarantine_start);
+        let mut log = ctx.log;
         // A failing store call emits nothing today (a `TableFull` kick
         // chain is rolled back inside `insert`), but anything it did
         // buffer is part of the block and must be undone too.
@@ -449,11 +522,44 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
     /// "per-change handling"), reporting which [`ChangeKind`] it performed.
     /// Leaves the store's mutation log for the caller to drain — on failure
     /// the caller funnels every error through [`Self::rollback`].
+    ///
+    /// A **shadowed** own entry (a foreign fp-colliding slot precedes it in
+    /// probe order) cannot go through the store's fp-only first-match
+    /// `update`/`delete`; it is written slot-addressed instead (ADR-0055):
+    /// the [`SlotMutation`] is built from the located `(bucket, slot)`,
+    /// applied with `CuckooKVStore::apply_mutation`, and pushed straight
+    /// into `log` (the block's ordered undo/delta log) — apply_mutation does
+    /// not log, and the store's own buffer is drained into `log` first so
+    /// commit order is preserved. Every other path is the upstream call.
     fn apply_change(
         &mut self,
         addr: &AddressHash,
         balance: Balance,
+        ctx: &mut BlockCtx,
     ) -> Result<ChangeKind, ServerError> {
+        // Quarantined (ADR-0056): no trustworthy slot, so no write, and a
+        // credit's prior is unknown.
+        if self.quarantine.contains(addr) {
+            return Ok(ChangeKind::Quarantined);
+        }
+        // Within-block alias detection: two *different* keys with one
+        // identity resolve to the same slot, so the second write would
+        // silently overwrite the first. Quarantine both and skip it.
+        // (Aliases split across blocks are undetectable without a map of
+        // every key — see `docs/threat-model.md` §7.)
+        match ctx.identities.entry(self.identity(addr)) {
+            Entry::Vacant(v) => {
+                v.insert(*addr);
+            }
+            Entry::Occupied(o) if o.get() != addr => {
+                let first = *o.get();
+                self.quarantine.insert(first)?;
+                self.quarantine.insert(*addr)?;
+                return Ok(ChangeKind::Quarantined);
+            }
+            Entry::Occupied(_) => {}
+        }
+        let log = &mut ctx.log;
         let located = verified::locate(&self.store, &self.value_codec, addr);
 
         if balance == 0 {
@@ -461,7 +567,16 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
             // balances — a lookup that misses answers `0x0` by absence —
             // so zero is a **deletion**, never a stored zero.
             return match located {
-                Located::Own(_) => match self.store.delete(addr) {
+                Located::Own {
+                    bucket,
+                    slot,
+                    shadowed,
+                    ..
+                } if self.slot_addressed(shadowed) => {
+                    self.write_slot(bucket, slot, None, log);
+                    Ok(ChangeKind::Delete)
+                }
+                Located::Own { .. } => match self.store.delete(addr) {
                     Ok(()) => Ok(ChangeKind::Delete),
                     // `locate` just proved the first fp-match is ours, so
                     // `delete` cannot miss; surfaced defensively.
@@ -473,8 +588,7 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
                 // foreign fp-matches exist — upstream's fp-only delete
                 // would have destroyed one of them.
                 Located::Absent { .. } => Ok(ChangeKind::NoopDelete),
-                Located::Shadowed => Err(ServerError::FingerprintAmbiguity { shadowed: true }),
-                Located::DuplicateTag => Err(ServerError::FingerprintAmbiguity { shadowed: false }),
+                Located::DuplicateTag => self.quarantine_key(addr),
                 Located::Corrupt => Err(ServerError::CorruptStoredValue),
             };
         }
@@ -485,7 +599,16 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
             .map_err(ServerError::Encode)?;
 
         match located {
-            Located::Own(_) => match self.store.update(addr, &encoded) {
+            Located::Own {
+                bucket,
+                slot,
+                shadowed,
+                ..
+            } if self.slot_addressed(shadowed) => {
+                self.write_slot(bucket, slot, Some(&encoded), log);
+                Ok(ChangeKind::Update)
+            }
+            Located::Own { .. } => match self.store.update(addr, &encoded) {
                 Ok(()) => Ok(ChangeKind::Update),
                 Err(e) => Err(ServerError::Store(format!(
                     "update failed after verified locate said Own: {e:?}"
@@ -493,7 +616,9 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
             },
             Located::Absent { .. } => match self.store.insert(addr, &encoded) {
                 Ok(()) => Ok(ChangeKind::Insert),
-                Err(CuckooError::TableFull) => Err(ServerError::TableFull),
+                // No slot for it (a grind can force this): quarantine, keep
+                // following. `insert` buffers nothing on failure.
+                Err(CuckooError::TableFull) => self.quarantine_key(addr),
                 Err(CuckooError::InvalidParams(msg)) => Err(ServerError::Store(msg)),
                 Err(CuckooError::NotFound) => Err(ServerError::Store(
                     "CuckooKVStore::insert returned NotFound, which its documented \
@@ -501,10 +626,67 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
                         .to_string(),
                 )),
             },
-            Located::Shadowed => Err(ServerError::FingerprintAmbiguity { shadowed: true }),
-            Located::DuplicateTag => Err(ServerError::FingerprintAmbiguity { shadowed: false }),
+            Located::DuplicateTag => self.quarantine_key(addr),
             Located::Corrupt => Err(ServerError::CorruptStoredValue),
         }
+    }
+
+    /// `addr`'s [`Identity`].
+    fn identity(&self, addr: &AddressHash) -> Identity {
+        let (fp, idx) = self.params.candidate_buckets(addr);
+        let mut buckets = [0u32; 4];
+        let arity = self.params.arity();
+        buckets[..arity].copy_from_slice(&idx[..arity]);
+        (fp, self.value_codec.key_tag(addr), buckets)
+    }
+
+    /// Adds `addr` to the quarantine and reports the change as skipped.
+    fn quarantine_key(&mut self, addr: &AddressHash) -> Result<ChangeKind, ServerError> {
+        self.quarantine.insert(*addr)?;
+        Ok(ChangeKind::Quarantined)
+    }
+
+    /// Whether an `Own` write goes through [`Self::write_slot`]: always for
+    /// a shadowed key, and (test builds only) for every key when the
+    /// differential test forces it.
+    #[cfg(not(test))]
+    fn slot_addressed(&self, shadowed: bool) -> bool {
+        shadowed
+    }
+
+    #[cfg(test)]
+    fn slot_addressed(&self, shadowed: bool) -> bool {
+        shadowed || self.force_slot_addressed
+    }
+
+    /// Slot-addressed write of the occupied slot `(bucket, slot)` found by
+    /// `verified::locate` (ADR-0055): `Some(value)` rewrites its value
+    /// cells, `None` empties it (fp `0`, zeroed value cells) and takes one
+    /// off [`Self::num_items`] through `items_adjust`.
+    ///
+    /// The mutation is applied through `CuckooKVStore::apply_mutation` and
+    /// appended to `log` **after** whatever the store itself has buffered,
+    /// so `log` stays in exact commit order for the fold, the delta, the
+    /// journal and [`Self::rollback`]. Same bytes as the upstream
+    /// `update`/`delete` would have written had they targeted this slot.
+    fn write_slot(
+        &mut self,
+        bucket: u32,
+        slot: u32,
+        new_value: Option<&[u8]>,
+        log: &mut Vec<SlotMutation>,
+    ) {
+        log.extend(self.store.drain_mutations());
+        let m = verified::slot_mutation(&self.store, bucket, slot, new_value);
+        self.store.apply_mutation(&m);
+        if m.new_fingerprint == 0 {
+            // The store's counter is not touched by `apply_mutation`.
+            self.items_adjust = self
+                .items_adjust
+                .checked_sub(1)
+                .expect("item adjustment cannot overflow i64");
+        }
+        log.push(m);
     }
 
     /// Verified read of the balance currently stored for `addr` —
@@ -543,20 +725,41 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
     /// For each `(address_hash, balance)` in `update.changes`, in order:
     /// 0. **`balance == 0` ⇒ delete** (`docs/plan.md` ADR-0015): only if
     ///    `locate` proves the key's own entry is the first fp-match
-    ///    (`Own`) is [`CuckooKVStore::delete`] called; `Absent` — even
-    ///    with foreign fp-matches present, exactly the case upstream
-    ///    would have mis-deleted — is a **no-op** (an absent account
-    ///    already answers `0x0`).
+    ///    (`Own`, not shadowed) is [`CuckooKVStore::delete`] called (a
+    ///    shadowed own entry is emptied in place instead, step 2);
+    ///    `Absent` — even with foreign fp-matches present, exactly the
+    ///    case upstream would have mis-deleted — is a **no-op** (an
+    ///    absent account already answers `0x0`).
     /// 1. Otherwise [`risepir_proto::ValueCodec::encode`] — hard-fails
     ///    rather than truncating an overflowing balance (ADR-0009).
-    /// 2. `Own` ⇒ [`CuckooKVStore::update`] (provably hits our slot);
-    ///    `Absent` ⇒ [`CuckooKVStore::insert`] (writes only empty slots,
-    ///    cannot corrupt anyone; kick-budget exhaustion maps to
-    ///    [`ServerError::TableFull`]).
-    /// 3. `Shadowed` / `DuplicateTag` ⇒
-    ///    [`ServerError::FingerprintAmbiguity`] and `Corrupt` ⇒
-    ///    [`ServerError::CorruptStoredValue`] — the block is rejected
-    ///    loudly; there is no safe key-addressed write in those states.
+    /// 2. `Own` ⇒ [`CuckooKVStore::update`] when the entry is the first
+    ///    fp-match (provably hits our slot). When a foreign fp-colliding
+    ///    slot precedes it in probe order (*shadowed*), the located slot is
+    ///    written directly instead — `CuckooKVStore::apply_mutation` on a
+    ///    [`SlotMutation`] built from it, logged in commit order — so the
+    ///    foreign entry is never touched and the delta, ring, journal and
+    ///    rollback see an ordinary mutation (ADR-0055). `Absent` ⇒
+    ///    [`CuckooKVStore::insert`] (writes only empty slots, cannot
+    ///    corrupt anyone; kick-budget exhaustion quarantines the key,
+    ///    step 4, rather than erroring).
+    /// 3. `DuplicateTag` ⇒ [`ServerError::FingerprintAmbiguity`] and
+    ///    `Corrupt` ⇒ [`ServerError::CorruptStoredValue`] — the block is
+    ///    rejected loudly; there is no safe write in those states.
+    ///    **`DuplicateTag` is quarantined instead** (ADR-0056, step 4).
+    /// 4. **Quarantine (ADR-0056, #54 tier 2).** A key the server cannot
+    ///    place or identify never stops the block: `insert` hitting
+    ///    `TableFull`, `locate` reporting `DuplicateTag`, or a second
+    ///    *different* key in the same block with the same identity (fp,
+    ///    `key_tag`, candidate buckets — an alias, whose write would
+    ///    silently overwrite the first's slot; both keys are quarantined)
+    ///    adds the key to [`Self::quarantine`] and skips it
+    ///    (`ChangeKind::Quarantined`, counted in
+    ///    [`BlockApplyReport::quarantined`]). Every later change or credit
+    ///    for a quarantined key is skipped too. A block that would push the
+    ///    set past [`crate::QUARANTINE_CAP`] is rejected with
+    ///    [`ServerError::QuarantineFull`]. Aliases split across *blocks* are
+    ///    not detected (that needs a map of every key); see
+    ///    `docs/threat-model.md` §7.
     ///
     /// Duplicate addresses within one block are allowed, matching
     /// [`BlockUpdate`]'s own documented contract: each occurrence is
@@ -578,8 +781,8 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
     /// # Atomicity: a rejected block changes nothing (ADR-0052)
     ///
     /// **This is a transaction.** If any change or credit fails — an
-    /// unencodable balance, a credit overflow, [`ServerError::TableFull`],
-    /// [`ServerError::FingerprintAmbiguity`], a corrupt stored value —
+    /// unencodable balance, a credit overflow,
+    /// [`ServerError::QuarantineFull`], a corrupt stored value —
     /// every store write the block already made is undone before this
     /// method returns:
     ///
@@ -592,6 +795,8 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
     ///   restored byte-for-byte; the store's item counter, which that raw
     ///   write does not touch, is corrected through an internal adjustment,
     ///   so [`Self::num_items`] stays exact;
+    /// - the quarantine additions the block made are truncated away, so a
+    ///   retry sees the same set;
     /// - no hint is patched, [`Self::block`] does not advance, and no
     ///   [`BlockDelta`] is built — those only happen after the whole loop
     ///   succeeded, so they never need undoing;
@@ -687,24 +892,31 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
         let mut updates = 0u64;
         let mut deletes = 0u64;
         let mut noop_deletes = 0u64;
+        let mut quarantined = 0u64;
 
         // The block's mutations in exact commit order: the input to the
-        // hint fold on success, the undo log on failure (#57).
-        let mut block_log: Vec<SlotMutation> = Vec::new();
+        // hint fold on success, the undo log on failure (#57) — plus the
+        // quarantine bookkeeping that is part of the same transaction.
+        let mut ctx = BlockCtx {
+            log: Vec::new(),
+            identities: HashMap::new(),
+            quarantine_start: self.quarantine.len(),
+        };
 
         let store_t0 = Instant::now();
         for (addr, balance) in &update.changes {
-            match self.apply_change(addr, *balance) {
+            match self.apply_change(addr, *balance, &mut ctx) {
                 Ok(kind) => {
-                    block_log.extend(self.store.drain_mutations());
+                    ctx.log.extend(self.store.drain_mutations());
                     match kind {
                         ChangeKind::Insert => inserts += 1,
                         ChangeKind::Update => updates += 1,
                         ChangeKind::Delete => deletes += 1,
                         ChangeKind::NoopDelete => noop_deletes += 1,
+                        ChangeKind::Quarantined => quarantined += 1,
                     }
                 }
-                Err(e) => return Err(self.rollback(block_log, e)),
+                Err(e) => return Err(self.rollback(ctx, e)),
             }
         }
 
@@ -718,36 +930,47 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
         // a credit is just a change whose new balance this loop computes
         // rather than receives directly.
         for (addr, amount) in &update.credits {
+            // A quarantined key's prior is unknown: skip the credit
+            // (ADR-0056). Checked before the read, which for an alias would
+            // return the *other* key's balance.
+            if self.quarantine.contains(addr) {
+                quarantined += 1;
+                continue;
+            }
             let prior = match verified::get(&self.store, &self.value_codec, addr) {
                 Ok(Some(b)) => b,
                 Ok(None) => 0,
                 Err(Located::Corrupt) => {
-                    return Err(self.rollback(block_log, ServerError::CorruptStoredValue))
+                    return Err(self.rollback(ctx, ServerError::CorruptStoredValue))
                 }
-                Err(_) => {
-                    return Err(self.rollback(
-                        block_log,
-                        ServerError::FingerprintAmbiguity { shadowed: false },
-                    ));
-                }
+                // Two slots carry this key's identity: unplaceable, not a
+                // reason to stop following.
+                Err(_) => match self.quarantine_key(addr) {
+                    Ok(_) => {
+                        quarantined += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(self.rollback(ctx, e)),
+                },
             };
             let Some(credited) = prior.checked_add(*amount) else {
                 return Err(self.rollback(
-                    block_log,
+                    ctx,
                     ServerError::Encode(risepir_proto::ValueError::BalanceOverflow),
                 ));
             };
-            match self.apply_change(addr, credited) {
+            match self.apply_change(addr, credited, &mut ctx) {
                 Ok(kind) => {
-                    block_log.extend(self.store.drain_mutations());
+                    ctx.log.extend(self.store.drain_mutations());
                     match kind {
                         ChangeKind::Insert => inserts += 1,
                         ChangeKind::Update => updates += 1,
                         ChangeKind::Delete => deletes += 1,
                         ChangeKind::NoopDelete => noop_deletes += 1,
+                        ChangeKind::Quarantined => quarantined += 1,
                     }
                 }
-                Err(e) => return Err(self.rollback(block_log, e)),
+                Err(e) => return Err(self.rollback(ctx, e)),
             }
         }
         let store_dur = store_t0.elapsed();
@@ -756,7 +979,7 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
         // patch per touched segment — the batching `IkpirServer` cannot do.
         let fold_t0 = Instant::now();
         let row_deltas: Vec<SegmentRowDeltas> =
-            fold_mutations_into_row_deltas(&block_log, &self.params);
+            fold_mutations_into_row_deltas(&ctx.log, &self.params);
         let fold_dur = fold_t0.elapsed();
 
         // Sum of `(row, offset)` delta entries across every segment — the
@@ -803,6 +1026,8 @@ impl<S: IndexScheme + SchemeMeta, B: IncrementalPirBackend> RisePirServer<S, B> 
             updates,
             deletes,
             noop_deletes,
+            quarantined,
+            quarantine_added: (self.quarantine.len() - ctx.quarantine_start) as u64,
             changes: update.changes.len() as u64,
             credits: update.credits.len() as u64,
             touched_cells,
@@ -1874,6 +2099,7 @@ mod verified_apply_tests {
     //! counterpart of `crate::verified`'s store-level tests.
 
     use super::*;
+    use crate::quarantine::QUARANTINE_CAP;
     use ikpir_common::backend::simple::SimpleParams;
     use ikpir_common::pir_params::simple_max_plaintext_bits;
     use ikpir_common::{IndexPirBackend, SimpleConfig, SimplePirBackend};
@@ -1895,7 +2121,10 @@ mod verified_apply_tests {
     }
 
     fn tiny_server() -> RisePirServer<Segmented2aryScheme, SimplePirBackend> {
-        let codec = codec();
+        server_with(codec())
+    }
+
+    fn server_with(codec: ValueCodec) -> RisePirServer<Segmented2aryScheme, SimplePirBackend> {
         let pb = simple_max_plaintext_bits(
             2,
             NUM_BUCKETS / 2,
@@ -1969,48 +2198,259 @@ mod verified_apply_tests {
         assert_eq!(s.balance_of(&a).unwrap(), None);
     }
 
-    /// Both colliding keys can coexist (insert only writes empty slots),
-    /// verified reads disambiguate them, and a write to the *shadowed* one
-    /// fails loudly with `FingerprintAmbiguity` instead of corrupting the
-    /// foreign entry — then succeeds once the shadow is gone.
+    /// The slot range `(bucket, slot)` covers in the flat cell array.
+    fn slot_range(s: &TinyServer, bucket: u32, slot: u32) -> std::ops::Range<usize> {
+        s.params().slot_cell_range(bucket, slot)
+    }
+
+    /// Where `k`'s own entry sits, and whether it is shadowed.
+    fn own_slot(s: &TinyServer, k: &AddressHash) -> (u32, u32, bool) {
+        match verified::locate(&s.store, &s.value_codec, k) {
+            Located::Own {
+                bucket,
+                slot,
+                shadowed,
+                ..
+            } => (bucket, slot, shadowed),
+            other => panic!("expected Own, got {other:?}"),
+        }
+    }
+
+    /// **#54 (ADR-0055).** Both colliding keys coexist (insert only writes
+    /// empty slots); a write to the *shadowed* one used to be refused with
+    /// `FingerprintAmbiguity` (a cheap, attacker-forced halt). It now goes
+    /// to the key's own slot, byte-for-byte what the store's `update` /
+    /// `delete` would write there, and never touches the foreign neighbour.
     #[test]
-    fn shadowed_write_fails_loudly_then_recovers() {
+    fn shadowed_write_updates_own_slot_and_leaves_foreign_untouched() {
         let mut s = tiny_server();
         let (a, b) = colliding_pair(&s.params());
-        let b_balance: Balance = 7_000_000_000u128;
-        let a_balance: Balance = 9_999_999_999u128;
+        let (b0, a0) = (7_000_000_000u128, 9_999_999_999u128);
 
-        s.apply_block(&block(1, vec![(b, b_balance)])).unwrap();
-        // A is Absent (foreign fp-match present) → verified dispatch takes
-        // the insert path; both now coexist in the shared bucket.
-        s.apply_block(&block(2, vec![(a, a_balance)])).unwrap();
-        assert_eq!(s.balance_of(&a).unwrap(), Some(a_balance));
-        assert_eq!(s.balance_of(&b).unwrap(), Some(b_balance));
+        s.apply_block(&block(1, vec![(b, b0)])).unwrap();
+        s.apply_block(&block(2, vec![(a, a0)])).unwrap();
+        let (bk, a_slot, a_shadowed) = own_slot(&s, &a);
+        let (bk_b, b_slot, b_shadowed) = own_slot(&s, &b);
+        assert!(a_shadowed && !b_shadowed, "fixture: A behind B");
+        assert_eq!(bk, bk_b, "same bucket by construction");
+        let a_range = slot_range(&s, bk, a_slot);
+        let b_range = slot_range(&s, bk, b_slot);
+        assert_eq!(s.num_items(), 2);
+        assert_hints_match_cells(&s, "fixture");
 
-        // A is Shadowed (B sits earlier in probe order): update and delete
-        // must both reject the block loudly, changing nothing.
-        let err = s.apply_block(&block(3, vec![(a, 1u128)])).unwrap_err();
-        assert_eq!(err, ServerError::FingerprintAmbiguity { shadowed: true });
-        let err = s.apply_block(&block(3, vec![(a, 0)])).unwrap_err();
-        assert_eq!(err, ServerError::FingerprintAmbiguity { shadowed: true });
-        assert_eq!(s.block(), 2, "rejected blocks must not advance the head");
-        assert_eq!(
-            s.balance_of(&a).unwrap(),
-            Some(a_balance),
-            "A untouched after rejects"
+        // ── update the shadowed A ──
+        let before = s.cells().to_vec();
+        let delta = s.apply_block(&block(3, vec![(a, 1u128)])).unwrap();
+        assert_eq!(s.block(), 3);
+        assert_eq!(s.balance_of(&a).unwrap(), Some(1));
+        assert_eq!(s.balance_of(&b).unwrap(), Some(b0), "B unchanged");
+        assert_eq!(s.num_items(), 2);
+        let after = s.cells().to_vec();
+        for (i, (x, y)) in before.iter().zip(&after).enumerate() {
+            if !a_range.contains(&i) {
+                assert_eq!(x, y, "cell {i} outside A's slot must not move");
+            }
+        }
+        assert!(
+            before[b_range.clone()] == after[b_range.clone()],
+            "B's slot is byte-identical"
         );
-        assert_eq!(
-            s.balance_of(&b).unwrap(),
-            Some(b_balance),
-            "B untouched after rejects"
-        );
+        // A's slot is exactly an encode of the new balance under A's fp.
+        let (fp_a, _) = s.params().candidate_buckets(&a);
+        let (slot_fp, bytes) =
+            segmented_cuckoo::unpack_slot_cells(&s.params(), &after[a_range.clone()]);
+        assert_eq!(slot_fp, fp_a, "update keeps the fingerprint");
+        assert_eq!(bytes, codec().encode(&a, 1).unwrap());
+        // The delta is non-empty, confined to A's bucket row, and the hint
+        // still equals A·D (so the delta was exactly the cell difference).
+        let rows: Vec<u32> = delta
+            .per_segment
+            .iter()
+            .flat_map(|seg| seg.iter().map(|(row, _)| *row))
+            .collect();
+        assert_eq!(rows.len(), 1, "one slot ⇒ one touched row");
+        assert_hints_match_cells(&s, "after shadowed update");
 
-        // B is Own (first match) — deleting it is safe, and un-shadows A.
-        s.apply_block(&block(3, vec![(b, 0)])).unwrap();
-        assert_eq!(s.balance_of(&b).unwrap(), None);
-        assert_eq!(s.balance_of(&a).unwrap(), Some(a_balance));
+        // ── delete the shadowed A ──
+        let before = s.cells().to_vec();
         s.apply_block(&block(4, vec![(a, 0)])).unwrap();
-        assert_eq!(s.balance_of(&a).unwrap(), None);
+        assert_eq!(s.balance_of(&a).unwrap(), None, "A is gone");
+        assert_eq!(s.balance_of(&b).unwrap(), Some(b0), "B intact");
+        assert_eq!(
+            s.num_items(),
+            1,
+            "num_items exact after slot-addressed delete"
+        );
+        let after = s.cells().to_vec();
+        assert!(
+            after[a_range.clone()].iter().all(|&c| c == 0),
+            "a freed slot is all-zero (PIR matvec requires it)"
+        );
+        assert!(before[b_range.clone()] == after[b_range.clone()]);
+        assert_hints_match_cells(&s, "after shadowed delete");
+
+        // A can come back (first empty slot) and is shadowed again; a no-op
+        // delete of the already-absent A touches nothing.
+        s.apply_block(&block(5, vec![(a, 0)])).unwrap();
+        s.apply_block(&block(6, vec![(a, 55u128)])).unwrap();
+        assert_eq!(s.balance_of(&a).unwrap(), Some(55));
+        assert_eq!(s.num_items(), 2);
+        assert!(own_slot(&s, &a).2);
+        // And the foreign B (Own, not shadowed) still takes the upstream path.
+        s.apply_block(&block(7, vec![(b, 0)])).unwrap();
+        assert_eq!(s.balance_of(&b).unwrap(), None);
+        assert_eq!(s.balance_of(&a).unwrap(), Some(55));
+        assert_eq!(s.num_items(), 1);
+        assert_hints_match_cells(&s, "end");
+    }
+
+    /// The #54 attack at tiny geometry: an adversary who controls two
+    /// colliding keys funds one, funds the other, then touches one again —
+    /// three one-wei-class blocks that halted the follower. Both orders
+    /// (the shadowed key touched, the shadowing key touched) must apply
+    /// cleanly with the right balances, including in-block repeats, a
+    /// delete-then-reinsert and a credit to the shadowed key.
+    #[test]
+    fn grinding_a_colliding_pair_cannot_halt_apply() {
+        for a_first in [true, false] {
+            let mut s = tiny_server();
+            let (x, y) = colliding_pair(&s.params());
+            let (first, second) = if a_first { (x, y) } else { (y, x) };
+            // `second` is inserted behind `first` ⇒ `second` is shadowed.
+            s.apply_block(&block(1, vec![(first, 1)])).unwrap();
+            s.apply_block(&block(2, vec![(second, 1)])).unwrap();
+            assert!(own_slot(&s, &second).2, "fixture: second is shadowed");
+
+            // Touch the shadowed key again (the block that used to halt).
+            s.apply_block(&block(3, vec![(second, 2)])).unwrap();
+            assert_eq!(s.balance_of(&second).unwrap(), Some(2));
+            assert_eq!(s.balance_of(&first).unwrap(), Some(1));
+
+            // Repeats, delete + reinsert, mixed with the foreign key, and a
+            // credit to the shadowed key, all in one block.
+            s.apply_block(&BlockUpdate {
+                block: 4,
+                changes: vec![
+                    (second, 3),
+                    (second, 0),
+                    (second, 4),
+                    (first, 10),
+                    (second, 0),
+                    (second, 5),
+                ],
+                credits: vec![(second, 100)],
+            })
+            .unwrap();
+            assert_eq!(s.balance_of(&second).unwrap(), Some(105));
+            assert_eq!(s.balance_of(&first).unwrap(), Some(10));
+            assert_eq!(s.num_items(), 2);
+
+            // A zero-change for the shadowed key, then back again.
+            s.apply_block(&block(5, vec![(second, 0)])).unwrap();
+            assert_eq!(s.balance_of(&second).unwrap(), None);
+            assert_eq!(s.num_items(), 1);
+            s.apply_block(&block(6, vec![(second, 9), (first, 0)]))
+                .unwrap();
+            assert_eq!(s.balance_of(&second).unwrap(), Some(9));
+            assert_eq!(s.balance_of(&first).unwrap(), None);
+            assert_eq!(s.num_items(), 1);
+            assert_hints_match_cells(&s, "grind");
+        }
+    }
+
+    /// Differential: on keys that do NOT collide, the slot-addressed write
+    /// path (forced) must be indistinguishable from the upstream
+    /// key-addressed path — same cells, same per-block delta, same
+    /// `num_items` — over random inserts, updates, deletes and credits.
+    #[test]
+    fn slot_addressed_path_equals_upstream_path_on_plain_keys() {
+        let mut rng = Rng(0x54A7_D1FF_0000_0001);
+        let mut up = tiny_server();
+        let mut slot = tiny_server();
+        slot.force_slot_addressed = true;
+        let mut slot_writes = 0;
+        for round in 0..80u64 {
+            let mut changes = Vec::new();
+            let mut credits = Vec::new();
+            for _ in 0..1 + (rng.next() % 6) as usize {
+                let k = addr(rng.next() % 20);
+                match rng.next() % 4 {
+                    0 => changes.push((k, 0)),
+                    1 => credits.push((k, u128::from(rng.next() % 1_000))),
+                    _ => changes.push((k, 1 + u128::from(rng.next() % 1_000_000))),
+                }
+            }
+            let upd = BlockUpdate {
+                block: round + 1,
+                changes,
+                credits,
+            };
+            let (d1, r1) = up.apply_block_reporting(&upd).unwrap();
+            let (d2, r2) = slot.apply_block_reporting(&upd).unwrap();
+            assert_eq!(d1.per_segment, d2.per_segment, "round {round}: delta");
+            assert!(up.cells() == slot.cells(), "round {round}: cells");
+            assert_eq!(up.num_items(), slot.num_items(), "round {round}: num_items");
+            assert_eq!(r1.updates + r1.deletes, r2.updates + r2.deletes);
+            slot_writes += r2.updates + r2.deletes;
+        }
+        assert!(slot_writes > 30, "the loop must exercise the slot path");
+        assert_hints_match_cells(&slot, "slot path hints");
+    }
+
+    /// Rollback composes with slot-addressed writes: a block whose prefix
+    /// holds slot-addressed updates and a slot-addressed delete (which
+    /// takes one off `items_adjust`) and then fails must restore cells,
+    /// hints and `num_items` exactly, and the next block must equal an
+    /// oracle that never saw it.
+    #[test]
+    fn rollback_of_slot_addressed_writes_restores_cells_and_num_items() {
+        let (a, b) = colliding_pair(&tiny_server().params());
+        let overflow = 1u128 << BALANCE_BITS;
+        let mk_shadow = || {
+            let mut s = tiny_server();
+            s.apply_block(&block(1, vec![(addr(1), 100), (b, 7_000)]))
+                .unwrap();
+            s.apply_block(&block(2, vec![(a, 9_000)])).unwrap();
+            s
+        };
+        assert!(own_slot(&mk_shadow(), &a).2, "fixture: A shadowed");
+        let next = block(3, vec![(addr(1), 111), (a, 3), (b, 0)]);
+        let watched = [addr(1), a, b];
+
+        // delete A (slot-addressed), then fail.
+        assert_atomic_rejection(
+            mk_shadow,
+            &block(
+                3,
+                vec![(addr(1), 150), (a, 0), (addr(2), 5), (addr(9), overflow)],
+            ),
+            &ServerError::Encode(ValueError::BalanceOverflow),
+            &next,
+            &watched,
+            "slot-addressed delete then overflow",
+        );
+        // update A, delete A, re-insert A (all in one slot), then fail.
+        assert_atomic_rejection(
+            mk_shadow,
+            &block(3, vec![(a, 1), (a, 0), (a, 2), (b, 0), (addr(9), overflow)]),
+            &ServerError::Encode(ValueError::BalanceOverflow),
+            &next,
+            &watched,
+            "slot-addressed update+delete+insert then overflow",
+        );
+        // a credit that ends in a slot-addressed write, then overflow.
+        assert_atomic_rejection(
+            mk_shadow,
+            &BlockUpdate {
+                block: 3,
+                changes: vec![(a, 0)],
+                credits: vec![(a, 5), (a, overflow - 1)],
+            },
+            &ServerError::Encode(ValueError::BalanceOverflow),
+            &next,
+            &watched,
+            "slot-addressed credit then overflow",
+        );
     }
 
     // ── #57: apply_block is all-or-nothing ──────────────────────────────
@@ -2185,12 +2625,12 @@ mod verified_apply_tests {
             }
             blk += 1;
             let k = addr(i);
-            if s.apply_block(&block(blk, vec![(k, 1_000 + u128::from(i))]))
-                .is_ok()
-            {
+            // A fill key that finds both buckets full is quarantined (the
+            // block still applies, ADR-0056): it is no use as `existing`.
+            s.apply_block(&block(blk, vec![(k, 1_000 + u128::from(i))]))
+                .unwrap();
+            if !s.is_quarantined(&k) {
                 existing.get_or_insert(k);
-            } else {
-                blk -= 1; // TableFull on a fill key: atomic, nothing written
             }
         }
         panic!("could not engineer a full-bucket key");
@@ -2248,27 +2688,39 @@ mod verified_apply_tests {
             "credit overflow",
         );
 
-        // (c) TableFull on an insert after an update and an insert landed.
+        // (c) QuarantineFull on a quarantining insert (TableFull, ADR-0056)
+        // after an update and an insert landed: the quarantine set is
+        // already at its cap, so the block is rejected and rolled back.
         let (_, existing, p, f) = full_table();
-        let mk_full = || full_table().0;
+        let mk_full = || {
+            let mut s = full_table().0;
+            let filler = (0..QUARANTINE_CAP as u64 - s.quarantine().len() as u64)
+                .map(|i| addr(5_000_000 + i));
+            let mut keys = s.quarantine().keys().to_vec();
+            keys.extend(filler);
+            s.set_quarantine(Quarantine::from_keys(keys).unwrap());
+            assert_eq!(s.quarantine().len(), QUARANTINE_CAP);
+            s
+        };
         let mut probe = mk_full();
         assert_eq!(
             probe
                 .apply_block(&block(900, vec![(f, 5u128)]))
                 .unwrap_err(),
-            ServerError::TableFull,
-            "fixture: f must hit TableFull"
+            ServerError::QuarantineFull,
+            "fixture: f must hit TableFull and then the quarantine cap"
         );
         assert_atomic_rejection(
             mk_full,
             &block(900, vec![(existing, 4_242u128), (p, 7_000u128), (f, 5u128)]),
-            &ServerError::TableFull,
+            &ServerError::QuarantineFull,
             &block(901, vec![(existing, 777u128)]),
             &[existing, p, f],
-            "TableFull",
+            "QuarantineFull",
         );
 
-        // (d) a state-dependent failure: Shadowed, created by earlier blocks.
+        // (d) a failure after slot-addressed writes to a Shadowed key
+        // (created by earlier blocks): they must be undone with the rest.
         let (a, b) = colliding_pair(&tiny_server().params());
         let mk_shadow = || {
             let mut s = mk_basic();
@@ -2278,15 +2730,17 @@ mod verified_apply_tests {
         };
         let mut changes = prefix.clone();
         changes.push((a, 1u128));
+        changes.push((a, 0u128));
+        changes.push((k6, overflow));
         let bad = block(4, changes);
         let next = block(4, vec![(k1, 111u128), (k2, 0u128), (k6, 600u128)]);
         assert_atomic_rejection(
             mk_shadow,
             &bad,
-            &ServerError::FingerprintAmbiguity { shadowed: true },
+            &overflow_err,
             &next,
             &[k1, k2, k3, k4, k5, k6, a, b],
-            "Shadowed",
+            "Shadowed (slot-addressed) then overflow",
         );
     }
 
@@ -2432,5 +2886,298 @@ mod verified_apply_tests {
             Some(205),
             "prior state survives the rejects"
         );
+    }
+
+    // ── #54 tier 2: quarantine (ADR-0056) ───────────────────────────────
+
+    /// A codec with no `key_tag` (`key_tag_bits == 0`): every key trivially
+    /// satisfies the tag check, so an *identity alias* is just a pair
+    /// sharing candidate buckets and fingerprint — findable by a small
+    /// birthday search instead of the 2^44.5 the real 32-bit tag costs.
+    fn alias_codec() -> ValueCodec {
+        ValueCodec {
+            key_tag_bits: 0,
+            balance_bits: BALANCE_BITS,
+            checksum_bits: 16,
+        }
+    }
+
+    /// First two distinct keys with equal [`Identity`] under `s`.
+    fn alias_pair(s: &TinyServer) -> (AddressHash, AddressHash) {
+        let mut seen: HashMap<Identity, u64> = HashMap::new();
+        for i in 0u64..30_000_000 {
+            let a = addr(i);
+            let id = s.identity(&a);
+            if let Some(&j) = seen.get(&id) {
+                return (addr(j), a);
+            }
+            seen.insert(id, i);
+        }
+        panic!("no identity alias found in 30M keys");
+    }
+
+    /// `s` with `quarantine` already holding `n` filler keys.
+    fn fill_quarantine(s: &mut TinyServer, n: usize) {
+        let mut keys = s.quarantine().keys().to_vec();
+        keys.extend((0..n as u64).map(|i| addr(9_000_000 + i)));
+        s.set_quarantine(Quarantine::from_keys(keys).unwrap());
+    }
+
+    /// **#54 tier 2.** A key whose candidate buckets are full used to make
+    /// `apply_block` return `TableFull`, stopping the follow loop for good
+    /// (forceable by a grind). It is quarantined now: the block applies, the
+    /// other changes land, and the key has no slot.
+    #[test]
+    fn table_full_quarantines_key_and_block_applies() {
+        let (mut s, existing, p, f) = full_table();
+        let before = s.num_items();
+        let q_before = s.quarantine().len();
+        let (_delta, report) = s
+            .apply_block_reporting(&block(
+                900,
+                vec![(existing, 4_242u128), (p, 7_000u128), (f, 5u128)],
+            ))
+            .expect("a TableFull key must not reject the block");
+        assert_eq!(s.block(), 900, "the head advanced");
+        assert!(s.is_quarantined(&f), "f was quarantined");
+        assert_eq!(s.quarantine().len(), q_before + 1);
+        assert_eq!(report.quarantined, 1);
+        assert_eq!(report.quarantine_added, 1);
+        assert_eq!(
+            report.changes,
+            report.inserts
+                + report.updates
+                + report.deletes
+                + report.noop_deletes
+                + report.quarantined
+        );
+        assert_eq!(s.balance_of(&existing).unwrap(), Some(4_242));
+        assert_eq!(s.balance_of(&p).unwrap(), Some(7_000));
+        assert_eq!(s.balance_of(&f).unwrap(), None, "f has no slot");
+        assert_eq!(s.num_items(), before + 1, "only p was inserted");
+    }
+
+    /// Every later change and credit for a quarantined key is skipped, and
+    /// counted; the rest of the block applies.
+    #[test]
+    fn quarantined_key_later_changes_and_credits_are_skipped() {
+        let (mut s, existing, _p, f) = full_table();
+        s.apply_block(&block(900, vec![(f, 5u128)])).unwrap();
+        assert!(s.is_quarantined(&f));
+        let items = s.num_items();
+        let (_d, report) = s
+            .apply_block_reporting(&BlockUpdate {
+                block: 901,
+                changes: vec![(f, 77u128), (f, 0u128), (existing, 31u128)],
+                credits: vec![(f, 9u128)],
+            })
+            .unwrap();
+        assert_eq!(report.quarantined, 3, "two changes and one credit skipped");
+        assert_eq!(report.quarantine_added, 0);
+        assert_eq!(report.updates, 1);
+        assert_eq!(s.balance_of(&existing).unwrap(), Some(31));
+        assert_eq!(s.balance_of(&f).unwrap(), None, "still no slot");
+        assert_eq!(s.num_items(), items);
+    }
+
+    /// The quarantine additions of a rejected block are part of its undoable
+    /// effect: the set is truncated back, so a retry sees the same state.
+    #[test]
+    fn rollback_removes_same_block_quarantine_addition() {
+        let (mut s, existing, _p, f) = full_table();
+        let q_before = s.quarantine().keys().to_vec();
+        let head0 = s.block();
+        let overflow = 1u128 << BALANCE_BITS;
+        // f is quarantined first, then the block fails on an overflow.
+        let err = s
+            .apply_block(&block(
+                900,
+                vec![(existing, 4_242u128), (f, 5u128), (addr(7), overflow)],
+            ))
+            .unwrap_err();
+        assert_eq!(err, ServerError::Encode(ValueError::BalanceOverflow));
+        assert_eq!(s.quarantine().keys(), q_before.as_slice());
+        assert!(!s.is_quarantined(&f), "the addition was rolled back");
+        assert_eq!(s.block(), head0, "head unchanged by the failed block");
+        // The retry without the poison re-quarantines it, exactly once.
+        s.apply_block(&block(900, vec![(f, 5u128)])).unwrap();
+        assert!(s.is_quarantined(&f));
+        assert_eq!(s.quarantine().len(), q_before.len() + 1);
+    }
+
+    /// Past the cap the block is rejected (rolled back), so the follow loop
+    /// stops as `Dead` with the store consistent.
+    #[test]
+    fn quarantine_cap_rejects_the_block_and_leaves_the_store_untouched() {
+        let (mut s, existing, _p, f) = full_table();
+        let n = QUARANTINE_CAP - s.quarantine().len();
+        fill_quarantine(&mut s, n);
+        assert_eq!(s.quarantine().len(), QUARANTINE_CAP);
+        let items = s.num_items();
+        let head0 = s.block();
+        let err = s
+            .apply_block(&block(900, vec![(existing, 4_242u128), (f, 5u128)]))
+            .unwrap_err();
+        assert_eq!(err, ServerError::QuarantineFull);
+        assert_eq!(s.quarantine().len(), QUARANTINE_CAP);
+        assert_eq!(s.num_items(), items);
+        assert_ne!(s.balance_of(&existing).unwrap(), Some(4_242));
+        assert_eq!(s.block(), head0);
+    }
+
+    /// **Within-block alias detection.** Two different keys with one identity
+    /// resolve to the same slot; the second write would silently overwrite
+    /// the first. Both are quarantined and the second write is skipped.
+    #[test]
+    fn alias_within_block_quarantines_both() {
+        let mut s = server_with(alias_codec());
+        let (a, b) = alias_pair(&s);
+        let (ba, bb) = (1_111u128, 2_222u128);
+        let (_d, report) = s
+            .apply_block_reporting(&block(1, vec![(a, ba), (b, bb), (addr(3), 33u128)]))
+            .expect("an alias pair must not reject the block");
+        assert!(s.is_quarantined(&a) && s.is_quarantined(&b));
+        assert_eq!(report.quarantine_added, 2);
+        assert_eq!(report.quarantined, 1, "only b's change was skipped");
+        assert_eq!(report.inserts, 2, "a and the innocent key were inserted");
+        assert_eq!(s.balance_of(&addr(3)).unwrap(), Some(33));
+        // The slot holds a's value, never b's overwrite.
+        assert_eq!(s.balance_of(&a).unwrap(), Some(ba));
+        // Later writes to either are skipped.
+        let (_d, r2) = s
+            .apply_block_reporting(&block(2, vec![(a, 5u128), (b, 6u128)]))
+            .unwrap();
+        assert_eq!(r2.quarantined, 2);
+        assert_eq!(s.balance_of(&a).unwrap(), Some(ba), "not overwritten");
+    }
+
+    /// The same alias pair split across a credit and a change is still one
+    /// identity within the block.
+    #[test]
+    fn alias_within_block_is_caught_through_a_credit_too() {
+        let mut s = server_with(alias_codec());
+        let (a, b) = alias_pair(&s);
+        s.apply_block(&BlockUpdate {
+            block: 1,
+            changes: vec![(a, 10u128)],
+            credits: vec![(b, 5u128)],
+        })
+        .unwrap();
+        assert!(s.is_quarantined(&a) && s.is_quarantined(&b));
+        assert_eq!(s.balance_of(&a).unwrap(), Some(10), "credit did not land");
+    }
+
+    /// An alias pair is a *normal* pair in different blocks only if the
+    /// first block's key is untouched: a key re-touched alone is fine.
+    /// Distinct non-alias keys sharing a bucket are never quarantined.
+    #[test]
+    fn honest_keys_are_never_quarantined() {
+        let mut s = tiny_server();
+        let changes: Vec<_> = (0..24u64)
+            .map(|i| (addr(i), 1_000 + u128::from(i)))
+            .collect();
+        s.apply_block(&block(1, changes.clone())).unwrap();
+        s.apply_block(&block(2, changes)).unwrap();
+        assert!(s.quarantine().is_empty());
+    }
+
+    /// `DuplicateTag` at apply time (two slots with one identity — reachable
+    /// from an old bootstrap that raw-inserted an alias) quarantines the key
+    /// instead of rejecting the block.
+    #[test]
+    fn duplicate_tag_quarantines_instead_of_rejecting() {
+        let codec = alias_codec();
+        let mut s = server_with(codec);
+        let (a, b) = alias_pair(&s);
+        // Plant both aliases raw, as the old ingest did.
+        let mut store = {
+            let params = s.params();
+            Segmented2aryCuckooKVStore::new(
+                NUM_BUCKETS,
+                BUCKET_SIZE,
+                FP_BITS,
+                codec.value_bits(),
+                params.plaintext_bits,
+            )
+            .unwrap()
+        };
+        store.insert(a, &codec.encode(&a, 10).unwrap()).unwrap();
+        store.insert(b, &codec.encode(&b, 20).unwrap()).unwrap();
+        s = RisePirServer::new(store, SimpleConfig::with_lwe_dim(256), codec, 0);
+        assert!(matches!(
+            verified::locate(&s.store, &s.value_codec, &a),
+            Located::DuplicateTag
+        ));
+        let (_d, report) = s
+            .apply_block_reporting(&BlockUpdate {
+                block: 1,
+                changes: vec![(a, 99u128), (addr(500), 1u128)],
+                credits: vec![(b, 1u128)],
+            })
+            .expect("DuplicateTag must quarantine, not reject");
+        assert!(s.is_quarantined(&a) && s.is_quarantined(&b));
+        assert_eq!(report.quarantined, 2);
+        assert_eq!(s.balance_of(&addr(500)).unwrap(), Some(1));
+    }
+
+    /// The bootstrap ingest quarantines rows it cannot place or identify
+    /// instead of dying, bounded by the cap.
+    #[test]
+    fn ingest_quarantines_instead_of_dying() {
+        use crate::{ingest_insert, IngestOutcome};
+        let codec = alias_codec();
+        let probe = server_with(codec);
+        let (a, b) = alias_pair(&probe);
+        let params = probe.params();
+        let mut store = Segmented2aryCuckooKVStore::new(
+            NUM_BUCKETS,
+            BUCKET_SIZE,
+            FP_BITS,
+            codec.value_bits(),
+            params.plaintext_bits,
+        )
+        .unwrap();
+        store.set_max_kicks(0);
+        let mut q = Quarantine::new();
+
+        // An alias row: the first is placed, the second quarantined; the
+        // first stays readable, the second never overwrites it.
+        assert_eq!(
+            ingest_insert(&mut store, &codec, &a, 10, &mut q),
+            Ok(IngestOutcome::Inserted)
+        );
+        assert_eq!(
+            ingest_insert(&mut store, &codec, &b, 20, &mut q),
+            Ok(IngestOutcome::Quarantined)
+        );
+        assert!(q.contains(&b) && !q.contains(&a));
+        assert_eq!(verified::get(&store, &codec, &a), Ok(Some(10)));
+
+        // Fill the tiny table until rows stop fitting: TableFull rows are
+        // quarantined, never an error.
+        let mut inserted = 0u64;
+        for i in 100..600u64 {
+            match ingest_insert(&mut store, &codec, &addr(i), 1_000 + u128::from(i), &mut q) {
+                Ok(IngestOutcome::Inserted) => inserted += 1,
+                Ok(IngestOutcome::Quarantined) => {}
+                Err(e) => panic!("ingest must not die: {e}"),
+            }
+        }
+        assert!(
+            inserted > 0 && q.len() > 2,
+            "the table filled and rows were quarantined"
+        );
+
+        // Past the cap the ingest does stop, loudly.
+        let mut full =
+            Quarantine::from_keys((0..QUARANTINE_CAP as u64).map(|i| addr(8_000_000 + i))).unwrap();
+        let mut hit = None;
+        for i in 5_000..60_000u64 {
+            if let Err(e) = ingest_insert(&mut store, &codec, &addr(i), 1, &mut full) {
+                hit = Some(e);
+                break;
+            }
+        }
+        assert_eq!(hit, Some(ServerError::QuarantineFull));
     }
 }

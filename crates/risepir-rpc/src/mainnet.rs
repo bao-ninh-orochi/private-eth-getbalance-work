@@ -95,7 +95,9 @@ use risepir_http::{
     BlockApplyOutcome, HaltKind, NodeState, PirHttpClient, ReconcileHealth, StopKind,
 };
 use risepir_proto::{keccak256, Backend, Balance, BlockDelta, Geometry, ValueCodec};
-use risepir_server::{DeltaRing, RisePirServer, ServerError};
+use risepir_server::{
+    ingest_insert, DeltaRing, IngestOutcome, Quarantine, RisePirServer, ServerError,
+};
 use segmented_cuckoo::Segmented2aryCuckooKVStore;
 
 use crate::autosave::{SaveOutcome, StateSaver};
@@ -559,6 +561,11 @@ struct Bootstrap {
     /// fresh `--snapshot` bootstrap with sampling enabled — see
     /// [`PendingAudit`].
     pending_audit: Option<PendingAudit>,
+    /// The quarantine set to install on `server` before it serves
+    /// (ADR-0056): the sidecar for a state-file restart, what the verified
+    /// ingest quarantined for a snapshot bootstrap, `None` for a partial
+    /// bootstrap (nothing to carry).
+    quarantine: Option<Quarantine>,
 }
 
 /// Build and spawn the whole mainnet stack. Returns once the PIR
@@ -604,6 +611,9 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
     // before anything reads the state file.
     if let Some(path) = &cfg.state {
         crate::halt::enforce_at_startup(path);
+        // Same rule for the quarantine sidecar (ADR-0056): no state file
+        // beside it means a re-bootstrap, which recomputes the set.
+        crate::quarantine::clear_stale(path);
     }
 
     // `--hard-refresh` (ADR-0040) is validated here, before any bootstrap
@@ -631,6 +641,27 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
             );
         }
         let journal_path = journal::journal_path_for(path);
+
+        // The quarantine sidecar (ADR-0056), loaded *before* the multi-GB
+        // state load so a malformed one fails in milliseconds. A file that
+        // cannot be trusted is never silently dropped: that would serve a
+        // quarantined key as an ordinary account.
+        let quarantine_path = crate::quarantine::path_for(path);
+        let restored_quarantine = crate::quarantine::load(&quarantine_path).unwrap_or_else(|e| {
+            die(format!(
+                "refusing to start: {e}. The quarantine sidecar lists keys this deployment must not \
+                 answer for; do not delete it to get past this unless you intend to re-bootstrap \
+                 (delete the state file too)"
+            ))
+        });
+        if !restored_quarantine.is_empty() {
+            critical(&format!(
+                "{} quarantined key(s) restored from {} — GET /quarantine serves them and clients \
+                 refuse to answer for them",
+                restored_quarantine.len(),
+                quarantine_path.display()
+            ));
+        }
 
         if cfg.journal_restore {
             // ── --journal-restore ON (default since ADR-0037): replay
@@ -726,6 +757,7 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
                 initial_journal,
                 tail_deltas,
                 pending_audit: None,
+                quarantine: Some(restored_quarantine),
             }
         } else {
             // ── --journal-restore OFF (--no-journal-restore; ADR-0037
@@ -860,6 +892,7 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
                 initial_journal,
                 tail_deltas: Vec::new(),
                 pending_audit: None,
+                quarantine: Some(restored_quarantine),
             }
         }
     } else if !cfg.snapshot.is_empty() {
@@ -955,9 +988,23 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
         );
         let started = std::time::Instant::now();
         let mut ingested = 0u64;
+        // Rows the store cannot place (a grind-forced `TableFull`) or tell
+        // apart from an earlier row (an identity alias) are quarantined, not
+        // fatal (ADR-0056): an attacker must not be able to block a
+        // re-bootstrap. Bounded by the cap — past it the ingest does stop.
+        let mut ingest_quarantine = Quarantine::new();
         let stats = snapshot::ingest(&cfg.snapshot, |addr20, key, balance| {
-            let encoded = codec.encode(&key, balance).map_err(|e| e.to_string())?;
-            store.insert(key, &encoded).map_err(|e| format!("{e:?}"))?;
+            let outcome = ingest_insert(&mut store, &codec, &key, balance, &mut ingest_quarantine)
+                .map_err(|e| e.to_string())?;
+            if outcome == IngestOutcome::Quarantined {
+                critical(&format!(
+                    "snapshot ingest quarantined 0x{} (cannot be placed or told apart from an \
+                     earlier row): clients will refuse to answer for it ({} quarantined so far)",
+                    hex20(&addr20),
+                    ingest_quarantine.len()
+                ));
+                return Ok(());
+            }
             reservoir.observe(addr20, balance);
             ingested += 1;
             if ingested.is_multiple_of(5_000_000) {
@@ -986,7 +1033,9 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
         // height below must reflect what the server truly holds, not the
         // nominal declaration (the audit, further down, is the one place
         // that deliberately keeps using the nominal `snapshot_block`).
-        let server = RisePirServer::new(store, backend_config.clone(), codec, effective_genesis);
+        let mut server =
+            RisePirServer::new(store, backend_config.clone(), codec, effective_genesis);
+        server.set_quarantine(ingest_quarantine);
         logln!(
             "risepir-rpc mainnet: setup done in {:.1}s at block {}",
             started.elapsed().as_secs_f64(),
@@ -1001,7 +1050,20 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
                 path.display()
             );
             let started = std::time::Instant::now();
-            match state::save(&server, &codec, true, path) {
+            // The quarantine sidecar goes down *before* the base file, so a
+            // base never exists without its set (`crate::quarantine`).
+            let sidecar = if server.quarantine().is_empty() {
+                Ok(())
+            } else {
+                crate::quarantine::write(&crate::quarantine::path_for(path), server.quarantine())
+            };
+            let saved = match sidecar {
+                Ok(()) => state::save(&server, &codec, true, path),
+                Err(e) => Err(state::StateError::Io(format!(
+                    "writing the quarantine sidecar: {e}"
+                ))),
+            };
+            match saved {
                 Ok(state::SaveReport { bytes, digest }) => {
                     logln!(
                         "risepir-rpc mainnet: state saved: block {}, {:.2} GB in {:.1}s",
@@ -1054,6 +1116,7 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
             initial_journal,
             tail_deltas: Vec::new(),
             pending_audit,
+            quarantine: None,
         }
     } else if cfg.partial {
         let fin = match feed.finalized().await {
@@ -1091,19 +1154,24 @@ pub async fn spawn(cfg: MainnetConfig) -> MainnetHandle {
             initial_journal: None,
             tail_deltas: Vec::new(),
             pending_audit: None,
+            quarantine: None,
         }
     } else {
         die("need a data source: --snapshot <csv[.gz]> --snapshot-block <N> (complete), or --state <file> (restart), or --partial (demo)");
     };
 
     let Bootstrap {
-        server,
+        mut server,
         complete,
         on_disk_height,
         initial_journal,
         tail_deltas,
         pending_audit,
+        quarantine,
     } = bootstrap;
+    if let Some(q) = quarantine {
+        server.set_quarantine(q);
+    }
     let head_at_start = server.block();
     let plaintext_bits = server.params().plaintext_bits;
     let node = Arc::new(NodeState::new(
@@ -1528,6 +1596,10 @@ async fn stop_following(node: &NodeState, saver: Option<&StateSaver>, kind: Stop
 fn classify_apply_error(e: &ServerError) -> StopKind {
     match e {
         ServerError::CorruptStoredValue => StopKind::Integrity,
+        // The quarantine is full (ADR-0056): too many keys cannot be placed
+        // or identified. The block was rolled back, so the store is
+        // consistent; following stops until an operator looks.
+        ServerError::QuarantineFull => StopKind::Dead,
         _ => StopKind::Dead,
     }
 }
@@ -1838,8 +1910,20 @@ async fn follow_loop(
                 apply_duration: patch_duration,
                 lock_wait,
                 delta_bytes,
+                quarantine_added,
             } = outcome;
             last = n;
+            // Keys the apply could not place or identify (ADR-0056): the
+            // block applied without them. Every insertion is an
+            // operator-visible attack/capacity signal.
+            for key in &quarantine_added {
+                critical(&format!(
+                    "block {n} quarantined key 0x{} (unplaceable: table full, or an identity alias): \
+                     chain-following continues; clients refuse to answer for this key \
+                     (GET /quarantine, /healthz degraded=quarantine)",
+                    hex32(key)
+                ));
+            }
             // Taken immediately once the apply itself has returned —
             // before the journal append below, which is real (awaited)
             // I/O and would otherwise push this timestamp later than
@@ -1849,6 +1933,11 @@ async fn follow_loop(
             // Delta journal (ADR-0026): one append per applied block,
             // outside any lock this loop holds (it holds none here).
             if let Some(saver) = &cfg.saver {
+                // Before the journal record of a block that added entries:
+                // the sidecar must never be older than base + journal.
+                if !quarantine_added.is_empty() {
+                    saver.persist_quarantine(&node).await;
+                }
                 let n_items = node.with_server(|s| s.num_items()).await;
                 saver.append_delta(&node, &delta, n_items).await;
                 // `GET /metrics`'s `risepir_journal_records_since_save` /
@@ -2316,6 +2405,11 @@ async fn compare_one<C: ConfirmSource>(
     reservoir_entry: bool,
 ) -> CompareOutcome {
     let key = keccak256(addr);
+    // Quarantined after it was queued (a deferred-reservoir entry): never
+    // compared (ADR-0056).
+    if node.is_quarantined(&key).await {
+        return CompareOutcome::Matched;
+    }
     let ours = match node.balance_of(&key).await {
         Ok(v) => v.unwrap_or(0),
         Err(e) => {
@@ -2494,6 +2588,17 @@ async fn reconcile<C: ConfirmSource>(
         candidates.extend(credited.iter().map(|(a, _)| *a));
     }
     candidates.dedup();
+    // A quarantined key has no trustworthy slot (ADR-0056): the store would
+    // read `0` for an unplaced key and another account's balance for an
+    // alias, so comparing it against the reference would halt a healthy
+    // deployment. Never sampled.
+    let mut kept = Vec::with_capacity(candidates.len());
+    for a in candidates {
+        if !node.is_quarantined(&keccak256(&a)).await {
+            kept.push(a);
+        }
+    }
+    let candidates = kept;
     let candidate_count = candidates.len();
 
     // Deferred: decided from `lag` alone, via the same pure classifier the
@@ -2641,6 +2746,10 @@ pub(crate) fn critical(msg: &str) {
 /// page. The same facts appear in `GET /healthz`'s `degraded=` line.
 fn degraded(msg: &str) {
     logln!("risepir-rpc mainnet: DEGRADED: {msg}");
+}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn hex20(bytes: &[u8; 20]) -> String {
@@ -3069,6 +3178,50 @@ mod tests {
         node
     }
 
+    /// [`tiny_node`] whose server already quarantines `quarantined`.
+    async fn tiny_node_quarantining(
+        head: u64,
+        addr: Address,
+        balance: Balance,
+        quarantined: Address,
+    ) -> Arc<NodeState> {
+        use ikpir_common::backend::simple::SimpleParams;
+        use ikpir_common::pir_params::simple_max_plaintext_bits;
+        use ikpir_common::SimplePirBackend;
+        use risepir_proto::BlockUpdate;
+        use segmented_cuckoo::Segmented2aryScheme;
+
+        let codec = ValueCodec {
+            key_tag_bits: 32,
+            balance_bits: 96,
+            checksum_bits: 16,
+        };
+        let num_buckets = 2 * 64;
+        let pb = simple_max_plaintext_bits(
+            2,
+            num_buckets / 2,
+            4,
+            32,
+            codec.value_bits(),
+            SimpleParams::DEFAULT_SIGMA,
+        );
+        let store =
+            Segmented2aryCuckooKVStore::new(num_buckets, 4, 32, codec.value_bits(), pb).unwrap();
+        let mut server: RisePirServer<Segmented2aryScheme, SimplePirBackend> =
+            RisePirServer::new(store, SimpleConfig::with_lwe_dim(256), codec, 0);
+        server.set_quarantine(Quarantine::from_keys([keccak256(&quarantined)]).unwrap());
+        let node = Arc::new(NodeState::new(server, DeltaRing::new(64), true));
+        node.apply_block(&BlockUpdate {
+            block: head,
+            changes: vec![(keccak256(&addr), balance)],
+            credits: vec![],
+        })
+        .await
+        .unwrap();
+        node.set_follow_configured(true);
+        node
+    }
+
     /// The classification every `apply_block` stop site relies on: only a
     /// corrupt *stored* value is an integrity stop; every other rejection
     /// left the store untouched (the apply is all-or-nothing, #57), so the
@@ -3082,6 +3235,7 @@ mod tests {
         );
         for e in [
             E::TableFull,
+            E::QuarantineFull,
             E::NonMonotonicBlock {
                 current: 2,
                 attempted: 1,
@@ -3316,6 +3470,33 @@ mod tests {
             ReconcileOutcome::Continued
         ));
         assert_eq!(confirm.calls(), 1);
+    }
+
+    /// **#54 tier 2 (ADR-0056).** A quarantined key has no trustworthy slot
+    /// (an unplaced key reads `0`, an alias reads another account's
+    /// balance), so comparing it against the reference would halt a healthy
+    /// deployment. It is never sampled: no fetch, no comparison, no halt —
+    /// while the same disagreement for an ordinary key still halts.
+    #[tokio::test]
+    async fn reconcile_skips_quarantined_key() {
+        let held = addr_for(7);
+        let quarantined = addr_for(9);
+        let node = tiny_node_quarantining(3, held, 100, quarantined).await;
+
+        // The reference says the quarantined account holds 12345 wei; our
+        // store (no slot for it) reads 0. Skipped: no fetch, no halt.
+        let confirm = Scripted::new([Ok(12_345), Ok(12_345)]);
+        let out = reconcile_one(&confirm, &node, quarantined).await;
+        assert!(matches!(out, ReconcileOutcome::Continued), "got a halt");
+        assert_eq!(confirm.calls(), 0, "a quarantined key is never sampled");
+        assert!(!node.is_halted());
+
+        // Control: the identical disagreement for a key that is NOT
+        // quarantined is a real mismatch and halts.
+        let other = addr_for(11);
+        let confirm = Scripted::new([Ok(12_345), Ok(12_345)]);
+        let out = reconcile_one(&confirm, &node, other).await;
+        assert!(matches!(out, ReconcileOutcome::Halted(_)));
     }
 
     fn halt_test_saver(name: &str) -> (Arc<StateSaver>, std::path::PathBuf) {

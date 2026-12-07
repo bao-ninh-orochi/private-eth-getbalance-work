@@ -429,11 +429,14 @@ impl PrivateEth {
     /// [`RpcError::Stalled`] if the retry (see above) also hits a range
     /// that has aged out of the server's retention window.
     /// [`RpcError::DecodeFailed`] on [`Lookup::DecodeFailed`] — never
-    /// returned as a balance.
+    /// returned as a balance. [`RpcError::Quarantined`] if the server has
+    /// quarantined this account (ADR-0056) — checked after decoding, for
+    /// **every** outcome below, because a quarantined key's read is
+    /// meaningless whichever it is.
     ///
     /// # Return value
     ///
-    /// [`Lookup::Found(b)`](Lookup::Found) → `Ok(b)`.
+    /// [`Lookup::Found(b)`](Lookup::Found) → `Ok(b)` (unless quarantined).
     /// [`Lookup::NotFound`] → `Ok(0)` — correct only because this
     /// deployment stores a *complete* nonzero-balance set (`docs/plan.md`
     /// ADR-0015: absence ⟺ zero, exactly); otherwise
@@ -669,6 +672,15 @@ impl PrivateEth {
             s.found = matches!(lookup, Lookup::Found(_));
         }
 
+        // ADR-0056: checked after decoding and for EVERY outcome. A
+        // quarantined key's read is `NotFound` (`0x0` in complete mode),
+        // *another account's balance* (an identity alias), or a failed
+        // checksum — none of them a balance. The list is current as of the
+        // `/answer` response above (`PirHttpClient` refreshes it when that
+        // response's `x-risepir-quarantine` count changed).
+        if self.pir.is_quarantined(key) {
+            return Err(RpcError::Quarantined);
+        }
         match lookup {
             Lookup::Found(balance) => Ok(balance),
             Lookup::NotFound if session.strict_not_found => Err(RpcError::NotInTrackedSet),

@@ -48,6 +48,13 @@ pub enum RpcError {
     /// catch up. Only restarting the client process (or the server
     /// settling down) can resolve it — never a bare retry.
     Stalled,
+    /// The server has **quarantined** this account (ADR-0056, #54 tier 2):
+    /// it could not place the key in the filter or tell it apart from
+    /// another, so its PIR read is meaningless — `NotFound` (`0x0` in
+    /// complete mode), *another account's balance* for an identity alias, or
+    /// a failed checksum. Raised after decoding, for every outcome; never
+    /// converted into a balance.
+    Quarantined,
 }
 
 impl fmt::Display for RpcError {
@@ -59,6 +66,10 @@ impl fmt::Display for RpcError {
             Self::NotInTrackedSet => {
                 write!(f, "account is not in this partial deployment's tracked set")
             }
+            Self::Quarantined => write!(
+                f,
+                "balance unavailable: the server has quarantined this account"
+            ),
             Self::Stalled => write!(
                 f,
                 "client fell out of the server's delta retention window; an automatic re-bootstrap-and-retry did not resolve it either; restart the client"
@@ -72,7 +83,7 @@ impl std::error::Error for RpcError {
         match self {
             Self::Pir(e) => Some(e),
             Self::Client(e) => Some(e),
-            Self::DecodeFailed | Self::NotInTrackedSet | Self::Stalled => None,
+            Self::DecodeFailed | Self::NotInTrackedSet | Self::Stalled | Self::Quarantined => None,
         }
     }
 }

@@ -22,7 +22,8 @@ use risepir_proto::{codec, keccak256, Backend, BlockUpdate, Geometry, ValueCodec
 use risepir_server::{RisePirServer, SetupBundle};
 use risepir_wasm::abi::*;
 use risepir_wasm::{
-    STATUS_DECODE_FAILED, STATUS_ERROR, STATUS_FOUND, STATUS_UNTRACKED, STATUS_ZERO,
+    STATUS_DECODE_FAILED, STATUS_ERROR, STATUS_FOUND, STATUS_QUARANTINED, STATUS_UNTRACKED,
+    STATUS_ZERO,
 };
 use segmented_cuckoo::{Segmented2aryCuckooKVStore, Segmented2aryScheme};
 
@@ -611,4 +612,167 @@ fn set_mode_byte_validates_and_initialises() {
         last_error()
     );
     assert_eq!(risepir_complete(), 0, "mode 0 = partial must stick");
+}
+
+// ── quarantine (ADR-0056, #54 tier 2) ──────────────────────────────────
+
+/// Hands the ABI a `GET /quarantine` body listing `keys`.
+fn set_quarantine(keys: &[[u8; 32]]) -> i64 {
+    let n = put_input(&risepir_proto::encode_quarantine(keys));
+    risepir_quarantine_set(n)
+}
+
+/// **`quarantined_key_reads_as_error_not_zero`**, wasm session. A quarantined
+/// key's PIR read is `NotFound` (a complete set would call that `0x0`) when
+/// the key was never placed, or another account's balance for an alias. The
+/// session must answer `QUARANTINED` — for every outcome the read decoded to.
+#[test]
+fn quarantined_key_reads_as_error_not_zero() {
+    let server = build_server();
+    init(&server, true);
+    let (absent, _) = account(ACCOUNTS + 10); // never inserted
+    let (present, balance) = account(41);
+
+    // Control, nothing quarantined: absent is ZERO, present is FOUND.
+    assert_eq!(lookup(&server, &absent).0, STATUS_ZERO);
+    let (status, out) = lookup(&server, &present);
+    assert_eq!((status, balance_of(&out)), (STATUS_FOUND, balance));
+
+    // Quarantine both (and an unrelated key).
+    assert_eq!(
+        set_quarantine(&[keccak256(&absent), keccak256(&present), [9u8; 32]]),
+        3
+    );
+    assert_eq!(risepir_quarantine_count(), 3);
+
+    // NotFound path: a complete set would have said 0x0.
+    assert_eq!(
+        lookup(&server, &absent).0,
+        STATUS_QUARANTINED,
+        "a quarantined never-placed key must not read as 0x0"
+    );
+    // Found path: the true balance is irrelevant — for an alias this number
+    // would be the *other* account's.
+    let (status, out) = lookup(&server, &present);
+    assert_eq!(
+        status, STATUS_QUARANTINED,
+        "a quarantined key never reads as a balance"
+    );
+    assert!(out.is_empty(), "no balance bytes accompany QUARANTINED");
+
+    // An account that is not listed is unaffected.
+    let (other, other_balance) = account(42);
+    let (status, out) = lookup(&server, &other);
+    assert_eq!((status, balance_of(&out)), (STATUS_FOUND, other_balance));
+}
+
+/// Even a read corrupted into a decode failure (or any other outcome) is
+/// `QUARANTINED`, never a number: the check follows the decode, whatever it
+/// said. And a partial deployment's `UNTRACKED` is also overridden.
+#[test]
+fn quarantine_overrides_every_decode_outcome() {
+    let server = build_server();
+    init(&server, true);
+    let (addr, _) = account(23);
+    assert_eq!(set_quarantine(&[keccak256(&addr)]), 1);
+    const HEADER: usize = 13;
+    for mask in [0x80u8, 0xC0, 0xFF] {
+        let n = put_input(&addr);
+        assert!(risepir_query(n) > 0, "{}", last_error());
+        let clean = answer_over_wire(&server, &output());
+        let mut body = clean.clone();
+        for b in body.iter_mut().skip(HEADER) {
+            *b ^= mask;
+        }
+        let n = put_input(&body);
+        if risepir_answer(n) < 0 {
+            // Rejected at the wire boundary: close the query out cleanly.
+            let n = put_input(&clean);
+            assert!(risepir_answer(n) >= 0, "{}", last_error());
+        }
+        let status = risepir_finish();
+        assert!(
+            status == STATUS_QUARANTINED || status == STATUS_ERROR,
+            "mask {mask:#04x}: a quarantined key resolved to status {status}"
+        );
+    }
+
+    // Partial mode: an absent quarantined key is QUARANTINED, not UNTRACKED.
+    let (absent, _) = account(ACCOUNTS + 10);
+    init(&server, false);
+    assert_eq!(set_quarantine(&[keccak256(&absent)]), 1);
+    assert_eq!(lookup(&server, &absent).0, STATUS_QUARANTINED);
+}
+
+/// A hostile server cannot make the page hold more than the cap or a body
+/// whose length lies; the previous list survives a rejected one.
+#[test]
+fn malformed_or_oversized_quarantine_bodies_are_rejected() {
+    // No session yet.
+    let n = put_input(&risepir_proto::encode_quarantine(&[]));
+    assert!(risepir_quarantine_set(n) < 0, "needs a session");
+
+    let server = build_server();
+    init(&server, true);
+    assert_eq!(set_quarantine(&[[1u8; 32], [2u8; 32]]), 2);
+
+    // A count above the cap, with only the 4 count bytes.
+    let n = put_input(&(risepir_proto::QUARANTINE_CAP as u32 + 1).to_le_bytes());
+    assert!(risepir_quarantine_set(n) < 0);
+    assert!(last_error().contains("cap"), "{}", last_error());
+    // A count that does not match the length (truncated, and with a spare byte).
+    let mut body = risepir_proto::encode_quarantine(&[[3u8; 32], [4u8; 32]]);
+    body.pop();
+    let n = put_input(&body);
+    assert!(risepir_quarantine_set(n) < 0);
+    body.extend_from_slice(&[0, 0]);
+    let n = put_input(&body);
+    assert!(risepir_quarantine_set(n) < 0);
+    let n = put_input(&u32::MAX.to_le_bytes());
+    assert!(
+        risepir_quarantine_set(n) < 0,
+        "a hostile count is refused before any allocation"
+    );
+
+    assert_eq!(
+        risepir_quarantine_count(),
+        2,
+        "a rejected body keeps the previous list"
+    );
+}
+
+/// `finish` refuses while the answer advertised more quarantined keys than
+/// the session holds, and succeeds once the host has fetched them — the
+/// check does not rest on the host remembering to refetch.
+#[test]
+fn finish_refuses_while_the_quarantine_list_is_stale() {
+    let server = build_server();
+    init(&server, true);
+    let (addr, balance) = account(5);
+
+    let n = put_input(&addr);
+    assert!(risepir_query(n) > 0);
+    let response = answer_over_wire(&server, &output());
+    let n = put_input(&response);
+    assert!(risepir_answer(n) >= 0);
+
+    // The answer's header said 2; the session holds 0.
+    assert_eq!(risepir_quarantine_advertise(2), 0);
+    assert_eq!(risepir_finish(), STATUS_ERROR);
+    assert!(
+        last_error().contains("quarantine stale"),
+        "{}",
+        last_error()
+    );
+
+    // Recoverable: fetch, set, finish again against the same answer.
+    assert_eq!(set_quarantine(&[[7u8; 32], [8u8; 32]]), 2);
+    assert_eq!(risepir_finish(), STATUS_FOUND, "{}", last_error());
+    assert_eq!(balance_of(&output()), balance);
+
+    // A count above the cap is refused outright.
+    assert_eq!(
+        risepir_quarantine_advertise(risepir_proto::QUARANTINE_CAP as u32 + 1),
+        STATUS_ERROR
+    );
 }

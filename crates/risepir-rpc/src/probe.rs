@@ -787,6 +787,7 @@ const fn rpc_error_class(e: &RpcError) -> &'static str {
         RpcError::DecodeFailed => "DecodeFailed",
         RpcError::NotInTrackedSet => "NotInTrackedSet",
         RpcError::Stalled => "Stalled",
+        RpcError::Quarantined => "Quarantined",
     }
 }
 
@@ -2044,6 +2045,7 @@ ingest_us,cells_in_block,delta_cells_total,fetch_wire_us,blocks_in_fetch";
             RpcError::DecodeFailed,
             RpcError::NotInTrackedSet,
             RpcError::Stalled,
+            RpcError::Quarantined,
         ] {
             let c = rpc_error_class(&e);
             assert!(c.chars().all(|ch| ch.is_ascii_alphanumeric()), "{c}");

@@ -726,6 +726,19 @@ async function lookup(event) {
         ),
       );
       break;
+    case STATUS.QUARANTINED:
+      // ADR-0056: the server set this account aside. The read decoded to
+      // *something* (0, another account's balance, a bad checksum) but none
+      // of those is this account's balance, so none is shown.
+      nodes.push(
+        errorBlock(
+          "This account's balance is unavailable. ",
+          "The server could not place this account in its filter, or could not tell it apart from " +
+            "another account, so it has set it aside and publishes that fact. A private read of it " +
+            "would be meaningless, so this page will not show 0 or any other number for it.",
+        ),
+      );
+      break;
     case STATUS.DECODE_FAILED:
       nodes.push(
         errorBlock(

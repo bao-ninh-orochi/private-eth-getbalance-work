@@ -126,6 +126,17 @@ impl From<RpcError> for JsonRpcError {
                  was attempted and did not resolve it either (the server is advancing faster than \
                  a fresh bootstrap can catch up); restarting this client is required",
             ),
+            // ADR-0056: the server published this key in its quarantine list
+            // (unplaceable, or an identity alias of another account). Its
+            // PIR read is not a balance — never 0x0, never another account's
+            // number.
+            RpcError::Quarantined => Self::new(
+                -32000,
+                "balance unavailable: the server has quarantined this account (it could not be \
+                 placed or told apart from another account in the filter, so a private read of it \
+                 is meaningless — 0x0 or another account's balance would be a wrong answer, and \
+                 this endpoint never returns one)",
+            ),
             RpcError::NotInTrackedSet => Self::new(
                 -32000,
                 "account not in tracked set (partial deployment: no complete snapshot loaded; only \

@@ -342,10 +342,16 @@ async function refreshState() {
   if (!session) return;
   let head = null;
   let reachable = true;
+  // An integrity halt (ADR-0054) answers `503 halted: <kind> at block <n>`
+  // on every data route: the server is up but has deliberately stopped
+  // answering, which is not the same as unreachable.
+  let halted = null;
   try {
     head = await session.head();
-  } catch {
+  } catch (e) {
     reachable = false;
+    const m = /: 503 (halted: [^\n]{0,120})/.exec(String(e?.message ?? ""));
+    if (m) halted = m[1];
   }
 
   if (head !== null) {
@@ -359,7 +365,8 @@ async function refreshState() {
   // generous margin before calling it stalled rather than crying wolf.
   const stalled = reachable && stalledFor > 15 * 60;
 
-  if (!reachable) setLivePill("err", "server unreachable");
+  if (halted) setLivePill("err", "server halted");
+  else if (!reachable) setLivePill("err", "server unreachable");
   else if (stalled) setLivePill("warn", `stalled at block ${head.toLocaleString("en-US")}`);
   else setLivePill("ok", `following · block ${head.toLocaleString("en-US")}`);
 
@@ -374,7 +381,7 @@ async function refreshState() {
     ),
     row(
       "Server head",
-      head === null ? "unreachable" : `block ${head.toLocaleString("en-US")}`,
+      head === null ? (halted ? "halted" : "unreachable") : `block ${head.toLocaleString("en-US")}`,
       reachable ? "" : "error",
     ),
     row("Hint pinned at", `block ${session.pinnedBlock.toLocaleString("en-US")}`),
@@ -385,7 +392,16 @@ async function refreshState() {
     row("Block meaning", "latest finalized — about 13 minutes behind a block explorer"),
   );
 
-  if (!reachable) {
+  if (halted) {
+    rows.append(
+      row(
+        "Status",
+        `the server stopped answering after an integrity check failed (${halted}). It will not return ` +
+          "balances until its operator re-bootstraps it.",
+        "error",
+      ),
+    );
+  } else if (!reachable) {
     rows.append(row("Status", "the PIR server is not responding; answers below may be stale", "error"));
   } else if (stalled) {
     // Stalled is a caution, not a failure — the server may simply be

@@ -479,14 +479,14 @@ async fn a_backward_gap_append_is_skipped_not_a_journal_failure() {
         block: 2,
         per_segment: vec![vec![(0, vec![(0, 1)])], vec![]],
     };
-    saver.append_delta(&raced, 2).await;
+    saver.append_delta(&node, &raced, 2).await;
 
     // Journaling must still be alive: the next block appends normally.
     let next = BlockDelta {
         block: 3,
         per_segment: vec![vec![(0, vec![(0, 1)])], vec![]],
     };
-    saver.append_delta(&next, 3).await;
+    saver.append_delta(&node, &next, 3).await;
 
     let journal_path = journal_path_for(&path);
     let file = std::fs::File::open(&journal_path).unwrap();
@@ -512,12 +512,12 @@ async fn a_backward_gap_append_is_skipped_not_a_journal_failure() {
         block: 5,
         per_segment: vec![vec![(0, vec![(0, 1)])], vec![]],
     };
-    saver.append_delta(&hole, 5).await;
+    saver.append_delta(&node, &hole, 5).await;
     let after = BlockDelta {
         block: 6,
         per_segment: vec![vec![(0, vec![(0, 1)])], vec![]],
     };
-    saver.append_delta(&after, 6).await;
+    saver.append_delta(&node, &after, 6).await;
     let file = std::fs::File::open(&journal_path).unwrap();
     let len = file.metadata().unwrap().len();
     let (_, reader) = JournalReader::open(BufReader::new(file), len, plaintext_bits(), 2).unwrap();
@@ -530,4 +530,120 @@ async fn a_backward_gap_append_is_skipped_not_a_journal_failure() {
 
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_file(&journal_path).unwrap();
+}
+
+/// ADR-0054: once the node has raised an integrity halt, the saver writes
+/// nothing — not the periodic autosave, not the shutdown save, not a journal
+/// append — so the on-disk base and journal stay at what was last saved
+/// before the halt. (The shutdown save used to persist the suspect store and
+/// rotate the journal over the last good one.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saver_refuses_save_and_append_while_halted() {
+    use risepir_http::HaltKind;
+    use risepir_proto::BlockDelta;
+    use risepir_rpc::journal::journal_path_for;
+
+    let path = tmp("halted-saver.bin");
+    let node = NodeState::new(small_server(), DeltaRing::new(16), true);
+    // Interval 1 ms so the *only* reason `maybe_save` can decline is the halt.
+    let saver = StateSaver::new(
+        path.clone(),
+        codec(),
+        true,
+        Duration::from_millis(1),
+        None,
+        plaintext_bits(),
+        None,
+    );
+    assert_eq!(
+        saver.halt_marker_path(),
+        risepir_rpc::halt::marker_path_for(&path)
+    );
+
+    // Block 1 is saved while healthy: this is the "last good" file.
+    node.apply_block(&update_for(1)).await.unwrap();
+    assert!(matches!(
+        saver.save_now(&node, "before-halt").await.unwrap(),
+        SaveOutcome::Saved { block: 1, .. }
+    ));
+    let good_bytes = std::fs::read(&path).unwrap();
+    let journal_path = journal_path_for(&path);
+    let good_journal = std::fs::read(&journal_path).unwrap();
+
+    // Block 2 is applied, then found suspect.
+    node.apply_block(&update_for(2)).await.unwrap();
+    node.halt(HaltKind::Reconcile, "reconcile MISMATCH at block 2");
+
+    tokio::time::sleep(Duration::from_millis(5)).await; // the interval is long past
+    assert_eq!(
+        saver.maybe_save(&node).await.unwrap(),
+        SaveOutcome::Halted,
+        "the periodic save must refuse"
+    );
+    assert_eq!(
+        saver.save_now(&node, "shutdown").await.unwrap(),
+        SaveOutcome::Halted,
+        "the shutdown save must refuse too"
+    );
+    let delta = BlockDelta {
+        block: 2,
+        per_segment: vec![vec![(0, vec![(0, 1)])], vec![]],
+    };
+    saver.append_delta(&node, &delta, 2).await;
+
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        good_bytes,
+        "the state file must be byte-identical to the pre-halt save"
+    );
+    assert_eq!(
+        std::fs::read(&journal_path).unwrap(),
+        good_journal,
+        "the journal must be byte-identical to the pre-halt one (no rotation, no append)"
+    );
+    assert_eq!(
+        saver.journal_status().await.records_since_save,
+        0,
+        "a refused append must not count as written"
+    );
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&journal_path).unwrap();
+}
+
+/// The same refusal for a *follow-stop* integrity halt (not only reconcile):
+/// the gate is `NodeState::is_halted`, whatever raised it. And a node that is
+/// not halted still saves (the gate is not a blanket no-op).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saver_gate_is_the_node_halt_not_a_reconcile_flag() {
+    use risepir_http::StopKind;
+
+    let path = tmp("halted-saver-kind.bin");
+    let node = NodeState::new(small_server(), DeltaRing::new(16), true);
+    let saver = StateSaver::new(
+        path.clone(),
+        codec(),
+        true,
+        Duration::from_secs(3600),
+        None,
+        plaintext_bits(),
+        None,
+    );
+    node.apply_block(&update_for(1)).await.unwrap();
+
+    // A Dead stop does not halt: the store is consistent, saving continues.
+    node.record_follow_stop(StopKind::Dead, "apply_block(2) failed: table is full");
+    assert!(matches!(
+        saver.save_now(&node, "dead-stop").await.unwrap(),
+        SaveOutcome::Saved { block: 1, .. }
+    ));
+
+    node.record_follow_stop(StopKind::Integrity, "follow task panicked");
+    assert_eq!(
+        saver.save_now(&node, "shutdown").await.unwrap(),
+        SaveOutcome::Halted
+    );
+
+    std::fs::remove_file(&path).unwrap();
+    let _ = std::fs::remove_file(risepir_rpc::journal::journal_path_for(&path));
 }

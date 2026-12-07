@@ -184,6 +184,14 @@ async fn run_mainnet(cfg: MainnetConfig) {
         // plain — those are interactive feedback, not log records.
         logln!("risepir-rpc mainnet: shutdown signal — saving state ...");
         match saver.save_now(&handle.node, "shutdown").await {
+            // ADR-0054: a halted node writes nothing — the state file and
+            // journal stay at what was last saved before the halt, and the
+            // `<state>.halted` marker keeps the next start from resuming
+            // on the suspect store.
+            Ok(risepir_rpc::autosave::SaveOutcome::Halted) => logln!(
+                "risepir-rpc mainnet: integrity halt: state NOT saved (the in-memory state may be \
+                 wrong); exiting"
+            ),
             Ok(_) => logln!("risepir-rpc mainnet: state saved; exiting"),
             Err(e) => logln!("risepir-rpc mainnet: WARNING: state save failed: {e}"),
         }

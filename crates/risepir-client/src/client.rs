@@ -998,6 +998,82 @@ mod tests {
         }
     }
 
+    // ── #57: a rejected block must not corrupt what clients decode ───────
+
+    /// A block whose later change fails after earlier ones reached the
+    /// store is rejected. A client that has ingested every *accepted*
+    /// delta must still decode the prefix keys to their OLD balances —
+    /// the server's cells and the hints every client holds must agree.
+    #[test]
+    fn rejected_block_does_not_corrupt_client_decode() {
+        let geom = geometry::<SimplePirBackend>();
+        let mut srv: RisePirServer<Segmented2aryScheme, SimplePirBackend> =
+            server::<SimplePirBackend>(&geom);
+        let genesis: Vec<(AddressHash, Balance)> = (0..40u64)
+            .map(|i| (addr(i), 10_000u128 + u128::from(i)))
+            .collect();
+        srv.apply_block(&BlockUpdate {
+            block: 1,
+            changes: genesis,
+            credits: vec![],
+        })
+        .unwrap();
+        let mut client: RisePirClient<SimplePirBackend> =
+            RisePirClient::from_setup(srv.setup(), value_codec());
+
+        // update 3, delete 4, insert a new one — then an unencodable balance.
+        let err = srv
+            .apply_block(&BlockUpdate {
+                block: 2,
+                changes: vec![
+                    (addr(3), 99_999u128),
+                    (addr(4), 0u128),
+                    (addr(5_000), 77_777u128),
+                    (addr(6), 1u128 << BALANCE_BITS),
+                ],
+                credits: vec![],
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, risepir_server::ServerError::Encode(_)),
+            "got {err:?}"
+        );
+        assert_eq!(srv.block(), 1);
+
+        for (key, want) in [
+            (addr(3), Lookup::Found(10_003)),
+            (addr(4), Lookup::Found(10_004)),
+            (addr(5_000), Lookup::NotFound),
+            (addr(6), Lookup::Found(10_006)),
+        ] {
+            let (queries, ctx) = client.build_query(&key);
+            let (resp, at_block) = srv.answer(&queries).unwrap();
+            assert_eq!(
+                client.finish(&key, &ctx, resp, at_block).unwrap(),
+                want,
+                "key {key:?} must read back its pre-block value"
+            );
+        }
+
+        // The chain continues: the next accepted block applies cleanly and
+        // the client follows it through the delta stream.
+        let delta = srv
+            .apply_block(&BlockUpdate {
+                block: 2,
+                changes: vec![(addr(3), 123u128)],
+                credits: vec![],
+            })
+            .unwrap();
+        client.ingest_delta(&delta).unwrap();
+        let key = addr(3);
+        let (queries, ctx) = client.build_query(&key);
+        let (resp, at_block) = srv.answer(&queries).unwrap();
+        assert_eq!(
+            client.finish(&key, &ctx, resp, at_block).unwrap(),
+            Lookup::Found(123)
+        );
+    }
+
     // ── 6. checksum_catches_corruption ───────────────────────────────────
 
     #[test]

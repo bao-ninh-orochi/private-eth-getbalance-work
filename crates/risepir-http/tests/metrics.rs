@@ -277,6 +277,42 @@ async fn metrics_body_is_well_formed_prometheus_text() {
     assert!(String::from_utf8(hz_body).unwrap().starts_with("ok 0\n"));
 }
 
+/// ADR-0053: the follow gauges and `risepir_healthy` track what `/healthz`
+/// says, over the real router: a fresh follow node is healthy with its
+/// timestamps rendered, and a recorded stop flips `risepir_follow_alive` and
+/// `risepir_healthy` to 0 while `/healthz` goes 503.
+#[tokio::test]
+async fn follow_gauges_and_healthy_track_healthz() {
+    let state = build_node();
+    let app = NodeState::router(state.clone());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    state.set_follow_configured(true);
+    state.record_follow_poll(now);
+    state.record_follow_apply(now - 5);
+
+    let (_, body, _) = get(&app, "/metrics").await;
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.contains("risepir_follow_configured 1\n"), "{text}");
+    assert!(text.contains("risepir_follow_alive 1\n"));
+    assert!(text.contains(&format!("risepir_follow_last_poll_unix {now}\n")));
+    assert!(text.contains(&format!("risepir_follow_last_apply_unix {}\n", now - 5)));
+    assert!(text.contains("risepir_healthy 1\n"));
+    assert_eq!(get(&app, "/healthz").await.0, StatusCode::OK);
+
+    state.record_follow_stop(risepir_http::StopKind::Dead, "stopped");
+    let (_, body, _) = get(&app, "/metrics").await;
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.contains("risepir_follow_alive 0\n"));
+    assert!(text.contains("risepir_healthy 0\n"));
+    assert_eq!(
+        get(&app, "/healthz").await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
 /// The load-bearing shape check: buckets must be monotonically
 /// non-decreasing, the `+Inf` bucket must be present and equal the
 /// `_count` line, and `_count` must equal the number of `/answer` calls

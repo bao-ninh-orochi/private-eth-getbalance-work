@@ -136,6 +136,9 @@ pub struct DemoHandle {
     pub demo_accounts: Vec<([u8; 20], u128)>,
     /// Whether the browser front end is being served (ADR-0019).
     pub web_served: bool,
+    /// The PIR node, so a caller (the integration tests) can drive its
+    /// state — e.g. raise an integrity halt ([`NodeState::halt`]).
+    pub node: Arc<NodeState>,
 }
 
 /// The fixed list of known demo accounts (module docs explain why these
@@ -308,5 +311,6 @@ pub async fn spawn(cfg: DemoConfig) -> DemoHandle {
         pir_addr,
         demo_accounts,
         web_served,
+        node: node_state,
     }
 }

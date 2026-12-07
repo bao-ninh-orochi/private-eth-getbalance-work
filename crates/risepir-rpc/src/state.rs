@@ -292,7 +292,8 @@ pub(crate) fn fsync_parent_dir(path: &Path) {
 ///    paths via `with_extension` — `.journal` (rotation), `.tmp` (save
 ///    staging), `.lock` (this function) — and `crate::snapshot_audit`
 ///    derives a fourth, `.audit` (the post-bootstrap snapshot audit
-///    sidecar, ADR-0040) — so a `--state` path *already* ending in one of
+///    sidecar, ADR-0040), and `crate::halt` a fifth, `.halted` (the
+///    integrity-halt marker, ADR-0054) — so a `--state` path *already* ending in one of
 ///    those derives a sibling equal to itself: rotation would rename a
 ///    header-only journal **over the state file just saved**, a save
 ///    would stage into its own target, the lock's `File::create` would
@@ -320,9 +321,10 @@ pub fn acquire_state_path(path: &Path) -> Result<File, StateError> {
     // stage *into* its own target, voiding the previous-good-file
     // atomicity), `.lock` (the `File::create` below would truncate the
     // state file), `.audit` (the snapshot-audit sidecar, ADR-0040, would
-    // overwrite the state file with a few lines of text). One check
-    // covers the whole family.
-    for reserved in ["journal", "tmp", "lock", "audit"] {
+    // overwrite the state file with a few lines of text), `.halted` (the
+    // integrity-halt marker, ADR-0054, would overwrite it with a JSON
+    // line). One check covers the whole family.
+    for reserved in ["journal", "tmp", "lock", "audit", "halted"] {
         if path.extension().and_then(|e| e.to_str()) == Some(reserved) {
             return Err(StateError::Io(format!(
                 "--state {} ends in .{reserved}, which this server derives as a sibling file's \
@@ -1269,7 +1271,7 @@ mod tests {
 
     #[test]
     fn acquire_state_path_refuses_sibling_suffixed_paths() {
-        for reserved in ["journal", "tmp", "lock", "audit"] {
+        for reserved in ["journal", "tmp", "lock", "audit", "halted"] {
             let path = std::env::temp_dir().join(format!(
                 "risepir-state-{}-selfclobber.{reserved}",
                 std::process::id()

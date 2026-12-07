@@ -260,8 +260,18 @@ balances that every client-side check accepts — the ingest path is where
 **Present defense — detection with bounded lag:** every `reconcile_every`
 blocks the server diffs a sample of that block's own touched accounts
 against an independent operator (publicnode) at the same explicit height; a
-mismatch is CRITICAL — the server stops following and keeps serving the last
-good block (`risepir-rpc/src/mainnet.rs`). The live feed gate
+mismatch is re-checked once (the reference is fetched again and our store
+re-read, so a transient provider disagreement does not take the service
+down), and a confirmed one is CRITICAL and **fails closed** (ADR-0054): the
+server stops following *and stops answering* — every data route returns
+`503` (`/healthz`, `/mode` and `/metrics` stay up), no state or journal is
+written again, and a persisted `<state>.halted` marker makes a restart refuse
+to resume on the suspect store (exit 78) until an operator re-bootstraps. The
+block that failed the check is already in the store, so "keep serving the last
+good block" was never available: there is no defined good block to roll back
+to (reconcile certifies a few accounts, not a block range, and clients have
+already ingested the deltas), and stopping is what keeps a wrong balance from
+being served (`risepir-rpc/src/mainnet.rs`, `risepir-http/src/node.rs`). The live feed gate
 (`cargo test -p risepir-feed --release -- --ignored`) independently
 cross-validates trace parsing. Assumes feed and reconcile providers do not
 collude; sampled, so a targeted single-account poisoning can win the lottery
@@ -283,10 +293,15 @@ indistinguishable from "checked and exact": both logged nothing and both
 reported success. `GET /healthz` now reports the reconcile check's own health
 (configured or not, last checkpoint, last *successful* checkpoint, running
 totals, consecutive dark checkpoints), a dark checkpoint always logs a
-warning, and a prolonged dark streak escalates to `CRITICAL` without halting
+warning, and a prolonged dark streak escalates to a `DEGRADED` log line
+(and `degraded=` on `/healthz`; ADR-0053 — `CRITICAL` is now reserved for
+what stops following, and a halt turns `/healthz` into a `503`) without halting
 — halting the follow loop because a third party is unreachable would convert
 that party's outage into this deployment's, for zero additional wrong-answer
-prevention. A value mismatch still halts, unconditionally, exactly as above.
+prevention. A value mismatch that survives its re-check still halts,
+unconditionally, exactly as above — and the cost of that is now explicit: an
+availability hit (503 until re-bootstrap, hours at the complete-set scale),
+chosen over serving a store known to disagree with an independent provider.
 
 **Planned strengthening (A3):** an N-provider quorum on each block's effects
 before apply — prevention rather than detection — extends the
@@ -310,6 +325,14 @@ the address and undoes the system. It is an operator audit tool, full stop.
 - **Fail loudly.** `NotFound` / `DecodeFailed` / `FingerprintAmbiguity` /
   `CorruptStoredValue` / strict-partial errors all exist so that no doubt is
   ever resolved by answering a number.
+- **A rejected block changes nothing (ADR-0052).** `apply_block` is
+  all-or-nothing: if any change or credit fails (`TableFull`,
+  `FingerprintAmbiguity`, `CorruptStoredValue`, an unencodable balance),
+  every store write the block already made is undone before the write lock
+  is released, so `/answer`, `/setup` and the next autosave or shutdown save
+  never see cells that the served hints do not describe. A failed block
+  halts the follow loop with the last good state intact; it never leaves a
+  half-applied store behind.
 
 ## 8. Residual risks, plainly
 

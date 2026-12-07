@@ -46,6 +46,19 @@
 //! 64 Ki-cell chunks — the PR #6 constraint). Peak RSS during an autosave
 //! is identical to peak RSS during the existing shutdown save.
 //!
+//! # No writes while halted (ADR-0054)
+//!
+//! Once the node has raised an integrity halt
+//! ([`NodeState::is_halted`]) the state it holds may be wrong, so none of
+//! [`StateSaver::maybe_save`], [`StateSaver::save_now`] (the shutdown save
+//! included) or [`StateSaver::append_delta`] writes anything: the on-disk
+//! base and journal stay at whatever was last saved *before* the halt. The
+//! old comment that "a state that just failed reconciliation is never the
+//! one being persisted" was false for the shutdown save, which wrote the
+//! suspect store, its hints, and rotated the journal over the last good one.
+//! Each refusal is logged once. Whether to *start* from what is on disk is
+//! `crate::halt`'s job (the `<state>.halted` marker).
+//!
 //! # The delta journal (`docs/adr/README.md` ADR-0026)
 //!
 //! Beside the periodic full save, this module also owns the current
@@ -61,7 +74,8 @@
 //! rather than trusting a journal that might predate the base it sits
 //! beside.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use risepir_http::NodeState;
@@ -93,6 +107,12 @@ pub struct StateSaver {
     /// a fresh base), so it lives here rather than being re-threaded
     /// through every [`Self::append_delta`] / rotation call.
     plaintext_bits: u32,
+    /// `<path>`'s halt marker ([`crate::halt::marker_path_for`]) — derived
+    /// once, handed to [`crate::halt::persist_halt`] by the follow loop.
+    halt_marker_path: PathBuf,
+    /// Whether the "refusing to write: halted" line has been logged — once
+    /// per process, not once per refused call.
+    halt_logged: AtomicBool,
     inner: tokio::sync::Mutex<SaverInner>,
 }
 
@@ -167,6 +187,10 @@ pub enum SaveOutcome {
     },
     /// The interval has not elapsed yet (or autosave is disabled).
     NotDue,
+    /// The node has raised an integrity halt ([`NodeState::is_halted`]):
+    /// nothing was written, and nothing will be for the rest of this
+    /// process (ADR-0054).
+    Halted,
     /// Another save is currently running ([`StateSaver::maybe_save`]
     /// never waits — the next loop iteration will try again).
     Busy,
@@ -210,9 +234,12 @@ impl StateSaver {
         initial_journal: Option<JournalWriter>,
     ) -> Self {
         let journal_path = journal::journal_path_for(&path);
+        let halt_marker_path = crate::halt::marker_path_for(&path);
         Self {
             path,
             journal_path,
+            halt_marker_path,
+            halt_logged: AtomicBool::new(false),
             codec,
             complete,
             interval,
@@ -234,6 +261,28 @@ impl StateSaver {
                 journal_records_since_save: 0,
             }),
         }
+    }
+
+    /// Where this saver's integrity-halt marker lives (`<state>.halted`).
+    pub fn halt_marker_path(&self) -> &Path {
+        &self.halt_marker_path
+    }
+
+    /// `true` (and logs once) iff `node` has raised an integrity halt — the
+    /// gate every writer below checks first.
+    fn refuse_while_halted(&self, node: &NodeState, what: &str) -> bool {
+        if !node.is_halted() {
+            return false;
+        }
+        if !self.halt_logged.swap(true, Ordering::Relaxed) {
+            logln!(
+                "risepir-rpc mainnet: integrity halt: refusing to write {} ({what}) — the state held \
+                 in memory may be wrong; the on-disk state file and journal stay at what was last \
+                 saved before the halt (ADR-0054)",
+                self.path.display()
+            );
+        }
+        true
     }
 
     /// The configured interval (zero = periodic saves disabled).
@@ -270,7 +319,12 @@ impl StateSaver {
     /// serving is entirely unaffected; durability degrades to whatever
     /// `--save-interval` the operator configured, never to a wrong
     /// answer.
-    pub async fn append_delta(&self, delta: &BlockDelta, num_items_after: u64) {
+    ///
+    /// A no-op once `node` has raised an integrity halt (module docs).
+    pub async fn append_delta(&self, node: &NodeState, delta: &BlockDelta, num_items_after: u64) {
+        if self.refuse_while_halted(node, "journal append") {
+            return;
+        }
         let mut guard = self.inner.lock().await;
         if guard.journal_broken {
             return;
@@ -328,6 +382,9 @@ impl StateSaver {
     /// expected to keep following regardless (a failed save costs
     /// restart speed, never correctness — the next interval retries).
     pub async fn maybe_save(&self, node: &NodeState) -> Result<SaveOutcome, StateError> {
+        if self.refuse_while_halted(node, "autosave") {
+            return Ok(SaveOutcome::Halted);
+        }
         if self.interval.is_zero() {
             return Ok(SaveOutcome::NotDue);
         }
@@ -352,7 +409,15 @@ impl StateSaver {
         node: &NodeState,
         reason: &str,
     ) -> Result<SaveOutcome, StateError> {
+        if self.refuse_while_halted(node, reason) {
+            return Ok(SaveOutcome::Halted);
+        }
         let mut guard = self.inner.lock().await;
+        // Re-checked under the lock: a save queued behind another one must
+        // not write because the halt landed while it waited.
+        if self.refuse_while_halted(node, reason) {
+            return Ok(SaveOutcome::Halted);
+        }
         self.save_with(&mut guard, node, true, reason).await
     }
 

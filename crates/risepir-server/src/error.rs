@@ -11,12 +11,12 @@ use risepir_proto::ValueError;
 /// all under `docs/plan.md`'s "never return a wrong answer" invariant — a
 /// plausible-looking wrong balance.
 ///
-/// The two variants that can leave [`crate::RisePirServer`] mid-block
-/// (`BalanceOverflow`/`InvalidWidth` via [`Self::Encode`], and
-/// [`Self::TableFull`]) do **not** imply the whole call was a no-op — see
-/// [`crate::RisePirServer::apply_block`]'s documentation for exactly what
-/// store/hint state results and what recovery looks like. This crate
-/// never claims transactional atomicity it does not implement.
+/// An `Err` from [`crate::RisePirServer::apply_block`] — including the ones
+/// that fire partway through a block (`BalanceOverflow`/`InvalidWidth` via
+/// [`Self::Encode`], [`Self::TableFull`], [`Self::FingerprintAmbiguity`],
+/// [`Self::CorruptStoredValue`]) — means the whole call was a no-op: the
+/// block is all-or-nothing (ADR-0052), and a rejected block leaves the
+/// store, hints and block counter exactly as they were.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerError {
     /// A balance failed to encode via [`risepir_proto::ValueCodec::encode`]:

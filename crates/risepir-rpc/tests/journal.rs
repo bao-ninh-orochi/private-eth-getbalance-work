@@ -9,6 +9,7 @@
 //! length) must all *stop and use the good prefix*, never error the whole
 //! load or skip past the bad point.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use ikpir_common::backend::simple::SimpleParams;
@@ -187,6 +188,96 @@ async fn journal_replay_matches_live_apply() {
 
     std::fs::remove_file(&base_path).unwrap();
     std::fs::remove_file(&journal_path).unwrap();
+}
+
+/// #57: a rejected block is rolled back through raw slot writes that never
+/// touch the store's own item counter, so `num_items()` has to be corrected
+/// by the server. It is persisted in the state file and in every journal
+/// record, so it must be *exact* through a save and through a journal
+/// replay — checked here against an independently maintained model of the
+/// account set, with poisoned blocks (insert + delete + update, then an
+/// unencodable balance) interleaved between the good ones.
+#[tokio::test]
+async fn rejected_block_keeps_num_items_exact_through_save_and_replay() {
+    const N: u64 = 12;
+    let base_path = tmp("rejected-base.bin");
+    let saved_path = tmp("rejected-saved.bin");
+    let server = small_server();
+    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+
+    let node = NodeState::new(server, DeltaRing::new(64), true);
+    let plaintext_bits = node.with_server(|s| s.params().plaintext_bits).await;
+    let journal_path = journal_path_for(&base_path);
+    let mut writer =
+        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits).unwrap();
+
+    let mut model: HashMap<[u8; 32], u128> = HashMap::new();
+    let mut rejected = 0;
+    for b in 1..=N {
+        let good = update_for(b);
+        if b >= 2 && b % 2 == 0 {
+            // Poison: the real changes (inserts/updates/the b==7-style
+            // delete), a fresh insert, a delete of a live account, then an
+            // unencodable balance.
+            let mut bad = good.clone();
+            bad.changes.push((keccak256(&[0xAA; 20]), 5_000u128));
+            bad.changes.push((keccak256(&DELETE_TARGET), 0u128));
+            bad.changes.push((keccak256(&[0xBB; 20]), 1u128 << 96));
+            let before = node
+                .with_server(|s| (s.num_items(), s.cells().to_vec()))
+                .await;
+            node.apply_block(&bad).await.unwrap_err();
+            let after = node
+                .with_server(|s| (s.num_items(), s.cells().to_vec()))
+                .await;
+            assert_eq!(
+                before.0, after.0,
+                "block {b}: num_items must survive the undo"
+            );
+            assert!(
+                before.1 == after.1,
+                "block {b}: cells must survive the undo"
+            );
+            rejected += 1;
+        }
+        let (delta, _) = node.apply_block(&good).await.unwrap();
+        for (k, v) in &good.changes {
+            if *v == 0 {
+                model.remove(k);
+            } else {
+                model.insert(*k, *v);
+            }
+        }
+        for (k, v) in &good.credits {
+            *model.entry(*k).or_default() += v;
+        }
+        let n_items = node.with_server(|s| s.num_items()).await;
+        assert_eq!(
+            n_items,
+            model.len() as u64,
+            "block {b}: live num_items vs model"
+        );
+        writer.append(&delta, n_items).unwrap();
+    }
+    drop(writer);
+    assert!(rejected >= 5, "the test must actually exercise rejection");
+
+    // Save path: the live (rolled-back-and-continued) server's num_items.
+    node.with_server(|s| state::save(s, &codec(), true, &saved_path).unwrap())
+        .await;
+    let reloaded = state::load(&saved_path, SimpleConfig::with_lwe_dim(256), &codec()).unwrap();
+    assert_eq!(reloaded.server.num_items(), model.len() as u64);
+
+    // Journal path: replay onto the genesis base.
+    let restored =
+        state::load_with_journal_restore(&base_path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
+            .unwrap();
+    assert_eq!(restored.replayed, N);
+    assert_eq!(restored.loaded.server.num_items(), model.len() as u64);
+
+    for p in [&base_path, &saved_path, &journal_path] {
+        std::fs::remove_file(p).unwrap();
+    }
 }
 
 /// **The recovery drill** — the in-process analogue of the live drill run

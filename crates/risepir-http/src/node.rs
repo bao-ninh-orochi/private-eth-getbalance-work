@@ -131,10 +131,15 @@ pub struct ReconcileHealth {
     /// one completed comparison resets it to `0`. See
     /// [`NodeState::record_reconcile_checkpoint`].
     pub consecutive_dark: u64,
-    /// Whether a value mismatch has permanently halted the follow loop.
-    /// Serving continues at the last good block regardless (never-wrong-
-    /// answer, not never-stale) — this field only reports that the
-    /// integrity backstop is the reason nothing new is being applied.
+    /// Whether a reconcile mismatch (or a verified-read error during
+    /// reconcile) has halted this deployment. Set by [`NodeState::halt`]
+    /// with [`HaltKind::Reconcile`] — the one source of truth for a halt —
+    /// and it means more than "nothing new is applied": the already-applied
+    /// block may be wrong, so since ADR-0054 the data routes answer `503`
+    /// ([`NodeState::is_halted`]) rather than serve it. Narrower than
+    /// [`NodeState::is_halted`], which also covers the non-reconcile
+    /// integrity stops; this flag stays `reconcile_halted` on `/healthz`
+    /// and `risepir_reconcile_halted` on `/metrics`.
     pub halted: bool,
     /// Total checkpoints that were **deferred** (ADR-0036 §3) — skipped
     /// fetching entirely because the block being applied was more than
@@ -166,6 +171,141 @@ pub struct ReconcileHealth {
     /// §4) — a gauge, not a counter: it grows as blind checkpoints queue
     /// candidates and shrinks as later checkpoints drain them.
     pub reservoir_len: u64,
+}
+
+/// How long, in seconds, the follow loop may go without applying a block
+/// while the head is behind `finalized` — or, once caught up, without a
+/// successful `finalized` poll — before `GET /healthz` reports `503`
+/// (ADR-0053). 900 s is comfortably above the 2-3 minute state saves the
+/// follow loop runs inline (`docs/deploy.md`), so a save never trips it, and
+/// far above the ~12 s block cadence, so a healthy loop never gets near it.
+/// Deliberately *not* a lag measure: a legitimate catch-up (hours behind
+/// `finalized`, applying a block per second or so) keeps refreshing the
+/// apply timestamp and must never page.
+pub const FOLLOW_STALL_SECS: u64 = 900;
+
+/// Consecutive reconcile dark/deferred checkpoints at which the reconcile
+/// backstop is reported as degraded (`GET /healthz`'s `degraded=` line) and
+/// at which the follow loop logs its escalation (`risepir-rpc`'s
+/// `DARK_ESCALATION_THRESHOLD` is this constant) — one number, so the log
+/// line and the health line can never disagree about when the streak became
+/// worth an operator's attention.
+pub const DARK_ESCALATION_THRESHOLD: u64 = 20;
+
+/// Longest `follow_exit_reason` `GET /healthz` echoes, in characters.
+const MAX_EXIT_REASON_CHARS: usize = 300;
+
+/// Why the follow loop stopped, as far as the store's consistency goes
+/// (ADR-0053). The distinction decides how loud the stop must be: a `Dead`
+/// loop leaves a store that is consistent at its head (stale, never wrong);
+/// an `Integrity` stop means state the loop already applied may be wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopKind {
+    /// Already-applied state may be wrong: a reconcile mismatch, a
+    /// verified-read error in the loop, a corrupt stored value, a block
+    /// number inconsistency in the prefetcher, or a panicked follow task
+    /// (the store's state is then unknown). Recovery is a re-bootstrap.
+    Integrity,
+    /// The store is known to be consistent at its head, but nothing more
+    /// will be applied: any `apply_block` error (the apply is
+    /// all-or-nothing, so it left the store untouched), or a feed that can
+    /// no longer be followed. The deployment keeps answering, stale.
+    Dead,
+}
+
+impl StopKind {
+    /// The `follow_exit_kind=` value `GET /healthz` reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Integrity => "integrity",
+            Self::Dead => "dead",
+        }
+    }
+}
+
+/// Which check raised an integrity halt ([`NodeState::halt`], ADR-0054).
+/// A fixed, closed set — the token is public (it is in the `503` body of
+/// every refused data route), so it is never free text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HaltKind {
+    /// The cross-provider reconcile check disagreed with the store, or a
+    /// verified read inside it failed.
+    Reconcile,
+    /// Any other integrity stop ([`StopKind::Integrity`]): a corrupt stored
+    /// value, a prefetch block-number inconsistency, a verified-read error
+    /// while filtering credits or corrections, or a panicked follow task.
+    Integrity,
+}
+
+impl HaltKind {
+    /// The token in the `503` body and in the persisted halt marker.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reconcile => "reconcile",
+            Self::Integrity => "integrity",
+        }
+    }
+}
+
+/// What an integrity halt recorded ([`NodeState::halt`]): why, at which
+/// head block, and when. The first halt wins; this is what the `503` body,
+/// `GET /healthz` and the persisted `<state>.halted` marker report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HaltInfo {
+    /// Which check raised the halt.
+    pub kind: HaltKind,
+    /// The specific cause, collapsed to one line and capped (it can echo a
+    /// provider's or a store's error text). Operator-facing only: it is in
+    /// the marker and `/healthz`, never in a data route's `503` body.
+    pub reason: String,
+    /// The applied head block when the halt was raised.
+    pub block: u64,
+    /// Unix seconds when the halt was raised.
+    pub unix: u64,
+}
+
+/// The follow loop's liveness record (ADR-0053) — everything `GET /healthz`
+/// and `GET /metrics` need to tell "following" from "stopped" or "wedged".
+/// All timestamps are unix seconds, `0` = never recorded this process.
+#[derive(Debug)]
+struct FollowHealth {
+    /// Whether this deployment runs a follow loop at all (`mainnet`; never
+    /// mock/demo). Set once at startup, before serving begins — the same
+    /// shape as [`ReconcileHealth::configured`].
+    configured: std::sync::atomic::AtomicBool,
+    /// `true` from [`NodeState::set_follow_configured`] until the loop is
+    /// recorded as stopped.
+    alive: std::sync::atomic::AtomicBool,
+    /// Top of every loop iteration, retries included.
+    last_tick_unix: AtomicU64,
+    /// After every successful block apply.
+    last_apply_unix: AtomicU64,
+    /// After every successful `finalized` poll.
+    last_poll_unix: AtomicU64,
+    /// Process start, the baseline for the two staleness checks until the
+    /// first apply/poll lands, so a fresh process is not born unhealthy.
+    started_unix: u64,
+    /// Why and how the loop stopped; the first recorded stop wins.
+    exit: Mutex<Option<(StopKind, String)>>,
+}
+
+/// What `GET /healthz` concluded ([`NodeState::health_verdict`]): the reason
+/// names behind a `503` (`unhealthy`) and behind a `200` that an operator
+/// should still look at (`degraded`). Both are fixed `&'static str` tokens,
+/// never free text, so they are safe in a first line and a metric.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HealthVerdict {
+    /// Reasons the deployment is unhealthy; empty = `200`.
+    pub unhealthy: Vec<&'static str>,
+    /// Reasons to look, without failing the probe.
+    pub degraded: Vec<&'static str>,
+}
+
+impl HealthVerdict {
+    /// `true` iff `GET /healthz` returns `200`.
+    pub fn healthy(&self) -> bool {
+        self.unhealthy.is_empty()
+    }
 }
 
 fn unix_now() -> u64 {
@@ -407,6 +547,28 @@ pub struct NodeState {
     /// request, so it must not require locking anything the request path
     /// doesn't already need.
     answer_timing_header: std::sync::atomic::AtomicBool,
+
+    /// The follow loop's liveness record (ADR-0053): heartbeat timestamps
+    /// the loop publishes, plus why it stopped if it did. Drives
+    /// `GET /healthz`'s status code and `GET /metrics`' `risepir_follow_*`
+    /// / `risepir_healthy` gauges.
+    follow: FollowHealth,
+
+    /// The integrity-halt fast path (ADR-0054): checked first thing in
+    /// every data route, so a halted deployment stops answering with one
+    /// atomic load and no lock. Set only by [`Self::halt`], after
+    /// `halt_info` is filled in, and never cleared — recovery is a
+    /// re-bootstrap, i.e. a new process.
+    halted: std::sync::atomic::AtomicBool,
+    /// The recorded halt; the first one wins ([`Self::halt`]). A `std`
+    /// mutex for the same reason as `reconcile`: a few field accesses, no
+    /// `.await` inside.
+    halt_info: Mutex<Option<HaltInfo>>,
+    /// The applied head block, mirrored out of `inner` at construction and
+    /// after every successful apply, so [`Self::halt`] (synchronous,
+    /// callable from anywhere) can record a block without taking the async
+    /// lock. Informational only — never read to make a serving decision.
+    head_block: AtomicU64,
 }
 
 /// Everything [`NodeState::apply_block_reporting`] learns about one
@@ -447,6 +609,7 @@ impl NodeState {
         // One-time cost, paid once at startup — see the field's docs.
         let backend_params = server.setup().backend_params;
         let epoch = wire::lineage_epoch(&backend_params);
+        let head_block = AtomicU64::new(server.block());
         Self {
             inner: RwLock::new(Inner {
                 server,
@@ -466,6 +629,18 @@ impl NodeState {
             finalized: AtomicU64::new(0),
             save_state: Mutex::new(crate::metrics::SaveState::new()),
             answer_timing_header: std::sync::atomic::AtomicBool::new(false),
+            follow: FollowHealth {
+                configured: std::sync::atomic::AtomicBool::new(false),
+                alive: std::sync::atomic::AtomicBool::new(false),
+                last_tick_unix: AtomicU64::new(0),
+                last_apply_unix: AtomicU64::new(0),
+                last_poll_unix: AtomicU64::new(0),
+                started_unix: unix_now(),
+                exit: Mutex::new(None),
+            },
+            halted: std::sync::atomic::AtomicBool::new(false),
+            halt_info: Mutex::new(None),
+            head_block,
         }
     }
 
@@ -595,12 +770,60 @@ impl NodeState {
         self.reconcile_lock().reservoir_len = len;
     }
 
-    /// Record that a value mismatch (or a verified-read error) has
-    /// permanently halted the follow loop. Surfaced via `/healthz`
-    /// (`reconcile_halted=1`) even though the PIR server keeps serving its
-    /// last good block — never-wrong-answer, not never-stale.
-    pub fn mark_reconcile_halted(&self) {
-        self.reconcile_lock().halted = true;
+    /// Raises the integrity halt (ADR-0054): from here on every data route
+    /// answers `503` ([`Self::is_halted`]), because state the follow loop
+    /// already applied may be wrong — a reconcile mismatch, a corrupt
+    /// stored value, an unknowable store after a panic. The single source
+    /// of truth: [`Self::record_follow_stop`] with
+    /// [`StopKind::Integrity`] ends here too, and a
+    /// [`HaltKind::Reconcile`] halt additionally sets
+    /// [`ReconcileHealth::halted`] for the `risepir_reconcile_halted`
+    /// gauge.
+    ///
+    /// Idempotent, first wins: returns `true` iff this call raised the
+    /// halt, `false` if one was already recorded (its kind, reason and
+    /// block are kept — a later report can never overwrite the specific
+    /// cause). The block recorded is the head as of the last applied block.
+    /// This crate holds no state path, so persisting the halt
+    /// (`<state>.halted`) is the caller's job, from [`Self::halt_info`].
+    pub fn halt(&self, kind: HaltKind, reason: &str) -> bool {
+        let first = {
+            let mut info = self.halt_info.lock().unwrap_or_else(|e| e.into_inner());
+            if info.is_some() {
+                false
+            } else {
+                *info = Some(HaltInfo {
+                    kind,
+                    reason: one_line(reason),
+                    block: self.head_block.load(Ordering::Relaxed),
+                    unix: unix_now(),
+                });
+                true
+            }
+        };
+        if kind == HaltKind::Reconcile {
+            // Independent of who got there first: this gauge reports that
+            // the reconcile check itself failed.
+            self.reconcile_lock().halted = true;
+        }
+        // After the info is in place, so a handler that sees the flag can
+        // always read what it says.
+        self.halted.store(true, Ordering::Release);
+        first
+    }
+
+    /// Whether an integrity halt has been raised ([`Self::halt`]) — the
+    /// check every data route makes before touching the store.
+    pub fn is_halted(&self) -> bool {
+        self.halted.load(Ordering::Acquire)
+    }
+
+    /// The recorded integrity halt, if any.
+    pub fn halt_info(&self) -> Option<HaltInfo> {
+        self.halt_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Snapshot of the current reconciliation health — what `GET /healthz`
@@ -642,6 +865,145 @@ impl NodeState {
     /// The most recent value [`Self::set_finalized`] recorded.
     fn finalized(&self) -> u64 {
         self.finalized.load(Ordering::Relaxed)
+    }
+
+    // ─── ADR-0053: follow-loop liveness ────────────────────────────────
+    //
+    // Timestamps are passed in by the caller (the follow loop's own clock
+    // reading, as `record_save_outcome` does), so tests can pin them.
+
+    /// Declares that this deployment runs a follow loop, and that it is
+    /// alive as of now — called once at startup, before serving begins and
+    /// just before the loop is spawned (mirroring
+    /// [`Self::set_reconcile_configured`]). Mock/demo never call it, which
+    /// is what makes `GET /healthz` skip every follow check for them.
+    pub fn set_follow_configured(&self, configured: bool) {
+        self.follow.configured.store(configured, Ordering::Relaxed);
+        self.follow.alive.store(configured, Ordering::Relaxed);
+    }
+
+    /// The follow loop is at the top of an iteration (retries included).
+    pub fn record_follow_tick(&self, unix_now: u64) {
+        self.follow
+            .last_tick_unix
+            .store(unix_now, Ordering::Relaxed);
+    }
+
+    /// The follow loop just applied a block.
+    pub fn record_follow_apply(&self, unix_now: u64) {
+        self.follow
+            .last_apply_unix
+            .store(unix_now, Ordering::Relaxed);
+    }
+
+    /// The follow loop just completed a successful `finalized` poll.
+    pub fn record_follow_poll(&self, unix_now: u64) {
+        self.follow
+            .last_poll_unix
+            .store(unix_now, Ordering::Relaxed);
+    }
+
+    /// Records that the follow loop has stopped, why, and what that means
+    /// for the store ([`StopKind`]); clears `follow_alive`. The first stop
+    /// recorded wins, so a later report (the supervisor noticing the task
+    /// ended) can never overwrite the loop's own, more specific reason.
+    ///
+    /// A [`StopKind::Integrity`] stop also raises the integrity halt
+    /// ([`Self::halt`], [`HaltKind::Integrity`]): the already-applied state
+    /// may be wrong, so the data routes stop answering. A
+    /// [`StopKind::Dead`] stop does not — the store is consistent at its
+    /// head, merely stale, and keeps answering (`/healthz` still goes
+    /// `503`).
+    pub fn record_follow_stop(&self, kind: StopKind, reason: &str) {
+        let mut exit = self.follow.exit.lock().unwrap_or_else(|e| e.into_inner());
+        if exit.is_none() {
+            *exit = Some((kind, reason.to_string()));
+        }
+        drop(exit);
+        self.follow.alive.store(false, Ordering::Relaxed);
+        if kind == StopKind::Integrity {
+            self.halt(HaltKind::Integrity, reason);
+        }
+    }
+
+    /// The recorded follow stop, if any.
+    pub fn follow_exit(&self) -> Option<(StopKind, String)> {
+        self.follow
+            .exit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// `GET /healthz`'s verdict at wall-clock `now` (unix seconds) for a
+    /// server whose applied head is `head` (ADR-0053). Pure apart from
+    /// reading this state, so a test can pin every input.
+    ///
+    /// Unhealthy (`503`): an integrity halt (`reconcile_halted` for a
+    /// reconcile mismatch, `integrity_halted` for any other); a recorded follow stop
+    /// of either kind; a configured follow loop that is not alive; a
+    /// configured loop that is behind `finalized` and has applied nothing
+    /// for [`FOLLOW_STALL_SECS`]; a configured loop that has caught up to
+    /// the last `finalized` it saw and has not completed a poll for
+    /// [`FOLLOW_STALL_SECS`]. The poll check is judged only when caught up
+    /// because a catch-up replay applies blocks for hours without polling
+    /// again — there the apply check is the one that speaks. Both checks
+    /// measure from process start until the first apply/poll lands.
+    ///
+    /// Degraded (still `200`): a reconcile dark/deferred streak at
+    /// [`DARK_ESCALATION_THRESHOLD`], a broken journal, a follow
+    /// deployment with reconcile switched off. Follow checks are skipped
+    /// wholesale when no loop is configured (mock/demo).
+    pub fn health_verdict(&self, now: u64, head: u64) -> HealthVerdict {
+        let mut v = HealthVerdict::default();
+        let rh = self.reconcile_health();
+        if rh.halted {
+            v.unhealthy.push("reconcile_halted");
+        } else if self.is_halted() {
+            v.unhealthy.push("integrity_halted");
+        }
+        let configured = self.follow.configured.load(Ordering::Relaxed);
+        if let Some((kind, _)) = self.follow_exit() {
+            v.unhealthy.push(match kind {
+                StopKind::Integrity => "follow_stopped_integrity",
+                StopKind::Dead => "follow_stopped_dead",
+            });
+        }
+        if configured {
+            let finalized = self.finalized();
+            let since = |t: u64| {
+                let base = if t == 0 { self.follow.started_unix } else { t };
+                now.saturating_sub(base)
+            };
+            if !self.follow.alive.load(Ordering::Relaxed) {
+                v.unhealthy.push("follow_not_alive");
+            }
+            if head < finalized {
+                if since(self.follow.last_apply_unix.load(Ordering::Relaxed)) > FOLLOW_STALL_SECS {
+                    v.unhealthy.push("apply_stalled");
+                }
+            } else if since(self.follow.last_poll_unix.load(Ordering::Relaxed)) > FOLLOW_STALL_SECS
+            {
+                v.unhealthy.push("finalized_poll_stale");
+            }
+            if !rh.configured {
+                v.degraded.push("reconcile_not_configured");
+            }
+        }
+        if rh.consecutive_dark >= DARK_ESCALATION_THRESHOLD {
+            // A streak made only of deferrals is catch-up lag, not a
+            // provider problem — the same split the follow loop's log makes.
+            v.degraded
+                .push(if rh.consecutive_deferred >= rh.consecutive_dark {
+                    "reconcile_catchup"
+                } else {
+                    "reconcile_dark"
+                });
+        }
+        if self.save_lock().journal_broken {
+            v.degraded.push("journal_broken");
+        }
+        v
     }
 
     /// Turns the `POST /answer` `x-risepir-answer-*-ns` timing headers on
@@ -847,6 +1209,14 @@ impl NodeState {
             setup_bytes: self.cached_setup_bytes().await,
             setup_regenerations: self.setup_generation() as u64,
             reconcile: self.reconcile_health(),
+            integrity_halted: self.is_halted(),
+            follow: crate::metrics::FollowSnapshot {
+                configured: self.follow.configured.load(Ordering::Relaxed),
+                alive: self.follow.alive.load(Ordering::Relaxed),
+                last_apply_unix: self.follow.last_apply_unix.load(Ordering::Relaxed),
+                last_poll_unix: self.follow.last_poll_unix.load(Ordering::Relaxed),
+                healthy: self.health_verdict(unix_now(), head_block).healthy(),
+            },
             save: *self.save_lock(),
             requests: counters.requests,
             request_errors: counters.request_errors,
@@ -1005,6 +1375,8 @@ impl NodeState {
         let t0 = Instant::now();
         let (delta, report) = inner.server.apply_block_reporting(update)?;
         let apply_duration = t0.elapsed();
+        self.head_block
+            .store(inner.server.block(), Ordering::Relaxed);
 
         inner.ring.push(delta.clone());
         inner.per_block.insert(delta.block, delta.clone());
@@ -1307,6 +1679,9 @@ async fn answer(
     // receiving the request body into `body` — the start of
     // `x-risepir-answer-handler-ns` below.
     let handler_t0 = Instant::now();
+    if let Some(refusal) = halted_refusal(&state) {
+        return refusal;
+    }
     let timing_enabled = state.answer_timing_header();
 
     if let Some(refusal) = epoch_gate(&state, raw.as_deref()) {
@@ -1397,6 +1772,9 @@ async fn delta_by_block(
     Path(block): Path<u64>,
     RawQuery(raw): RawQuery,
 ) -> Response {
+    if let Some(refusal) = halted_refusal(&state) {
+        return refusal;
+    }
     if parse_epoch_param(raw.as_deref()) != Some(state.epoch.as_str()) {
         return classed(
             StatusCode::NOT_FOUND,
@@ -1435,6 +1813,9 @@ async fn delta_by_block(
 /// resync from `/setup`. Unparseable query params are rejected with
 /// `400`, never treated as `0`/silently ignored. Read lock only.
 async fn sync(State(state): State<Arc<NodeState>>, RawQuery(raw): RawQuery) -> Response {
+    if let Some(refusal) = halted_refusal(&state) {
+        return refusal;
+    }
     if let Some(refusal) = epoch_gate(&state, raw.as_deref()) {
         return refusal;
     }
@@ -1538,6 +1919,9 @@ async fn sync(State(state): State<Arc<NodeState>>, RawQuery(raw): RawQuery) -> R
 /// is method-specific, and a test pins that a `HEAD` gets the right status
 /// and headers with (as always for `HEAD`) no body.
 async fn setup(State(state): State<Arc<NodeState>>, headers: HeaderMap) -> Response {
+    if let Some(refusal) = halted_refusal(&state) {
+        return refusal;
+    }
     let (bytes, block) = state.setup_bytes().await;
     let etag = format!("\"setup-{}-{block}\"", state.epoch);
     // Epoch is 16 lowercase-hex chars and `block` plain ASCII decimal
@@ -1642,6 +2026,9 @@ async fn setup(State(state): State<Arc<NodeState>>, headers: HeaderMap) -> Respo
 /// re-bootstrap; here, the same atomicity argument applies to `/head`
 /// instead of `/setup`, and for the same reason). Read lock only.
 async fn head(State(state): State<Arc<NodeState>>) -> Response {
+    if let Some(refusal) = halted_refusal(&state) {
+        return refusal;
+    }
     let inner = state.inner.read().await;
     let h = inner.server.block();
     drop(inner);
@@ -1676,6 +2063,9 @@ async fn mode(State(state): State<Arc<NodeState>>) -> Response {
 /// query: see [`NodeState`]'s `recent` field for why serving it does not
 /// weaken the PIR property.
 async fn recent(State(state): State<Arc<NodeState>>) -> Response {
+    if let Some(refusal) = halted_refusal(&state) {
+        return refusal;
+    }
     let recent = state.recent.read().await;
     let mut body = Vec::with_capacity(4 + recent.len() * 20);
     body.extend_from_slice(&(recent.len() as u32).to_le_bytes());
@@ -1690,8 +2080,20 @@ async fn recent(State(state): State<Arc<NodeState>>) -> Response {
 }
 
 /// `GET /healthz`: liveness + readiness, plus the reconcile check's own
-/// health (ADR-0027) and the post-bootstrap snapshot audit's one-line
-/// summary (ADR-0040), as plain text — `200` with one value/line per line:
+/// health (ADR-0027), the post-bootstrap snapshot audit's one-line summary
+/// (ADR-0040) and the follow loop's liveness (ADR-0053), as plain text with
+/// one value/line per line. A tri-state verdict:
+///
+/// - **`200`, first line `ok <head-block>`** — healthy. A `degraded=` line
+///   may still name something worth a look (a long reconcile dark streak, a
+///   broken journal, reconcile switched off on a follow deployment).
+/// - **`503`, first line `unhealthy <reason>[,<reason>…] <head-block>`** —
+///   an integrity halt is raised (`reconcile_halted` / `integrity_halted`;
+///   the data routes are answering `503` too, ADR-0054), the follow loop has stopped (either
+///   [`StopKind`]), is not alive, has applied nothing for
+///   [`FOLLOW_STALL_SECS`] while behind `finalized`, or (caught up) has not
+///   polled `finalized` for that long, or the request timed out behind a
+///   stuck writer. See [`NodeState::health_verdict`].
 ///
 /// ```text
 /// ok <head-block>
@@ -1708,14 +2110,27 @@ async fn recent(State(state): State<Arc<NodeState>>) -> Response {
 /// reconcile_reservoir_checks_total=<u64>
 /// reconcile_reservoir_len=<u64>
 /// snapshot_audit=<"unknown" | "checked=.. disagreed=.. block=.. rate=.. ci=[..,..]">
+/// follow_configured=<0|1>
+/// follow_alive=<0|1>
+/// follow_last_tick_unix=<u64>
+/// follow_last_poll_unix=<u64>
+/// follow_last_apply_unix=<u64>
+/// follow_exit_kind=<none|integrity|dead>
+/// follow_exit_reason=<none|text>
+/// degraded=<none|reason[,reason…]>
+/// integrity_halted=<0|1>
+/// integrity_halt_kind=<none|reconcile|integrity>
+/// integrity_halt_block=<u64>
+/// integrity_halt_unix=<u64>
+/// integrity_halt_reason=<none|text>
 /// ```
 ///
-/// e.g. `ok 19123456` followed by twelve `reconcile_*=…` lines and one
-/// `snapshot_audit=…` line. The three `deferred_total`/
-/// `reservoir_checks_total`/`reservoir_len` lines are an ADR-0036 addition
-/// and `snapshot_audit` an ADR-0040 one, both appended after
-/// `reconcile_halted` — every existing line above them is unchanged, in the
-/// same order.
+/// The `reconcile_*` and `snapshot_audit` lines are ADR-0027/0036/0040
+/// additions and unchanged; the six `follow_*` lines and `degraded` are
+/// ADR-0053's, appended after them; the five `integrity_halt*` lines are
+/// ADR-0054's, appended after those (the halt's reason is operator-facing
+/// text and lives only here and in the `<state>.halted` marker, never in a
+/// data route's `503` body).
 ///
 /// `snapshot_audit`'s *value* packs several numbers into itself rather than
 /// getting one line per number: this crate does not know (and should not
@@ -1726,33 +2141,51 @@ async fn recent(State(state): State<Arc<NodeState>>) -> Response {
 ///
 /// # Compatibility guarantee
 ///
-/// The **first line is, byte for byte, exactly what it always was:
-/// `ok <head-block>` and nothing else on that line.** Any existing monitor
-/// that checks a status-line prefix or reads only the first line keeps
-/// working unmodified. Every `reconcile_*` line is a pure addition below
-/// it, one `key=value` pair per line, in the fixed order above. A field is
-/// always present, never omitted — a deployment that does not reconcile at
-/// all (mock/demo, or `mainnet --reconcile-every 0`) still emits every
-/// line, with `reconcile_configured=0`: an *absent* field would read as
-/// "healthy" to a monitor that does not know better, which is precisely
-/// the blind spot this endpoint exists to close. This stays plain text
-/// (not JSON) deliberately — `/healthz` was already this crate's one
-/// text-format exception to the binary-everywhere-else rule (`docs/plan.md`
-/// ADR-0006), and a handful of counters does not earn a second format.
+/// For a healthy deployment the **first line is, byte for byte, exactly what
+/// it always was: `ok <head-block>` and nothing else on that line**, and
+/// every existing line keeps its place. Any monitor that reads only the
+/// first line of a `200` keeps working unmodified; one that keys on the
+/// status code now also learns about a stopped follow loop. A field is
+/// always present, never omitted — a deployment with no follow loop
+/// (mock/demo) still emits every `follow_*` line, with `follow_configured=0`
+/// and every follow check skipped, so `risepir-rpc mock` stays `200`. This
+/// stays plain text (not JSON) deliberately — `/healthz` was already this
+/// crate's one text-format exception to the binary-everywhere-else rule
+/// (`docs/plan.md` ADR-0006), and a handful of counters does not earn a
+/// second format.
 ///
 /// Taking the read lock for the head number is deliberate: a server wedged
 /// behind a stuck writer fails this probe via the request timeout instead
-/// of reporting healthy while unable to answer. For monitors, a stalling
-/// head number is the block-lag signal (roadmap C7); the reconcile fields
-/// are the integrity-check-lag signal — anything beyond that belongs to
-/// real metrics, not a health probe.
+/// of reporting healthy while unable to answer. Deliberately **not**
+/// lag-based: a legitimate catch-up (hours behind `finalized`) is healthy as
+/// long as blocks keep applying; lag is a `GET /metrics` alert
+/// (`risepir_block_lag`), not a page.
 async fn healthz(State(state): State<Arc<NodeState>>) -> Response {
     let inner = state.inner.read().await;
     let h = inner.server.block();
     drop(inner);
     let rh = state.reconcile_health();
+    let verdict = state.health_verdict(unix_now(), h);
+    let (exit_kind, exit_reason) = match state.follow_exit() {
+        Some((kind, reason)) => (kind.as_str(), one_line(&reason)),
+        None => ("none", "none".to_string()),
+    };
+    let (halt_kind, halt_block, halt_unix, halt_reason) = match state.halt_info() {
+        Some(i) => (i.kind.as_str(), i.block, i.unix, one_line(&i.reason)),
+        None => ("none", 0, 0, "none".to_string()),
+    };
+    let first = if verdict.healthy() {
+        format!("ok {h}")
+    } else {
+        format!("unhealthy {} {h}", verdict.unhealthy.join(","))
+    };
+    let degraded = if verdict.degraded.is_empty() {
+        "none".to_string()
+    } else {
+        verdict.degraded.join(",")
+    };
     let body = format!(
-        "ok {h}\n\
+        "{first}\n\
          reconcile_configured={}\n\
          reconcile_last_checkpoint_block={}\n\
          reconcile_last_checkpoint_unix={}\n\
@@ -1765,7 +2198,20 @@ async fn healthz(State(state): State<Arc<NodeState>>) -> Response {
          reconcile_deferred_total={}\n\
          reconcile_reservoir_checks_total={}\n\
          reconcile_reservoir_len={}\n\
-         snapshot_audit={}\n",
+         snapshot_audit={}\n\
+         follow_configured={}\n\
+         follow_alive={}\n\
+         follow_last_tick_unix={}\n\
+         follow_last_poll_unix={}\n\
+         follow_last_apply_unix={}\n\
+         follow_exit_kind={exit_kind}\n\
+         follow_exit_reason={exit_reason}\n\
+         degraded={degraded}\n\
+         integrity_halted={}\n\
+         integrity_halt_kind={halt_kind}\n\
+         integrity_halt_block={halt_block}\n\
+         integrity_halt_unix={halt_unix}\n\
+         integrity_halt_reason={halt_reason}\n",
         u8::from(rh.configured),
         rh.last_checkpoint_block,
         rh.last_checkpoint_unix,
@@ -1779,8 +2225,29 @@ async fn healthz(State(state): State<Arc<NodeState>>) -> Response {
         rh.reservoir_checks_total,
         rh.reservoir_len,
         state.snapshot_audit_line(),
+        u8::from(state.follow.configured.load(Ordering::Relaxed)),
+        u8::from(state.follow.alive.load(Ordering::Relaxed)),
+        state.follow.last_tick_unix.load(Ordering::Relaxed),
+        state.follow.last_poll_unix.load(Ordering::Relaxed),
+        state.follow.last_apply_unix.load(Ordering::Relaxed),
+        u8::from(state.is_halted()),
     );
-    (StatusCode::OK, body).into_response()
+    let status = if verdict.healthy() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, body).into_response()
+}
+
+/// `reason` collapsed to one line and capped, so a multi-line error cannot
+/// forge an extra `key=value` line in `GET /healthz`.
+fn one_line(reason: &str) -> String {
+    reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_EXIT_REASON_CHARS)
+        .collect()
 }
 
 /// `GET /metrics`: aggregate operational counters in Prometheus text
@@ -1935,6 +2402,55 @@ fn if_none_match_hits(raw: &HeaderValue, etag: &str) -> bool {
         let tok = tok.trim();
         tok == "*" || tok == etag || tok.strip_prefix("W/").map(str::trim) == Some(etag)
     })
+}
+
+/// How long a halted deployment tells clients to wait before retrying, in
+/// seconds (`Retry-After` on the `503`). An integrity halt does not clear
+/// by itself — recovery is an operator re-bootstrap, which takes hours — so
+/// this is deliberately long: it keeps well-behaved clients from hammering
+/// a deployment that cannot answer.
+const HALT_RETRY_AFTER_SECS: &str = "3600";
+
+/// The integrity-halt gate (ADR-0054), called first thing in every handler
+/// that serves store-derived data (`/answer`, `/sync`, `/delta/{block}`,
+/// `/setup`, `/head`, `/recent`): `None` while the deployment is sound, or
+/// the `503` every one of them answers once [`NodeState::halt`] has been
+/// raised. One atomic load on the healthy path.
+///
+/// The body is `halted: <kind> at block <n>` — fixed tokens and a number,
+/// no reason text (that can echo provider/store error strings and lives in
+/// `/healthz` and the marker, for the operator). `Retry-After` and
+/// `Cache-Control: no-store` keep a client or an intermediary from
+/// retrying aggressively or caching the refusal. Tagged
+/// `class="Halted"` for `risepir_request_errors_total`.
+///
+/// `/healthz`, `/mode`, `/metrics` and the static web assets are exempt on
+/// purpose: the operator and the status page must still be able to see why
+/// the deployment stopped (`/mode` is a constant, derived from no store
+/// state).
+fn halted_refusal(state: &NodeState) -> Option<Response> {
+    if !state.is_halted() {
+        return None;
+    }
+    let (kind, block) = match state.halt_info() {
+        Some(info) => (info.kind.as_str(), info.block),
+        // Unreachable: the flag is stored after the info. A defensive,
+        // still-honest body rather than a panic.
+        None => ("integrity", 0),
+    };
+    let mut resp = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("halted: {kind} at block {block}"),
+    )
+        .into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_static(HALT_RETRY_AFTER_SECS),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.extensions_mut().insert(ErrorClass("Halted"));
+    Some(resp)
 }
 
 /// `400 Bad Request` with `err`'s `Display` text as the body — the uniform

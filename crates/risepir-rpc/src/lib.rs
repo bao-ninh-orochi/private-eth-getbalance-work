@@ -80,6 +80,7 @@ pub mod quarantine;
 pub mod snapshot_audit;
 pub mod snapshot_rewind;
 pub mod state;
+pub mod state_mac;
 pub mod time_setup;
 
 pub use error::RpcError;

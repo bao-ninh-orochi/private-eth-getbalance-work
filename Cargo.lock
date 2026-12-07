@@ -1051,11 +1051,13 @@ dependencies = [
 name = "risepir-rpc"
 version = "0.1.0"
 dependencies = [
+ "alloc-tracker",
  "axum",
  "ikpir-common",
  "rand 0.9.5",
  "rayon",
  "reqwest",
+ "ring",
  "risepir-client",
  "risepir-feed",
  "risepir-http",

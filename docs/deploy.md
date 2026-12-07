@@ -787,6 +787,8 @@ recovery).
 **State-file backup & restore (drill it once before trusting it):** the
 state file is atomic-by-rename and, as of `RPST2`, carries a whole-file
 xxh3 checksum, so a copy is a valid backup exactly when `load` accepts it.
+(`RPST3` is the current format; with a state key configured the set also
+includes `<state>.mac`, see "Authenticating the persisted state" below.)
 
 ```bash
 # back up (server running is fine — copy the *state* file, its *.journal*
@@ -795,6 +797,8 @@ xxh3 checksum, so a copy is a valid backup exactly when `load` accepts it.
 # state file atomically by rename, so a copy taken at any moment is a
 # complete file — either the previous save or the new one):
 gcloud --quiet compute ssh risepir --command='cp ~/risepir-state.bin ~/risepir-state.bak && cp ~/risepir-state.journal ~/risepir-state.journal.bak'
+# with a state key (ADR-0069) add the two authenticating sidecars to the set:
+#   cp ~/risepir-state.mac ~/risepir-state.mac.bak && cp ~/risepir-state.quarantine ~/risepir-state.quarantine.bak
 # restore = stop server, put the backup in place, start; the server replays
 # saved_block+1..finalized from the feed — the backup's age only costs
 # replay time (~1–2 s/block), never correctness:
@@ -814,8 +818,80 @@ it to a race between the two `cp`s.
 A corrupt file (including a single flipped bit — the checksum catches what
 structural checks cannot) is **rejected at load**; partial mode then
 re-bootstraps empty, loss-free, while a complete-set deployment restores
-the backup or re-runs the snapshot bootstrap. Legacy `RPST1` files load
-with a warning and upgrade to `RPST2` on their next save.
+the backup or re-runs the snapshot bootstrap. Legacy `RPST1` and `RPST2`
+files are **refused** by name (the primitive's item hash changed, so their
+cells no longer describe a filter this binary can read): move the file aside
+and re-bootstrap, do not restore them from backup.
+
+### Authenticating the persisted state (optional, ADR-0069)
+
+The state file, its journal and the quarantine sidecar are checked on load by
+unkeyed checksums, which catch a disk and not a forger. When the state moves
+between hosts (a migration, a restored volume, a shared bucket) give them a
+key. Nothing changes unless you do: without `--state-key-file` the server
+behaves exactly as before.
+
+**Generate a key** (32 bytes as 64 hex characters, owner-only; there is no
+keygen code, and the key is never accepted on the command line):
+
+```bash
+umask 077; head -c32 /dev/urandom | xxd -p -c64 > ~/risepir-state.key; chmod 400 ~/risepir-state.key
+```
+
+Under systemd prefer a credential, so only the service can read it
+(`ops/systemd/risepir.service` has the commented lines):
+`LoadCredential=state-key:/etc/risepir/state.key` and
+`--state-key-file ${CREDENTIALS_DIRECTORY}/state-key`. The flag also has the
+environment form `RISEPIR_STATE_KEY_FILE=<path>`. A key file that is not 64 hex
+characters, or is readable by group or others, is refused at startup (exit 2).
+
+**What it enforces.** With a key, startup refuses a state file without a valid
+`<state>.mac`, a journal that is not `RPJL2` with valid tags (an `RPJL1` journal
+is ignored with a warning: the next save writes an `RPJL2` one), and a missing
+or unauthenticated `<state>.quarantine` (a keyed save writes it even when
+empty, so a deleted one is not mistaken for an empty set). A key with no sidecar
+is a hard error by design, never a silent downgrade: an attacker who can edit
+the file can delete the sidecar. Without a key a leftover `.mac` only produces a
+warning that authenticity was not checked.
+
+**Transferring a state to another host:**
+
+```bash
+# on the source (server stopped, or just take the files a save has finished):
+risepir-rpc state-sign --state ~/risepir-state.bin --state-key-file ~/risepir-state.key
+# copy the whole set together, never the .tmp:
+scp risepir-state.bin risepir-state.mac risepir-state.journal risepir-state.quarantine dest:
+# on the destination, before starting (one streaming read of the file, no parsing):
+risepir-rpc state-verify --state ~/risepir-state.bin --state-key-file ~/risepir-state.key --journal
+# then start with --state-key-file
+```
+
+`state-sign` claims the state path's lock, so it refuses to run while a server
+holds it; the operator vouches for the files it signs. It writes `<state>.mac`
+and authenticates (or creates, empty) the quarantine sidecar; the journal is not
+signed, since the next save rotates a keyed one. A server running with a key
+signs every save itself, so after the first keyed start `state-sign` is only for
+transfers of an unkeyed or foreign file. Take the sidecar from the same moment
+as the `.bin`: it lists the file it vouches for and the one it replaced, so a
+copy that straddles a save fails `state-verify` loudly rather than loading
+something unvouched.
+
+**Enabling it on the live host (no re-bootstrap, no wire or format change).**
+Either (a) stop the service, run `state-sign` once (one read of the 24 GB file;
+measured HMAC throughput is in ADR-0069), add the key and the flag, start; or
+(b) add the key and flag and restart: the first start **hard-errors by design**
+(a key and no sidecar), so run `state-sign` before that restart, or start once
+without the flag and let the next autosave (at most `--save-interval`, 6 h by
+default) produce the first MAC'd file. The `RPST3` bytes are identical with or
+without a key, so rolling back to an older binary is free: it loads the state
+file and ignores the sidecar (it does refuse the version-2 quarantine
+sidecar a keyed server writes, as an unsupported version: a rollback with an
+empty quarantine set deletes the sidecar, since absent means empty without a
+key; with quarantined keys it needs a re-bootstrap).
+
+**What it does not do:** protect against anyone who can read the key, against a
+rollback to an older genuine set, or against deleting `<state>.halted` (the halt
+marker is not authenticated; threat model §3).
 
 **TLS (required the moment either port leaves localhost):** plaintext HTTP
 means anyone on-path can *be* the operator (threat model §4.2), and the
@@ -1598,6 +1674,18 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   (`web/client.wasm: No such file`) until `cargo run -p xtask --release --
   web` runs once (needs the `wasm32` target; the deployed VM's pinned
   toolchain already carries it).
+- **Before deploying a binary that tightens the state-file loader (#78), prove
+  it accepts the real file.** The loader now cross-checks the stored backend
+  parameters against the geometry (it re-derives the reshape dimensions), and
+  requires the file length to equal exactly what its own header implies. No
+  byte on disk changes and a good file passes, but a too-strict check would
+  refuse the live state at the next restart, so test it first: with the server
+  **stopped**, run the new binary's `risepir-rpc time-setup --state <live file>`
+  (it loads exactly as `mainnet --state` does, then recomputes and compares the
+  hints, so budget its usual 10+ minutes at the deployed size). If it loads and
+  reports `persisted_hints_exact_match: true`, deploy; if it refuses the file,
+  keep running the previous binary and report the message. Keep the previous
+  binary in place for rollback either way.
 
 ### Log timestamps and rotation
 

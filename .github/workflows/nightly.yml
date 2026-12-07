@@ -75,8 +75,18 @@ jobs:
           rustup toolchain install nightly --profile minimal
           cargo install cargo-fuzz --locked
       - name: Run each fuzz target briefly
+        # Two corpus directories per target: the first is libFuzzer's
+        # writable one (fuzz/corpus/ is git-ignored and grows with whatever
+        # it finds); the second is the committed seed corpus
+        # (fuzz/seeds/<target>/, #78), read-only in effect, so every run
+        # starts past the checksums and framing the targets cannot guess.
+        # `-max_len` covers the smallest legal state file (about 3 KB) with
+        # room to grow; `-rss_limit_mb` turns an allocation sized from an
+        # unvalidated in-file count into a crash instead of an OOM kill.
         run: |
           for target in $(cargo +nightly fuzz list); do
             echo "── fuzzing $target ──"
-            cargo +nightly fuzz run "$target" -- -max_total_time=120
+            mkdir -p "fuzz/corpus/$target"
+            cargo +nightly fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" \
+              -- -max_total_time=120 -max_len=16384 -rss_limit_mb=2048
           done

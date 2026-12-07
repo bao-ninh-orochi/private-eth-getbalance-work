@@ -84,6 +84,7 @@ use tokio::time::Instant;
 
 use crate::journal::{self, JournalWriter};
 use crate::state::{self, StateError};
+use crate::state_mac::StateKey;
 
 /// Serializes every state save for one `--state` path and decides when a
 /// periodic one is due. Shared (via `Arc`) between the follow loop (which
@@ -113,6 +114,9 @@ pub struct StateSaver {
     /// `<path>`'s quarantine sidecar ([`crate::quarantine::path_for`],
     /// ADR-0056).
     quarantine_path: PathBuf,
+    /// The state-authentication key, when one is configured (ADR-0069):
+    /// every save then also installs `<path>.mac`.
+    key: Option<StateKey>,
     /// Whether the "refusing to write: halted" line has been logged — once
     /// per process, not once per refused call.
     halt_logged: AtomicBool,
@@ -227,6 +231,7 @@ impl StateSaver {
     /// any (`None` is entirely normal — e.g. a fresh partial bootstrap has
     /// no base to bind a journal to yet; the first successful save's
     /// rotation starts one).
+    #[allow(clippy::too_many_arguments)] // one argument per deployment fact; a builder would only rename them
     pub fn new(
         path: PathBuf,
         codec: ValueCodec,
@@ -235,6 +240,7 @@ impl StateSaver {
         last_saved_block: Option<u64>,
         plaintext_bits: u32,
         initial_journal: Option<JournalWriter>,
+        key: Option<StateKey>,
     ) -> Self {
         let journal_path = journal::journal_path_for(&path);
         let halt_marker_path = crate::halt::marker_path_for(&path);
@@ -244,6 +250,7 @@ impl StateSaver {
             journal_path,
             halt_marker_path,
             quarantine_path,
+            key,
             halt_logged: AtomicBool::new(false),
             codec,
             complete,
@@ -300,7 +307,7 @@ impl StateSaver {
             return;
         }
         let path = &self.quarantine_path;
-        if let Err(e) = run_blocking(|| crate::quarantine::write(path, &q)) {
+        if let Err(e) = run_blocking(|| crate::quarantine::write(path, &q, self.key.as_ref())) {
             crate::mainnet::critical(&format!(
                 "could not write the quarantine sidecar {} ({e}) — disabling the journal for the                  rest of this run so no block that added quarantine entries is journaled without                  them; the next state save will retry the sidecar",
                 path.display()
@@ -486,9 +493,16 @@ impl StateSaver {
                 }
                 // The sidecar first: a base file must never exist without the
                 // quarantine set that goes with it (`crate::quarantine`).
-                if !server.quarantine().is_empty() {
+                // With a key the sidecar is written even when empty (an
+                // absent one cannot be told from a deleted one,
+                // `crate::quarantine`, ADR-0069).
+                if !server.quarantine().is_empty() || self.key.is_some() {
                     run_blocking(|| {
-                        crate::quarantine::write(&self.quarantine_path, server.quarantine())
+                        crate::quarantine::write(
+                            &self.quarantine_path,
+                            server.quarantine(),
+                            self.key.as_ref(),
+                        )
                     })
                     .map_err(|e| {
                         StateError::Io(format!(
@@ -503,8 +517,15 @@ impl StateSaver {
                 );
                 // block_in_place keeps the minutes-long file write from
                 // starving the runtime worker this task occupies.
-                let report =
-                    run_blocking(|| state::save(server, &self.codec, self.complete, &self.path))?;
+                let report = run_blocking(|| {
+                    state::save(
+                        server,
+                        &self.codec,
+                        self.complete,
+                        &self.path,
+                        self.key.as_ref(),
+                    )
+                })?;
                 Ok((
                     SaveOutcome::Saved {
                         block,
@@ -536,6 +557,7 @@ impl StateSaver {
                         *digest,
                         *block,
                         self.plaintext_bits,
+                        self.key.as_ref(),
                     ) {
                         Ok(w) => {
                             guard.journal = Some(w);

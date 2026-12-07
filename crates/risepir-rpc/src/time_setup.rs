@@ -443,9 +443,13 @@ fn print_report(report: &TimeSetupReport) {
 /// the state file failed to load or `persisted_hints_exact_match` is
 /// `false` (a real defect, per that field's own docs — the two decode
 /// fields are diagnostics and never affect this).
-pub fn run(state_path: &Path, out_path: Option<&Path>) -> i32 {
+pub fn run(
+    state_path: &Path,
+    out_path: Option<&Path>,
+    key: Option<&crate::state_mac::StateKey>,
+) -> i32 {
     let codec = crate::mainnet::value_codec();
-    let loaded = match state::load(state_path, SimpleConfig::default(), &codec) {
+    let loaded = match state::load(state_path, SimpleConfig::default(), &codec, key) {
         Ok(l) => l,
         Err(e) => {
             eprintln!(

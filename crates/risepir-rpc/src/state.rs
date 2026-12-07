@@ -40,6 +40,15 @@
 //! check can see. The format version carries that lineage now: see the
 //! magic match in `parse_raw`.
 //!
+//! # Authentication (ADR-0069)
+//!
+//! The trailing xxh3 is unkeyed: it catches a disk, not a forger (whoever can
+//! write the file recomputes it). With a [`StateKey`] the same streaming pass
+//! also computes an HMAC-SHA256 over every byte, which `load_raw` checks
+//! against the detached sidecar `<path>.mac` ([`crate::state_mac`]) before a
+//! single parsed value is used. The `RPST3` bytes are identical with or
+//! without a key. The full policy matrix is on `load_raw` (and in ADR-0069).
+//!
 //! # Scale note
 //!
 //! At mainnet-complete scale the cells section is ~10 GB; save/load are
@@ -58,6 +67,7 @@ use risepir_server::{RisePirServer, SetupBundle};
 use segmented_cuckoo::{CuckooParams, Segmented2aryCuckooKVStore, Segmented2aryScheme};
 
 use crate::journal::{self, JournalReader, ScanStop};
+use crate::state_mac::{self, StateKey};
 
 const MAGIC_V1: &[u8; 5] = b"RPST1";
 /// Superseded by [`MAGIC`] when the pinned primitive's item hash changed
@@ -119,6 +129,12 @@ pub enum StateError {
     /// failed a consistency check (codec mismatch, cell-count mismatch,
     /// store reconstruction rejection).
     Corrupt(String),
+    /// A key is configured (`--state-key-file`, ADR-0069) and the file is
+    /// not authenticated by it: no MAC sidecar, a sidecar written with
+    /// another key, or an HMAC that does not match. Never downgraded to a
+    /// warning — an attacker who can edit the file can also delete the
+    /// sidecar.
+    Auth(String),
 }
 
 impl std::fmt::Display for StateError {
@@ -126,6 +142,7 @@ impl std::fmt::Display for StateError {
         match self {
             Self::Io(m) => write!(f, "state file I/O: {m}"),
             Self::Corrupt(m) => write!(f, "state file rejected: {m}"),
+            Self::Auth(m) => write!(f, "state file authentication failed: {m}"),
         }
     }
 }
@@ -144,6 +161,9 @@ fn io_err(e: impl std::fmt::Display) -> StateError {
 struct HashingWriter<W: Write> {
     inner: W,
     hasher: xxhash_rust::xxh3::Xxh3,
+    /// The keyed MAC (ADR-0069), fed the same bytes in the same pass when a
+    /// key is configured.
+    mac: Option<ring::hmac::Context>,
     written: u64,
 }
 
@@ -151,6 +171,9 @@ impl<W: Write> Write for HashingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.inner.write(buf)?;
         self.hasher.update(&buf[..n]);
+        if let Some(m) = self.mac.as_mut() {
+            m.update(&buf[..n]);
+        }
         self.written += n as u64;
         Ok(n)
     }
@@ -166,11 +189,28 @@ impl<W: Write> Write for HashingWriter<W> {
 struct HashingReader<R: Read> {
     inner: R,
     hasher: xxhash_rust::xxh3::Xxh3,
+    /// The keyed MAC (ADR-0069), fed every byte — the trailing digest
+    /// included — in the same pass when a key is configured.
+    mac: Option<ring::hmac::Context>,
+    /// Bytes consumed so far, hashed or not — what [`parse_raw`] subtracts
+    /// from the file's real length to bound every in-file size field by
+    /// the bytes that are actually left.
+    consumed: u64,
 }
 
 impl<R: Read> HashingReader<R> {
     fn read_unhashed(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
-        self.inner.read_exact(buf)
+        self.inner.read_exact(buf)?;
+        if let Some(m) = self.mac.as_mut() {
+            m.update(buf);
+        }
+        self.consumed += buf.len() as u64;
+        Ok(())
+    }
+
+    /// Bytes of the input not yet consumed, given its real total length.
+    fn remaining(&self, total_len: u64) -> u64 {
+        total_len.saturating_sub(self.consumed)
     }
 }
 
@@ -178,6 +218,10 @@ impl<R: Read> Read for HashingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.hasher.update(&buf[..n]);
+        if let Some(m) = self.mac.as_mut() {
+            m.update(&buf[..n]);
+        }
+        self.consumed += n as u64;
         Ok(n)
     }
 }
@@ -195,25 +239,36 @@ pub struct SaveReport {
     /// streaming the write — identical to what a subsequent [`load`]
     /// would verify.
     pub digest: u64,
+    /// The HMAC-SHA256 over the whole file, computed in the same pass, when
+    /// a key was supplied (ADR-0069); `None` without one.
+    pub mac: Option<[u8; 32]>,
 }
 
 /// Serialize `server` (+ the completeness marker) to `path`, atomically
 /// (`<path>.tmp` + rename, with the data fsynced *before* the rename so a
 /// power cut cannot replace the previous good file with one whose bytes
-/// never reached the disk). Always writes the current (`RPST2`,
+/// never reached the disk). Always writes the current (`RPST3`,
 /// checksummed) format.
+///
+/// With a `key` (ADR-0069) the HMAC is computed in this same streamed pass,
+/// and `<path>.mac` is installed **before** the state file is renamed into
+/// place: it lists the new file and the one currently on disk, so a crash
+/// between the two renames leaves a state file the sidecar still vouches for.
+/// The `RPST3` bytes are identical with or without a key.
 pub fn save(
     server: &Server,
     codec: &ValueCodec,
     complete: bool,
     path: &Path,
+    key: Option<&StateKey>,
 ) -> Result<SaveReport, StateError> {
     let tmp = path.with_extension("tmp");
-    let (total, digest) = {
+    let (total, digest, mac) = {
         let file = File::create(&tmp).map_err(io_err)?;
         let mut w = HashingWriter {
             inner: BufWriter::new(file),
             hasher: xxhash_rust::xxh3::Xxh3::new(),
+            mac: key.map(StateKey::state_context),
             written: 0,
         };
 
@@ -249,6 +304,11 @@ pub fn save(
         // inner writer (it must not fold into itself).
         let digest = w.hasher.digest();
         w.inner.write_all(&digest.to_le_bytes()).map_err(io_err)?;
+        // ... but the MAC covers the digest bytes too.
+        let mac = w.mac.take().map(|mut ctx| {
+            ctx.update(&digest.to_le_bytes());
+            state_mac::finish(ctx)
+        });
         // Flush + fsync before the rename: rename is the commit point, and
         // committing data the disk has not durably accepted would let a
         // power cut destroy the *previous* good state file too. (A plain
@@ -258,13 +318,32 @@ pub fn save(
         // lottery ticket.)
         let file = w.inner.into_inner().map_err(io_err)?;
         file.sync_all().map_err(io_err)?;
-        (w.written + 8, digest)
+        (w.written + 8, digest, mac)
     };
+    if let (Some(key), Some(mac)) = (key, mac) {
+        // The sidecar first (module docs of `state_mac`): a crash after this
+        // rename and before the state rename leaves the old state file, which
+        // the sidecar still lists.
+        let sidecar_path = state_mac::sidecar_path_for(path);
+        let sidecar = state_mac::sidecar_for_save(
+            key,
+            path,
+            &sidecar_path,
+            state_mac::MacEntry {
+                xxh3: digest,
+                len: total,
+                mac,
+            },
+        );
+        state_mac::write_sidecar(&sidecar_path, &sidecar)
+            .map_err(|e| StateError::Io(format!("writing {}: {e}", sidecar_path.display())))?;
+    }
     std::fs::rename(&tmp, path).map_err(io_err)?;
     fsync_parent_dir(path);
     Ok(SaveReport {
         bytes: total,
         digest,
+        mac,
     })
 }
 
@@ -325,9 +404,18 @@ pub fn acquire_state_path(path: &Path) -> Result<File, StateError> {
     // overwrite the state file with a few lines of text), `.halted` (the
     // integrity-halt marker, ADR-0054, would overwrite it with a JSON
     // line), `.quarantine` (the quarantine sidecar, ADR-0056, would
-    // overwrite it with a short binary list). One check covers the whole
-    // family.
-    for reserved in ["journal", "tmp", "lock", "audit", "halted", "quarantine"] {
+    // overwrite it with a short binary list), `.mac` (the keyed-MAC sidecar,
+    // ADR-0069, would overwrite it with a few lines of text). One check
+    // covers the whole family.
+    for reserved in [
+        "journal",
+        "tmp",
+        "lock",
+        "audit",
+        "halted",
+        "quarantine",
+        "mac",
+    ] {
         if path.extension().and_then(|e| e.to_str()) == Some(reserved) {
             return Err(StateError::Io(format!(
                 "--state {} ends in .{reserved}, which this server derives as a sibling file's \
@@ -351,18 +439,27 @@ pub fn acquire_state_path(path: &Path) -> Result<File, StateError> {
     }
 }
 
-/// Crate-visible raw materials behind a loaded state file, from *before*
-/// store reconstruction — what [`load_with_journal_restore`] needs to
-/// mutate (cells, hints, `num_items`, `block`) prior to the store/server
-/// being built from them. Not `pub`: nothing outside this crate needs a
-/// state file's insides this raw; [`load`] / [`load_bytes`] still return
-/// the fully assembled [`LoadedState`] they always have.
-pub(crate) struct RawState {
-    pub(crate) cells: Vec<u32>,
-    pub(crate) setup: SetupBundle<SimplePirBackend>,
-    pub(crate) num_items: u64,
-    pub(crate) complete: bool,
-    pub(crate) digest: u64,
+/// The raw materials behind a loaded state file, from *before* store
+/// reconstruction — what [`replay_journal_onto`] needs to mutate (cells,
+/// hints, `num_items`, `block`) prior to the store/server being built from
+/// them. `#[doc(hidden)] pub` only so the fuzz harness (`fuzz/harness/`) can
+/// build one and drive [`replay_journal_onto`] directly (the crate is
+/// `publish = false`, and [`load_bytes`] is already `pub` for the same
+/// reason); nothing else outside this crate should depend on a state file's
+/// insides this raw — [`load`] / [`load_bytes`] still return the fully
+/// assembled [`LoadedState`] they always have.
+#[doc(hidden)]
+pub struct RawState {
+    pub cells: Vec<u32>,
+    pub setup: SetupBundle<SimplePirBackend>,
+    pub num_items: u64,
+    pub complete: bool,
+    pub digest: u64,
+    /// The file's total length, as read.
+    pub file_len: u64,
+    /// The HMAC over the file's bytes, when [`parse_raw`] was given a key —
+    /// not yet checked against any sidecar.
+    pub mac: Option<[u8; 32]>,
 }
 
 /// Read a state file back into a running server. `config` must be the
@@ -371,14 +468,17 @@ pub(crate) struct RawState {
 /// file — a mismatch means the operator changed the value encoding
 /// between runs, which silently breaks every stored slot, so it is
 /// rejected loudly instead.
+///
+/// With a `key` (ADR-0069) the file must also be authenticated by its
+/// `<path>.mac` sidecar (policy matrix: ADR-0069).
 pub fn load(
     path: &Path,
     config: ikpir_common::SimpleConfig,
     codec: &ValueCodec,
+    key: Option<&StateKey>,
 ) -> Result<LoadedState, StateError> {
-    let file = File::open(path).map_err(io_err)?;
-    let total_len = file.metadata().map_err(io_err)?.len();
-    load_from(BufReader::new(file), total_len, config, codec)
+    let raw = load_raw(path, codec, key)?;
+    assemble(raw, config, *codec)
 }
 
 /// [`load`] over an in-memory byte slice — what the state-file fuzz
@@ -388,16 +488,85 @@ pub fn load_bytes(
     config: ikpir_common::SimpleConfig,
     codec: &ValueCodec,
 ) -> Result<LoadedState, StateError> {
-    load_from(bytes, bytes.len() as u64, config, codec)
+    let raw = parse_raw(bytes, bytes.len() as u64, codec, None)?;
+    assemble(raw, config, *codec)
+}
+
+/// [`load_bytes`]' twin that stops short of store reconstruction, over an
+/// in-memory slice: how the journal-replay fuzz harness builds its
+/// [`RawState`] without touching the file system. Identical validation to
+/// [`load`]; `#[doc(hidden)]` for the same reason as [`RawState`].
+#[doc(hidden)]
+pub fn load_raw_bytes(bytes: &[u8], codec: &ValueCodec) -> Result<RawState, StateError> {
+    parse_raw(bytes, bytes.len() as u64, codec, None)
 }
 
 /// Crate-visible twin of [`load`] that stops short of store
 /// reconstruction — the entry point [`load_with_journal_restore`] uses so
 /// it can mutate the raw cells/hints before any store exists.
-pub(crate) fn load_raw(path: &Path, codec: &ValueCodec) -> Result<RawState, StateError> {
+///
+/// The authentication policy (ADR-0069), in full:
+///
+/// | key | sidecar | outcome |
+/// |---|---|---|
+/// | no  | no  | today's behaviour: the xxh3 only |
+/// | no  | yes | loads, with a warning that authenticity was not checked |
+/// | yes | no  | **error** — never silently accepted, deleting the sidecar must not downgrade the check |
+/// | yes | yes, matching | loads |
+/// | yes | yes, other key / no entry for this file / wrong HMAC | **error**, saying which |
+///
+/// The sidecar's key id is checked before the (long) read, so a wrong key
+/// fails in milliseconds; the HMAC is checked as soon as the streaming pass
+/// ends, before the caller can use a single parsed byte.
+pub(crate) fn load_raw(
+    path: &Path,
+    codec: &ValueCodec,
+    key: Option<&StateKey>,
+) -> Result<RawState, StateError> {
+    let sidecar = begin_load(path, key)?;
     let file = File::open(path).map_err(io_err)?;
     let total_len = file.metadata().map_err(io_err)?.len();
-    parse_raw(BufReader::new(file), total_len, codec)
+    let raw = parse_raw(BufReader::new(file), total_len, codec, key)?;
+    if let (Some(key), Some(sidecar)) = (key, sidecar.as_ref()) {
+        let mac = raw
+            .mac
+            .as_ref()
+            .expect("parse_raw computes the MAC whenever it is given a key");
+        state_mac::check_entry(key, sidecar, raw.digest, raw.file_len, mac)
+            .map_err(StateError::Auth)?;
+    }
+    Ok(raw)
+}
+
+/// The policy's pre-read half: with a key, the sidecar must exist and name
+/// this key; without one, a sidecar's mere presence is a warning.
+fn begin_load(
+    path: &Path,
+    key: Option<&StateKey>,
+) -> Result<Option<state_mac::Sidecar>, StateError> {
+    let sidecar_path = state_mac::sidecar_path_for(path);
+    let Some(key) = key else {
+        if sidecar_path.exists() {
+            logln!(
+                "risepir-rpc: WARNING: {} exists but no --state-key-file is configured; the state \
+                 file's authenticity is NOT checked",
+                sidecar_path.display()
+            );
+        }
+        return Ok(None);
+    };
+    let Some(sidecar) = state_mac::read_sidecar(&sidecar_path).map_err(StateError::Auth)? else {
+        return Err(StateError::Auth(format!(
+            "a state key is configured but {} does not exist, so this file cannot be \
+             authenticated. If the file is yours, authenticate it once with `risepir-rpc \
+             state-sign --state {} --state-key-file <key>` (with the server stopped); if you did \
+             not expect this, the sidecar may have been deleted to disable the check",
+            sidecar_path.display(),
+            path.display()
+        )));
+    };
+    state_mac::check_key_id(key, &sidecar).map_err(StateError::Auth)?;
+    Ok(Some(sidecar))
 }
 
 /// Rejects a state file whose stored geometry is not the one this binary
@@ -469,6 +638,143 @@ fn check_geometry_lineage(params: &CuckooParams, codec: &ValueCodec) -> Result<(
     )))
 }
 
+/// Ceiling on a persisted `lwe_dim`. A parameter, not a count, so there is
+/// no file-derived bound to compare it with; `2^16` is 50x the deployed 1275
+/// and 128x the largest the tests use. `lwe_dim` is deliberately **not**
+/// compared with the runtime `SimpleConfig`: `time-setup` loads with the
+/// default config whatever the file was written with, and the file's value
+/// is the authoritative one.
+const MAX_LWE_DIM: u32 = 1 << 16;
+
+fn alloc_err(bytes: usize, what: &str) -> StateError {
+    StateError::Io(format!("cannot allocate {bytes} bytes for the {what}"))
+}
+
+/// Reads exactly `len` bytes into a fresh `Vec`, reserving with
+/// `try_reserve_exact` and filling chunk by chunk, so an allocation the
+/// allocator refuses is a [`StateError`] rather than an abort and every
+/// byte is written once. `len` must already be bounded by the caller.
+fn read_exact_bytes(r: &mut impl Read, len: usize, what: &str) -> Result<Vec<u8>, StateError> {
+    let mut v: Vec<u8> = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| alloc_err(len, what))?;
+    let mut chunk = [0u8; 64 * 1024];
+    while v.len() < len {
+        let take = (len - v.len()).min(chunk.len());
+        r.read_exact(&mut chunk[..take]).map_err(io_err)?;
+        v.extend_from_slice(&chunk[..take]);
+    }
+    Ok(v)
+}
+
+/// Cross-checks the store parameters the setup section carries against the
+/// codec and the file's own item count, before anything is sized from them:
+/// `value_bits` must be the codec's (otherwise `Server::from_parts` panics
+/// on a byte-width mismatch, or — at an equal byte width — silently changes
+/// `cells_per_slot`), `num_buckets` must be the power of two `from_cells`
+/// requires (it is otherwise first checked *after* the cells are read), and
+/// `num_items` cannot exceed the number of slots.
+///
+/// Runs after [`check_geometry_lineage`], which has already pinned
+/// `bucket_size`, `fingerprint_bits` and `plaintext_bits`, so
+/// `cells_per_slot` below cannot divide by zero or overflow.
+fn check_store_params(
+    params: &CuckooParams,
+    codec: &ValueCodec,
+    num_items: u64,
+) -> Result<(), StateError> {
+    if params.value_bits != codec.value_bits() {
+        return Err(StateError::Corrupt(format!(
+            "state file declares value_bits {} but the configured codec encodes {} bits",
+            params.value_bits,
+            codec.value_bits()
+        )));
+    }
+    if params.num_buckets < 2 || !params.num_buckets.is_power_of_two() {
+        return Err(StateError::Corrupt(format!(
+            "state file declares num_buckets {}, which is not a power of two >= 2",
+            params.num_buckets
+        )));
+    }
+    let slots = u64::from(params.num_buckets) * u64::from(params.bucket_size);
+    if num_items > slots {
+        return Err(StateError::Corrupt(format!(
+            "state file declares {num_items} items but its geometry has only {slots} slots"
+        )));
+    }
+    Ok(())
+}
+
+/// Re-derives every per-segment backend parameter from the file's own
+/// geometry and requires the stored one to be equal: `n_rows`, `row_width`,
+/// the per-segment `plaintext_bits`, and the reshape `(k, R, C)`. Until this
+/// existed the setup section was trusted as written, and
+/// `Server::from_parts` sizes the public matrix `A` (`R x lwe_dim` cells)
+/// straight from it, so a self-consistent-looking file could request
+/// terabytes after its checksum passed. With the reshape equal to the
+/// derived one, `R` is bounded by the geometry, and since the hint
+/// (`lwe_dim x C` words, already tied to the file's real length by
+/// `decode_setup`) is about as large as `A`, `A` is bounded by the file too.
+///
+/// `lwe_dim` gets a hard ceiling ([`MAX_LWE_DIM`]); `sigma` is already
+/// validated finite and positive by `decode_setup`.
+///
+/// The reshape is the checked [`risepir_proto::try_reshape_dims`], pinned
+/// against the pinned primitive's own `server_setup` output by
+/// `reshape_rederivation_matches_server_setup`.
+fn check_backend_params(
+    params: &CuckooParams,
+    backend: &[ikpir_common::backend::simple::SimpleServerParams],
+) -> Result<(), StateError> {
+    let bad = |segment: usize, field: &str, found: u64, expected: u64| {
+        StateError::Corrupt(format!(
+            "state file backend params, segment {segment}: {field} is {found} but the file's own              geometry implies {expected}"
+        ))
+    };
+    if backend.len() != params.arity() {
+        return Err(StateError::Corrupt(format!(
+            "state file has {} backend segments for an arity-{} geometry",
+            backend.len(),
+            params.arity()
+        )));
+    }
+    let n_rows = params.segment_size();
+    let row_width = params
+        .bucket_size
+        .checked_mul(params.cells_per_slot())
+        .ok_or_else(|| StateError::Corrupt("the geometry's row width overflows u32".to_string()))?;
+    let (k, reshape_rows, reshape_row_width) = risepir_proto::try_reshape_dims(n_rows, row_width)
+        .ok_or_else(|| {
+        StateError::Corrupt(format!(
+            "the geometry ({n_rows} rows of {row_width} cells) has no valid reshape"
+        ))
+    })?;
+    for (j, sp) in backend.iter().enumerate() {
+        for (field, found, expected) in [
+            ("n_rows", sp.n_rows, n_rows),
+            ("row_width", sp.row_width, row_width),
+            (
+                "plaintext_bits",
+                sp.params.plaintext_bits,
+                params.plaintext_bits,
+            ),
+            ("k", sp.k, k),
+            ("reshape_rows", sp.reshape_rows, reshape_rows),
+            ("reshape_row_width", sp.reshape_row_width, reshape_row_width),
+        ] {
+            if found != expected {
+                return Err(bad(j, field, u64::from(found), u64::from(expected)));
+            }
+        }
+        if sp.params.lwe_dim > MAX_LWE_DIM {
+            return Err(StateError::Corrupt(format!(
+                "state file backend params, segment {j}: lwe_dim {} exceeds the ceiling of                  {MAX_LWE_DIM}",
+                sp.params.lwe_dim
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The single decode path behind [`load`] / [`load_bytes`] / [`load_raw`].
 /// `total_len` is the input's real size, used to bound every
 /// header-declared length *before* it sizes an allocation — a corrupt or
@@ -479,14 +785,21 @@ fn check_geometry_lineage(params: &CuckooParams, codec: &ValueCodec) -> Result<(
 /// [`check_geometry_lineage`]) right after the header decodes, before the
 /// cells section is even read, let alone allocated. Stops short of store
 /// reconstruction — see [`RawState`] and [`assemble`].
+///
+/// With a `key` it folds the HMAC into the same single pass and returns it in
+/// [`RawState::mac`]; matching it to a sidecar is the caller's job
+/// ([`load_raw`]).
 fn parse_raw(
     reader: impl Read,
     total_len: u64,
     codec: &ValueCodec,
+    key: Option<&StateKey>,
 ) -> Result<RawState, StateError> {
     let mut r = HashingReader {
         inner: reader,
         hasher: xxhash_rust::xxh3::Xxh3::new(),
+        mac: key.map(StateKey::state_context),
+        consumed: 0,
     };
 
     let mut magic = [0u8; 5];
@@ -562,17 +875,20 @@ fn parse_raw(
     let num_items = read_u64(&mut r)?;
 
     let setup_len = read_u64(&mut r)?;
-    // Bound by the input's real size before allocating: a header claiming
-    // more bytes than the file holds is corruption, not an allocation.
-    if setup_len > total_len {
+    // Bound by the bytes the file still has before allocating: a header
+    // claiming more than what is left — the setup bytes, the `cells_len`
+    // field (8) and the trailing checksum (8) must all still fit — is
+    // corruption, not an allocation.
+    let after_setup_len = r.remaining(total_len);
+    if setup_len > after_setup_len.saturating_sub(16) {
         return Err(StateError::Corrupt(format!(
-            "setup_len {setup_len} exceeds the file's own size ({total_len} bytes)"
+            "setup_len {setup_len} exceeds the file's remaining size ({after_setup_len} bytes \
+             left, 16 of them reserved for the cells_len field and the checksum)"
         )));
     }
     let setup_len = usize::try_from(setup_len)
         .map_err(|_| StateError::Corrupt("setup_len overflow".to_string()))?;
-    let mut setup_bytes = vec![0u8; setup_len];
-    r.read_exact(&mut setup_bytes).map_err(io_err)?;
+    let setup_bytes = read_exact_bytes(&mut r, setup_len, "setup section")?;
     let setup = wire::decode_setup(&setup_bytes)
         .map_err(|e| StateError::Corrupt(format!("setup section: {e}")))?;
     let params = setup.params;
@@ -586,29 +902,55 @@ fn parse_raw(
         )));
     }
     check_geometry_lineage(&params, codec)?;
+    check_store_params(&params, codec, num_items)?;
+    check_backend_params(&params, &setup.backend_params)?;
 
     let cells_len = read_u64(&mut r)?;
-    let cells_len = usize::try_from(cells_len)
-        .map_err(|_| StateError::Corrupt("cells_len overflow".to_string()))?;
-    let expected = params.num_buckets as usize
-        * params.bucket_size as usize
-        * params.cells_per_slot() as usize;
+    // Both sides of a geometry-versus-`cells_len` comparison come from the
+    // file, so on their own they prove nothing about how much memory the
+    // file may ask for. The real bound is the file's own length: the
+    // cells, then the 8-byte checksum, are exactly what is left — and that
+    // equality is also what makes a short or over-long tail a rejection
+    // *before* the cell array is allocated, not an `UnexpectedEof` after.
+    let tail = r.remaining(total_len);
+    let implied_tail = cells_len.checked_mul(4).and_then(|c| c.checked_add(8));
+    if implied_tail != Some(tail) {
+        return Err(StateError::Corrupt(format!(
+            "cells_len {cells_len} implies a tail of cells plus the 8-byte checksum of {} bytes, \
+             but the file has {tail} bytes left",
+            implied_tail.map_or_else(|| "more than u64::MAX".to_string(), |n| n.to_string())
+        )));
+    }
+    let expected = u64::from(params.num_buckets)
+        .checked_mul(u64::from(params.bucket_size))
+        .and_then(|v| v.checked_mul(u64::from(params.cells_per_slot())))
+        .ok_or_else(|| {
+            StateError::Corrupt("the geometry's cell count overflows u64".to_string())
+        })?;
     if cells_len != expected {
         return Err(StateError::Corrupt(format!(
             "cells_len {cells_len} does not match the setup section's geometry ({expected} cells)"
         )));
     }
-    let mut cells = vec![0u32; cells_len];
+    let cells_len = usize::try_from(cells_len)
+        .map_err(|_| StateError::Corrupt("cells_len overflow".to_string()))?;
+    // `try_reserve_exact`, so an allocator that cannot satisfy a legitimate
+    // but oversized file is a `StateError`, never a process abort; the
+    // length is already bounded by the file's own size.
+    let mut cells: Vec<u32> = Vec::new();
+    cells
+        .try_reserve_exact(cells_len)
+        .map_err(|_| alloc_err(cells_len.saturating_mul(4), "cell array"))?;
     let mut buf = vec![0u8; CHUNK_CELLS * 4];
-    let mut filled = 0usize;
-    while filled < cells_len {
-        let take = (cells_len - filled).min(CHUNK_CELLS);
+    while cells.len() < cells_len {
+        let take = (cells_len - cells.len()).min(CHUNK_CELLS);
         let bytes = &mut buf[..take * 4];
         r.read_exact(bytes).map_err(io_err)?;
-        for (i, four) in bytes.chunks_exact(4).enumerate() {
-            cells[filled + i] = u32::from_le_bytes([four[0], four[1], four[2], four[3]]);
-        }
-        filled += take;
+        cells.extend(
+            bytes
+                .chunks_exact(4)
+                .map(|four| u32::from_le_bytes([four[0], four[1], four[2], four[3]])),
+        );
     }
 
     // The whole-file xxh3 covers every byte read so far. Read the stored
@@ -630,6 +972,8 @@ fn parse_raw(
         computed
     };
 
+    let mac = r.mac.take().map(state_mac::finish);
+
     // Anything after the cells (+ v2 checksum) is corruption, same
     // posture as the wire codecs' TrailingBytes.
     let mut probe = [0u8; 1];
@@ -649,6 +993,8 @@ fn parse_raw(
         num_items,
         complete,
         digest,
+        file_len: total_len,
+        mac,
     })
 }
 
@@ -686,16 +1032,6 @@ pub(crate) fn assemble(
         complete: raw.complete,
         digest: raw.digest,
     })
-}
-
-fn load_from(
-    reader: impl Read,
-    total_len: u64,
-    config: ikpir_common::SimpleConfig,
-    codec: &ValueCodec,
-) -> Result<LoadedState, StateError> {
-    let raw = parse_raw(reader, total_len, codec)?;
-    assemble(raw, config, *codec)
 }
 
 /// Errors from [`load_with_journal_restore`] — distinguishes the two
@@ -819,6 +1155,20 @@ fn apply_delta_in_place(
             ));
         };
         for (row, edits) in seg_deltas {
+            // Bound the row itself, before looking at its edits. The
+            // per-cell `get_mut` below only bounds a row that has at least
+            // one edit, so an edit-free out-of-range row would otherwise
+            // pass here and reach the hint patch (`server_patch_hint`),
+            // which asserts `row < n_rows` (a panic in debug builds, an
+            // out-of-range row in the replayed `tail_deltas` that seed
+            // `GET /delta` in release builds). The record checksum is
+            // unkeyed, so the row index is as attacker-chosen as any
+            // other field.
+            if *row >= segment_size {
+                return Err(format!(
+                    "row {row} >= segment size {segment_size} in segment {j}"
+                ));
+            }
             let row_base = *row as usize * row_width as usize;
             for (offset, cell_delta) in edits {
                 // The segment-slice bound below cannot catch an offset
@@ -856,6 +1206,99 @@ fn apply_delta_in_place(
     Ok(())
 }
 
+/// What [`replay_journal_onto`] produced.
+#[doc(hidden)]
+pub struct Replayed {
+    /// How many records were applied.
+    pub replayed: u64,
+    /// The most recent applied deltas, oldest first, capped at the caller's
+    /// `ring_capacity`.
+    pub tail: Vec<BlockDelta>,
+    /// Wall-clock time spent applying records (ADR-0037) — excludes the
+    /// one-off expansion of the per-segment hint material that precedes it,
+    /// exactly as the timer it replaced did.
+    pub elapsed: Duration,
+}
+
+/// Applies every valid record `reader` yields onto `raw`'s cells, hints,
+/// item count and block, in order — the replay loop of
+/// [`load_with_journal_restore`], carved out so the journal-replay fuzz
+/// target can drive it on a tiny real [`RawState`] (`#[doc(hidden)] pub` for
+/// that reason alone; production code reaches it only through
+/// [`load_with_journal_restore`]).
+///
+/// The caller has already matched the journal header against `raw`
+/// (`base_digest` and `base_block`); this function trusts nothing else a
+/// record carries: `num_items_after` is bounded by the slot count, and every
+/// cell edit is bounds- and range-checked by [`apply_delta_in_place`].
+///
+/// # Errors
+///
+/// [`RestoreError::ApplyFailure`] on a record that passed the reader's
+/// pre-apply checks but cannot be applied — `raw` is then torn mid-block
+/// and must not be used.
+#[doc(hidden)]
+pub fn replay_journal_onto<R: Read>(
+    raw: &mut RawState,
+    reader: &mut JournalReader<R>,
+    ring_capacity: usize,
+) -> Result<Replayed, RestoreError> {
+    let material: Vec<_> = raw
+        .setup
+        .backend_params
+        .iter()
+        .map(SimplePirBackend::expand_hint_material)
+        .collect();
+
+    let mut tail: std::collections::VecDeque<BlockDelta> = std::collections::VecDeque::new();
+    let mut replayed = 0u64;
+    // Timed separately from the base file's read and from store assembly
+    // (ADR-0037): this is specifically what the startup log's "journal
+    // replayed ... in Ns" line reports, so that number is never inflated by
+    // the (usually much larger, at the complete mainnet set) cost of reading
+    // the base file — a cost this feature does nothing to reduce.
+    let replay_started = Instant::now();
+
+    // The record checksum is unkeyed, so `num_items_after` is as
+    // attacker-chosen as the rest of the record; no store holds more items
+    // than slots.
+    let slots = u64::from(raw.setup.params.num_buckets) * u64::from(raw.setup.params.bucket_size);
+
+    for rec in reader.by_ref() {
+        if rec.num_items_after > slots {
+            return Err(RestoreError::ApplyFailure(format!(
+                "block {} claims {} items but the base's geometry has only {slots} slots",
+                rec.delta.block, rec.num_items_after
+            )));
+        }
+        apply_delta_in_place(&mut raw.cells, &raw.setup.params, &rec.delta)
+            .map_err(RestoreError::ApplyFailure)?;
+        for (j, seg_deltas) in rec.delta.per_segment.iter().enumerate() {
+            if !seg_deltas.is_empty() {
+                SimplePirBackend::server_patch_hint(
+                    &raw.setup.backend_params[j],
+                    &material[j],
+                    &mut raw.setup.hints[j],
+                    seg_deltas,
+                    HintPatchMode::EntryLevel,
+                );
+            }
+        }
+        raw.num_items = rec.num_items_after;
+        raw.setup.block = rec.delta.block;
+        replayed += 1;
+        tail.push_back(rec.delta);
+        while tail.len() > ring_capacity {
+            tail.pop_front();
+        }
+    }
+    Ok(Replayed {
+        replayed,
+        tail: tail.into_iter().collect(),
+        elapsed: replay_started.elapsed(),
+    })
+}
+
 /// Loads `path` and, if its journal (`crate::journal::journal_path_for(path)`)
 /// exists and its header matches this base's digest, replays every valid
 /// record onto the raw cells/hints *before* the store is constructed —
@@ -878,8 +1321,9 @@ pub fn load_with_journal_restore(
     config: ikpir_common::SimpleConfig,
     codec: &ValueCodec,
     ring_capacity: usize,
+    key: Option<&StateKey>,
 ) -> Result<RestoredState, RestoreError> {
-    let mut raw = load_raw(path, codec)?;
+    let mut raw = load_raw(path, codec, key)?;
     let base_block = raw.setup.block;
     let journal_path = journal::journal_path_for(path);
 
@@ -893,8 +1337,20 @@ pub fn load_with_journal_restore(
     let opened = (|| {
         let file = File::open(&journal_path).ok()?;
         let total_len = file.metadata().ok()?.len();
-        let (header, reader) =
-            JournalReader::open(BufReader::new(file), total_len, plaintext_bits, arity).ok()?;
+        let (header, reader) = match JournalReader::open(
+            BufReader::new(file),
+            total_len,
+            plaintext_bits,
+            arity,
+            key,
+        ) {
+            Ok(pair) => pair,
+            Err(e @ journal::JournalError::FormatMismatch(_)) => {
+                logln!("risepir-rpc: WARNING: {}: {e}", journal_path.display());
+                return None;
+            }
+            Err(_) => return None,
+        };
         if header.base_digest != raw.digest {
             return None;
         }
@@ -933,46 +1389,11 @@ pub fn load_with_journal_restore(
         });
     };
 
-    let material: Vec<_> = raw
-        .setup
-        .backend_params
-        .iter()
-        .map(SimplePirBackend::expand_hint_material)
-        .collect();
-
-    let mut tail: std::collections::VecDeque<BlockDelta> = std::collections::VecDeque::new();
-    let mut replayed = 0u64;
-    // Timed separately from the base file's read above and `assemble`
-    // below (ADR-0037): this is specifically what the startup log's
-    // "journal replayed ... in Ns" line now reports, so that number is
-    // never inflated by the (usually much larger, at the complete
-    // mainnet set) cost of reading the base file — a cost this feature
-    // does nothing to reduce.
-    let replay_started = Instant::now();
-
-    for rec in reader.by_ref() {
-        apply_delta_in_place(&mut raw.cells, &raw.setup.params, &rec.delta)
-            .map_err(RestoreError::ApplyFailure)?;
-        for (j, seg_deltas) in rec.delta.per_segment.iter().enumerate() {
-            if !seg_deltas.is_empty() {
-                SimplePirBackend::server_patch_hint(
-                    &raw.setup.backend_params[j],
-                    &material[j],
-                    &mut raw.setup.hints[j],
-                    seg_deltas,
-                    HintPatchMode::EntryLevel,
-                );
-            }
-        }
-        raw.num_items = rec.num_items_after;
-        raw.setup.block = rec.delta.block;
-        replayed += 1;
-        tail.push_back(rec.delta);
-        while tail.len() > ring_capacity {
-            tail.pop_front();
-        }
-    }
-    let replay_elapsed = replay_started.elapsed();
+    let Replayed {
+        replayed,
+        tail,
+        elapsed: replay_elapsed,
+    } = replay_journal_onto(&mut raw, &mut reader, ring_capacity)?;
 
     let scan_stop = reader.stop().cloned();
     let adopt_at = Some((reader.valid_end_offset(), reader.last_valid_height()));
@@ -981,7 +1402,7 @@ pub fn load_with_journal_restore(
         loaded,
         replayed,
         base_block,
-        tail_deltas: tail.into_iter().collect(),
+        tail_deltas: tail,
         adopt_at,
         scan_stop,
         replay_elapsed,
@@ -1059,12 +1480,12 @@ mod tests {
 
         let before = server.setup();
         let path = tmp("roundtrip.bin");
-        save(&server, &codec(), true, &path).unwrap();
+        save(&server, &codec(), true, &path, None).unwrap();
         let LoadedState {
             server: mut reloaded,
             complete,
             ..
-        } = load(&path, SimpleConfig::with_lwe_dim(256), &codec()).unwrap();
+        } = load(&path, SimpleConfig::with_lwe_dim(256), &codec(), None).unwrap();
         std::fs::remove_file(&path).unwrap();
 
         assert!(complete);
@@ -1108,8 +1529,8 @@ mod tests {
     fn partial_flag_survives() {
         let server = small_server();
         let path = tmp("partial.bin");
-        save(&server, &codec(), false, &path).unwrap();
-        let loaded = load(&path, SimpleConfig::with_lwe_dim(256), &codec()).unwrap();
+        save(&server, &codec(), false, &path, None).unwrap();
+        let loaded = load(&path, SimpleConfig::with_lwe_dim(256), &codec(), None).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(!loaded.complete);
     }
@@ -1123,7 +1544,7 @@ mod tests {
     fn mid_cells_bit_flip_rejected_by_checksum() {
         let server = small_server();
         let path = tmp("bitflip.bin");
-        save(&server, &codec(), true, &path).unwrap();
+        save(&server, &codec(), true, &path, None).unwrap();
 
         let mut bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -1167,7 +1588,7 @@ mod tests {
             })
             .unwrap();
         let path = tmp("legacy.bin");
-        save(&server, &codec(), false, &path).unwrap();
+        save(&server, &codec(), false, &path, None).unwrap();
         let v3 = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
 
@@ -1199,7 +1620,7 @@ mod tests {
                         "must be refused for its lineage, not misreported as corruption: {msg}"
                     );
                 }
-                Err(StateError::Io(msg)) => {
+                Err(StateError::Io(msg) | StateError::Auth(msg)) => {
                     panic!("{version} must be rejected as Corrupt, not Io: {msg}")
                 }
                 Ok(_) => {
@@ -1215,7 +1636,7 @@ mod tests {
     fn oversized_setup_len_rejected_without_allocation() {
         let server = small_server();
         let path = tmp("oversize.bin");
-        save(&server, &codec(), true, &path).unwrap();
+        save(&server, &codec(), true, &path, None).unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
 
@@ -1235,28 +1656,28 @@ mod tests {
     fn codec_mismatch_and_corruption_rejected() {
         let server = small_server();
         let path = tmp("reject.bin");
-        save(&server, &codec(), true, &path).unwrap();
+        save(&server, &codec(), true, &path, None).unwrap();
 
         let wrong = ValueCodec {
             key_tag_bits: 16,
             ..codec()
         };
         assert!(matches!(
-            load(&path, SimpleConfig::with_lwe_dim(256), &wrong),
+            load(&path, SimpleConfig::with_lwe_dim(256), &wrong, None),
             Err(StateError::Corrupt(_))
         ));
 
         // Truncated file: cut the last 100 bytes.
         let bytes = std::fs::read(&path).unwrap();
         std::fs::write(&path, &bytes[..bytes.len() - 100]).unwrap();
-        assert!(load(&path, SimpleConfig::with_lwe_dim(256), &codec()).is_err());
+        assert!(load(&path, SimpleConfig::with_lwe_dim(256), &codec(), None).is_err());
 
         // Bad magic.
         let mut bad = bytes.clone();
         bad[0] ^= 0xFF;
         std::fs::write(&path, &bad).unwrap();
         assert!(matches!(
-            load(&path, SimpleConfig::with_lwe_dim(256), &codec()),
+            load(&path, SimpleConfig::with_lwe_dim(256), &codec(), None),
             Err(StateError::Corrupt(_))
         ));
 
@@ -1265,7 +1686,7 @@ mod tests {
         long.push(0);
         std::fs::write(&path, &long).unwrap();
         assert!(matches!(
-            load(&path, SimpleConfig::with_lwe_dim(256), &codec()),
+            load(&path, SimpleConfig::with_lwe_dim(256), &codec(), None),
             Err(StateError::Corrupt(_))
         ));
 
@@ -1274,13 +1695,21 @@ mod tests {
 
     #[test]
     fn acquire_state_path_refuses_sibling_suffixed_paths() {
-        for reserved in ["journal", "tmp", "lock", "audit", "halted", "quarantine"] {
+        for reserved in [
+            "journal",
+            "tmp",
+            "lock",
+            "audit",
+            "halted",
+            "quarantine",
+            "mac",
+        ] {
             let path = std::env::temp_dir().join(format!(
                 "risepir-state-{}-selfclobber.{reserved}",
                 std::process::id()
             ));
             match acquire_state_path(&path) {
-                Err(StateError::Io(msg)) => {
+                Err(StateError::Io(msg) | StateError::Auth(msg)) => {
                     assert!(
                         msg.contains(&format!(".{reserved}")),
                         "must name the collision: {msg}"
@@ -1306,7 +1735,7 @@ mod tests {
         // `try_lock` from this same process conflicts exactly like a
         // second process would.
         match acquire_state_path(&path) {
-            Err(StateError::Io(msg)) => {
+            Err(StateError::Io(msg) | StateError::Auth(msg)) => {
                 assert!(
                     msg.contains("another process"),
                     "must explain the conflict: {msg}"
@@ -1454,7 +1883,7 @@ mod tests {
                      fallback (which would prove the check ran too late): {msg}"
                 );
             }
-            Err(StateError::Io(msg)) => {
+            Err(StateError::Io(msg) | StateError::Auth(msg)) => {
                 panic!("a state file from a different arity lineage must be rejected as Corrupt, not Io: {msg}")
             }
             // `LoadedState` has no `Debug` impl (not needed anywhere else),
@@ -1475,65 +1904,132 @@ mod tests {
     /// above hand-assembles its own because it must also fake a 3-ary
     /// `SchemeKind` this crate's `Server` alias can no longer produce.)
     fn state_bytes_at(params: CuckooParams, codec: &ValueCodec) -> Vec<u8> {
-        use ikpir_common::backend::simple::{SimpleHint, SimpleServerParams};
-
         assert_eq!(
             codec.value_bits(),
             params.value_bits,
             "fixture: codec must match params"
         );
-        let arity = params.arity();
-        let lwe_dim = 4u32;
-        let reshape_row_width = 6u32;
-        let backend_params: Vec<SimpleServerParams> = (0..arity)
-            .map(|i| SimpleServerParams {
-                params: SimpleParams::new(
-                    lwe_dim,
-                    params.plaintext_bits,
-                    SimpleParams::DEFAULT_SIGMA,
-                    [i as u8; 16],
-                ),
-                n_rows: 10,
-                row_width: 3,
-                k: 2,
-                reshape_rows: 5,
-                reshape_row_width,
-            })
-            .collect();
-        let hints: Vec<SimpleHint> = (0..arity)
-            .map(|i| SimpleHint {
-                data: (0..lwe_dim * reshape_row_width)
-                    .map(|j| (i as u32) * 1_000 + j)
+        seal(codec, &Parts::consistent(params))
+    }
+
+    /// Every field a state file carries, so a test can break exactly one.
+    /// [`Parts::consistent`] derives the backend params from the geometry
+    /// the way `server_setup` does (`n_rows = num_buckets / arity`,
+    /// `row_width = bucket_size * cells_per_slot`, the reshape from
+    /// `try_reshape_dims`), so an unmodified fixture is accepted by the
+    /// loader and a modified one is rejected for the modification alone.
+    struct Parts {
+        params: CuckooParams,
+        backend: Vec<ikpir_common::backend::simple::SimpleServerParams>,
+        num_items: u64,
+        block: u64,
+    }
+
+    impl Parts {
+        fn consistent(params: CuckooParams) -> Self {
+            let arity = params.arity();
+            let n_rows = params.segment_size();
+            let row_width = params.bucket_size * params.cells_per_slot();
+            let (k, reshape_rows, reshape_row_width) =
+                risepir_proto::try_reshape_dims(n_rows, row_width).expect("fixture reshape");
+            let backend = (0..arity)
+                .map(|i| ikpir_common::backend::simple::SimpleServerParams {
+                    params: SimpleParams::new(
+                        4,
+                        params.plaintext_bits,
+                        SimpleParams::DEFAULT_SIGMA,
+                        [i as u8; 16],
+                    ),
+                    n_rows,
+                    row_width,
+                    k,
+                    reshape_rows,
+                    reshape_row_width,
+                })
+                .collect();
+            Self {
+                params,
+                backend,
+                num_items: 0,
+                block: 0,
+            }
+        }
+
+        fn cells_len(&self) -> u64 {
+            u64::from(self.params.num_buckets)
+                * u64::from(self.params.bucket_size)
+                * u64::from(self.params.cells_per_slot())
+        }
+    }
+
+    /// Serializes `parts` as a sealed (correct whole-file xxh3) state file.
+    /// The hints are sized `lwe_dim * reshape_row_width` from whatever the
+    /// backend params say — the one cross-field relation `decode_setup`
+    /// itself enforces — so a hostile backend param reaches the loader's
+    /// own checks instead of dying in the wire decoder.
+    fn seal(codec: &ValueCodec, parts: &Parts) -> Vec<u8> {
+        use ikpir_common::backend::simple::SimpleHint;
+
+        let hints: Vec<SimpleHint> = parts
+            .backend
+            .iter()
+            .enumerate()
+            .map(|(i, sp)| SimpleHint {
+                data: (0..u64::from(sp.params.lwe_dim) * u64::from(sp.reshape_row_width))
+                    .map(|j| (i as u32) * 1_000 + j as u32)
                     .collect(),
             })
             .collect();
         let setup_bytes = wire::encode_setup(&SetupBundle {
-            params,
-            backend_params,
+            params: parts.params,
+            backend_params: parts.backend.clone(),
             hints,
-            block: 0,
+            block: parts.block,
         });
-        let cells_len = params.num_buckets as usize
-            * params.bucket_size as usize
-            * params.cells_per_slot() as usize;
+        let mut bytes = header(codec, parts.num_items, &setup_bytes);
+        bytes.extend_from_slice(&parts.cells_len().to_le_bytes());
+        // Zero cells, then 8 placeholder bytes that `reseal` overwrites.
+        bytes.resize(bytes.len() + parts.cells_len() as usize * 4 + 8, 0);
+        reseal(&mut bytes);
+        bytes
+    }
 
+    /// Everything up to (not including) the `cells_len` field.
+    fn header(codec: &ValueCodec, num_items: u64, setup_bytes: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(MAGIC);
         bytes.push(1); // complete
         for w in [codec.key_tag_bits, codec.balance_bits, codec.checksum_bits] {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
-        bytes.extend_from_slice(&0u64.to_le_bytes()); // num_items
+        bytes.extend_from_slice(&num_items.to_le_bytes());
         bytes.extend_from_slice(&(setup_bytes.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&setup_bytes);
-        bytes.extend_from_slice(&(cells_len as u64).to_le_bytes());
-        for _ in 0..cells_len {
-            bytes.extend_from_slice(&0u32.to_le_bytes());
-        }
-        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-        hasher.update(&bytes);
-        bytes.extend_from_slice(&hasher.digest().to_le_bytes());
+        bytes.extend_from_slice(setup_bytes);
         bytes
+    }
+
+    /// Replaces the trailing 8 bytes with the xxh3 of everything before
+    /// them — what anyone who can write the file can do, the checksum being
+    /// unkeyed.
+    fn reseal(bytes: &mut Vec<u8>) {
+        bytes.truncate(bytes.len() - 8);
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        hasher.update(bytes);
+        bytes.extend_from_slice(&hasher.digest().to_le_bytes());
+    }
+
+    fn load_err(bytes: &[u8]) -> StateError {
+        match load_bytes(bytes, SimpleConfig::with_lwe_dim(256), &codec()) {
+            Err(e) => e,
+            Ok(_) => panic!("the file must not load"),
+        }
+    }
+
+    fn corrupt_msg(bytes: &[u8]) -> String {
+        match load_err(bytes) {
+            StateError::Corrupt(m) => m,
+            other => panic!("must be a Corrupt rejection, got {other}"),
+        }
     }
 
     /// [`CuckooParams`] for the geometry *this binary* builds at
@@ -1630,7 +2126,9 @@ mod tests {
                      (which would prove the check ran after the cells were read): {msg}"
                 );
             }
-            Err(StateError::Io(msg)) => panic!("must be rejected as Corrupt, not Io: {msg}"),
+            Err(StateError::Io(msg) | StateError::Auth(msg)) => {
+                panic!("must be rejected as Corrupt, not Io: {msg}")
+            }
             Ok(_) => panic!("a state file from a different fingerprint lineage must not load"),
         }
     }
@@ -1659,8 +2157,274 @@ mod tests {
                     "must be rejected before the cells section is read: {msg}"
                 );
             }
-            Err(StateError::Io(msg)) => panic!("must be rejected as Corrupt, not Io: {msg}"),
+            Err(StateError::Io(msg) | StateError::Auth(msg)) => {
+                panic!("must be rejected as Corrupt, not Io: {msg}")
+            }
             Ok(_) => panic!("a state file from a different plaintext_bits lineage must not load"),
         }
+    }
+
+    // ── #78: the loader bounds every in-file count and cross-checks params ──
+
+    fn parts_at(num_buckets: u32) -> Parts {
+        Parts::consistent(deployed_params_at(num_buckets, &codec()))
+    }
+
+    /// Positive control for everything below: without it a loader that
+    /// rejected every file would pass every rejection test.
+    #[test]
+    fn consistent_fixture_loads_at_several_sizes() {
+        for num_buckets in [4u32, 64, 128, 1024, 4096] {
+            let mut parts = parts_at(num_buckets);
+            parts.num_items = u64::from(num_buckets); // well under the slot count
+            parts.block = 17;
+            let bytes = seal(&codec(), &parts);
+            let loaded = load_bytes(&bytes, SimpleConfig::with_lwe_dim(256), &codec())
+                .unwrap_or_else(|e| panic!("num_buckets {num_buckets} must load: {e}"));
+            assert_eq!(loaded.server.num_items(), u64::from(num_buckets));
+            assert_eq!(loaded.server.setup().block, 17);
+        }
+    }
+
+    /// `num_items` equal to the slot count is the legal maximum.
+    #[test]
+    fn num_items_equal_to_slot_count_loads() {
+        let mut parts = parts_at(128);
+        parts.num_items = 128 * u64::from(parts.params.bucket_size);
+        let bytes = seal(&codec(), &parts);
+        assert!(load_bytes(&bytes, SimpleConfig::with_lwe_dim(256), &codec()).is_ok());
+    }
+
+    /// The cells section must be exactly what is left of the file: a file
+    /// that ends early, runs long, or claims a length that overflows is a
+    /// `Corrupt` naming the tail, decided before the cell array is sized.
+    #[test]
+    fn cells_len_not_matching_remaining_bytes_is_rejected() {
+        let good = seal(&codec(), &parts_at(128));
+        assert!(load_bytes(&good, SimpleConfig::with_lwe_dim(256), &codec()).is_ok());
+
+        // Four cells short, `cells_len` intact.
+        let mut short = good.clone();
+        short.drain(short.len() - 8 - 16..short.len() - 8);
+        reseal(&mut short);
+        let m = corrupt_msg(&short);
+        assert!(m.contains("implies a tail"), "{m}");
+
+        // Four bytes of trailing junk after the checksum.
+        let mut long = good.clone();
+        long.extend_from_slice(&[0u8; 4]);
+        let m = corrupt_msg(&long);
+        assert!(m.contains("implies a tail"), "{m}");
+
+        // `cells_len` so large that `cells_len * 4` overflows u64.
+        let parts = parts_at(128);
+        let setup_len =
+            u64::from_le_bytes(good[5 + 1 + 12 + 8..5 + 1 + 12 + 16].try_into().unwrap());
+        let off = 5 + 1 + 12 + 16 + setup_len as usize;
+        assert_eq!(
+            u64::from_le_bytes(good[off..off + 8].try_into().unwrap()),
+            parts.cells_len()
+        );
+        let mut huge = good.clone();
+        huge[off..off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        reseal(&mut huge);
+        let m = corrupt_msg(&huge);
+        assert!(m.contains("implies a tail"), "{m}");
+    }
+
+    /// A setup length that fits the file but leaves no room for the
+    /// `cells_len` field and checksum is refused on the remaining-bytes
+    /// bound, not the total.
+    #[test]
+    fn setup_len_is_bounded_by_the_remaining_bytes() {
+        let good = seal(&codec(), &parts_at(128));
+        let off = 5 + 1 + 12 + 8;
+        let mut bad = good.clone();
+        // Claims every byte after the length field, i.e. more than the 16
+        // that must stay for `cells_len` and the checksum.
+        let claim = (good.len() - off - 8) as u64;
+        bad[off..off + 8].copy_from_slice(&claim.to_le_bytes());
+        let m = corrupt_msg(&bad);
+        assert!(m.contains("exceeds the file's remaining size"), "{m}");
+    }
+
+    /// Every backend parameter that the geometry determines is checked
+    /// against the geometry. Each case is otherwise a perfectly valid,
+    /// correctly checksummed file.
+    #[test]
+    fn hostile_backend_params_are_rejected_by_field() {
+        type Mutation = fn(&mut ikpir_common::backend::simple::SimpleServerParams);
+        let cases: [(&str, Mutation); 7] = [
+            ("n_rows", |sp| sp.n_rows += 1),
+            ("row_width", |sp| sp.row_width += 1),
+            ("k", |sp| sp.k += 1),
+            ("reshape_rows", |sp| sp.reshape_rows += 1),
+            ("reshape_row_width", |sp| sp.reshape_row_width += 1),
+            ("plaintext_bits", |sp| {
+                sp.params = SimpleParams::new(
+                    sp.params.lwe_dim,
+                    sp.params.plaintext_bits - 1,
+                    SimpleParams::DEFAULT_SIGMA,
+                    sp.params.seed,
+                )
+            }),
+            ("lwe_dim", |sp| {
+                sp.params = SimpleParams::new(
+                    MAX_LWE_DIM + 1,
+                    sp.params.plaintext_bits,
+                    SimpleParams::DEFAULT_SIGMA,
+                    sp.params.seed,
+                )
+            }),
+        ];
+        for segment in 0..2 {
+            for (field, mutate) in cases {
+                let mut parts = parts_at(128);
+                mutate(&mut parts.backend[segment]);
+                let m = corrupt_msg(&seal(&codec(), &parts));
+                assert!(
+                    m.contains(field) && m.contains(&format!("segment {segment}")),
+                    "segment {segment}, {field}: {m}"
+                );
+            }
+        }
+    }
+
+    /// The attack the cross-check exists for: a valid-looking small file
+    /// whose setup section asks for an `R x lwe_dim` matrix of 2^27 cells
+    /// (512 MiB) with a zero-length hint. Must be a `Corrupt` before
+    /// `Server::from_parts` is reached (`tests/state_alloc.rs` proves the
+    /// allocation side of this).
+    #[test]
+    fn huge_reshape_and_lwe_dim_are_rejected_before_expanding_a() {
+        let mut parts = parts_at(128);
+        for sp in &mut parts.backend {
+            sp.params = SimpleParams::new(
+                1 << 14,
+                sp.params.plaintext_bits,
+                SimpleParams::DEFAULT_SIGMA,
+                sp.params.seed,
+            );
+            sp.reshape_rows = 1 << 13;
+            sp.reshape_row_width = 0; // a zero-length hint satisfies decode_setup
+        }
+        let m = corrupt_msg(&seal(&codec(), &parts));
+        assert!(m.contains("backend params"), "{m}");
+    }
+
+    /// `value_bits` in the setup section must be the codec's: an 8-bit
+    /// difference used to reach an `assert_eq!` in `Server::from_parts`
+    /// (a panic), a 1-bit one passed and changed `cells_per_slot`.
+    #[test]
+    fn value_bits_mismatch_in_params_is_rejected_not_panicked() {
+        for delta in [1u32, 8] {
+            let mut parts = parts_at(128);
+            parts.params.value_bits += delta;
+            let m = corrupt_msg(&seal(&codec(), &parts));
+            assert!(m.contains("value_bits"), "delta {delta}: {m}");
+        }
+    }
+
+    #[test]
+    fn num_items_above_slot_count_is_rejected() {
+        let mut parts = parts_at(128);
+        parts.num_items = 128 * u64::from(parts.params.bucket_size) + 1;
+        let m = corrupt_msg(&seal(&codec(), &parts));
+        assert!(m.contains("only") && m.contains("slots"), "{m}");
+        parts.num_items = u64::MAX;
+        assert!(corrupt_msg(&seal(&codec(), &parts)).contains("slots"));
+    }
+
+    /// `from_cells` also requires a power of two, but only after the whole
+    /// cell array has been read; the loader says so before the cells.
+    #[test]
+    fn non_power_of_two_num_buckets_is_rejected_before_cells() {
+        for num_buckets in [6u32, 96] {
+            let geom = Geometry::for_num_buckets(
+                num_buckets,
+                STORE_ARITY as u32,
+                crate::mainnet::BUCKET_SIZE,
+                crate::mainnet::FINGERPRINT_BITS,
+                &codec(),
+                Backend::Simple,
+            );
+            let Ok(geom) = geom else { continue };
+            let params = CuckooParams {
+                scheme_kind: segmented_cuckoo::SchemeKind::Segmented2ary,
+                num_buckets,
+                bucket_size: geom.bucket_size,
+                fingerprint_bits: geom.fingerprint_bits,
+                value_bits: geom.value_bits,
+                plaintext_bits: geom.plaintext_bits,
+            };
+            let m = corrupt_msg(&seal(&codec(), &Parts::consistent(params)));
+            assert!(m.contains("power of two"), "num_buckets {num_buckets}: {m}");
+        }
+    }
+
+    /// The local re-derivation is only as good as its agreement with what
+    /// the pinned primitive's `server_setup` actually produces. A real
+    /// server's setup must pass `check_backend_params` and equal the
+    /// re-derived reshape field by field, at several geometries, so drift
+    /// in a future IKPIR tag fails here instead of rejecting a good file
+    /// at startup.
+    #[test]
+    fn reshape_rederivation_matches_server_setup() {
+        for num_buckets in [4u32, 64, 256, 4096, 1 << 14] {
+            let codec = codec();
+            let params = deployed_params_at(num_buckets, &codec);
+            let store = Segmented2aryCuckooKVStore::new(
+                num_buckets,
+                params.bucket_size,
+                params.fingerprint_bits,
+                params.value_bits,
+                params.plaintext_bits,
+            )
+            .unwrap();
+            let server = Server::new(store, SimpleConfig::with_lwe_dim(32), codec, 0);
+            let setup = server.setup();
+            check_backend_params(&setup.params, &setup.backend_params)
+                .unwrap_or_else(|e| panic!("num_buckets {num_buckets}: real setup rejected: {e}"));
+            let row_width = params.bucket_size * params.cells_per_slot();
+            let expected = risepir_proto::try_reshape_dims(num_buckets / 2, row_width).unwrap();
+            for sp in &setup.backend_params {
+                assert_eq!(sp.n_rows, num_buckets / 2);
+                assert_eq!(sp.row_width, row_width);
+                assert_eq!((sp.k, sp.reshape_rows, sp.reshape_row_width), expected);
+            }
+        }
+    }
+
+    /// The live deployment's shape, computed arithmetically (no 24 GB
+    /// allocation): 2^26 buckets at the deployed codec, `row_width` 88,
+    /// `(k, R, C) = (617, 54_384, 54_296)`, `lwe_dim` 1275. The structural
+    /// checks must accept it.
+    #[test]
+    fn deployed_shape_passes_the_backend_param_check() {
+        let codec = ValueCodec {
+            key_tag_bits: 32,
+            balance_bits: 96,
+            checksum_bits: 16,
+        };
+        let params = deployed_params_at(1 << 26, &codec);
+        assert_eq!(params.bucket_size * params.cells_per_slot(), 88);
+        let backend: Vec<_> = (0..2)
+            .map(|i| ikpir_common::backend::simple::SimpleServerParams {
+                params: SimpleParams::new(
+                    1275,
+                    params.plaintext_bits,
+                    SimpleParams::DEFAULT_SIGMA,
+                    [i as u8; 16],
+                ),
+                n_rows: 1 << 25,
+                row_width: 88,
+                k: 617,
+                reshape_rows: 54_384,
+                reshape_row_width: 54_296,
+            })
+            .collect();
+        check_geometry_lineage(&params, &codec).unwrap();
+        check_store_params(&params, &codec, 207_700_000).unwrap();
+        check_backend_params(&params, &backend).unwrap();
     }
 }

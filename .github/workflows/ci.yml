@@ -67,6 +67,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          # The fuzz crate is its own workspace (own target dir and lockfile),
+          # so it needs its own cache entry.
+          workspaces: |
+            .
+            fuzz
       # First check in the job: it is the cheapest one here and needs no
       # compilation, so a formatting slip fails in seconds instead of after
       # clippy and the test suite. `rustfmt.toml` holds the settings.
@@ -78,6 +84,16 @@ jobs:
         run: cargo test --workspace
       - name: rustdoc (deny warnings)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+      - name: fuzz targets still build
+        # PR CI never compiled `fuzz/` (only the nightly job did, and it is
+        # not a merge gate), so an API change under a target broke the
+        # fuzzers silently until the next night (#78). `cargo check` on
+        # stable is enough to catch that drift: it type-checks every target
+        # and the harnesses they share with `tests/fuzz_seeds.rs`. `--locked`
+        # also fails if `fuzz/Cargo.lock` has fallen out of step with the
+        # manifests, which `cargo fuzz` would otherwise paper over by
+        # rewriting it. Cheap, no nightly toolchain, no cargo-fuzz.
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
       - name: browser client compiles for its real target
         # The host-target build above already covers risepir-wasm's rlib;
         # this catches what only wasm32 can — above all the getrandom

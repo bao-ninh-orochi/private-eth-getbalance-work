@@ -16,7 +16,7 @@ use ikpir_common::backend::simple::SimpleParams;
 use ikpir_common::pir_params::simple_max_plaintext_bits;
 use ikpir_common::SimpleConfig;
 use risepir_http::{wire, NodeState};
-use risepir_proto::{keccak256, BlockDelta, BlockUpdate, ValueCodec};
+use risepir_proto::{keccak256, BlockDelta, BlockUpdate, SegmentRowDeltas, ValueCodec};
 use risepir_rpc::journal::{journal_path_for, JournalError, JournalWriter, ScanStop};
 use risepir_rpc::state::{self, LoadedState, RestoreError, Server};
 use risepir_server::DeltaRing;
@@ -105,13 +105,13 @@ async fn journal_replay_matches_live_apply() {
     const N: u64 = 30;
     let base_path = tmp("replay-base.bin");
     let server = small_server();
-    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
 
     let node = NodeState::new(server, DeltaRing::new(64), true);
     let plaintext_bits = node.with_server(|s| s.params().plaintext_bits).await;
     let journal_path = journal_path_for(&base_path);
     let mut writer =
-        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits).unwrap();
+        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits, None).unwrap();
     for b in 1..=N {
         let (delta, _) = node.apply_block(&update_for(b)).await.unwrap();
         let n_items = node.with_server(|s| s.num_items()).await;
@@ -130,9 +130,14 @@ async fn journal_replay_matches_live_apply() {
         })
         .await;
 
-    let restored =
-        state::load_with_journal_restore(&base_path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
-            .unwrap();
+    let restored = state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    )
+    .unwrap();
     assert_eq!(restored.replayed, N);
     assert_eq!(restored.base_block, 0);
     assert_eq!(
@@ -203,13 +208,13 @@ async fn rejected_block_keeps_num_items_exact_through_save_and_replay() {
     let base_path = tmp("rejected-base.bin");
     let saved_path = tmp("rejected-saved.bin");
     let server = small_server();
-    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
 
     let node = NodeState::new(server, DeltaRing::new(64), true);
     let plaintext_bits = node.with_server(|s| s.params().plaintext_bits).await;
     let journal_path = journal_path_for(&base_path);
     let mut writer =
-        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits).unwrap();
+        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits, None).unwrap();
 
     let mut model: HashMap<[u8; 32], u128> = HashMap::new();
     let mut rejected = 0;
@@ -263,15 +268,21 @@ async fn rejected_block_keeps_num_items_exact_through_save_and_replay() {
     assert!(rejected >= 5, "the test must actually exercise rejection");
 
     // Save path: the live (rolled-back-and-continued) server's num_items.
-    node.with_server(|s| state::save(s, &codec(), true, &saved_path).unwrap())
+    node.with_server(|s| state::save(s, &codec(), true, &saved_path, None).unwrap())
         .await;
-    let reloaded = state::load(&saved_path, SimpleConfig::with_lwe_dim(256), &codec()).unwrap();
+    let reloaded =
+        state::load(&saved_path, SimpleConfig::with_lwe_dim(256), &codec(), None).unwrap();
     assert_eq!(reloaded.server.num_items(), model.len() as u64);
 
     // Journal path: replay onto the genesis base.
-    let restored =
-        state::load_with_journal_restore(&base_path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
-            .unwrap();
+    let restored = state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    )
+    .unwrap();
     assert_eq!(restored.replayed, N);
     assert_eq!(restored.loaded.server.num_items(), model.len() as u64);
 
@@ -316,7 +327,7 @@ async fn recovery_drill_after_a_save_and_a_crash_restores_to_the_last_applied_bl
     );
 
     // The full save: what a --journal-restore restart's *base* will be.
-    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
 
     // Phase 2: hand the post-save server to a live NodeState and keep
     // applying — recorded ONLY in the journal from here on, exactly the
@@ -324,8 +335,14 @@ async fn recovery_drill_after_a_save_and_a_crash_restores_to_the_last_applied_bl
     let node = NodeState::new(server, DeltaRing::new(64), true);
     let plaintext_bits = node.with_server(|s| s.params().plaintext_bits).await;
     let journal_path = journal_path_for(&base_path);
-    let mut writer =
-        JournalWriter::create(&journal_path, report.digest, BEFORE_SAVE, plaintext_bits).unwrap();
+    let mut writer = JournalWriter::create(
+        &journal_path,
+        report.digest,
+        BEFORE_SAVE,
+        plaintext_bits,
+        None,
+    )
+    .unwrap();
     for b in (BEFORE_SAVE + 1)..=last_applied {
         let (delta, _) = node.apply_block(&update_for(b)).await.unwrap();
         let n_items = node.with_server(|s| s.num_items()).await;
@@ -354,9 +371,14 @@ async fn recovery_drill_after_a_save_and_a_crash_restores_to_the_last_applied_bl
 
     // The restart: the exact --journal-restore-on code path, against
     // nothing but the base file + journal left on disk.
-    let restored =
-        state::load_with_journal_restore(&base_path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
-            .unwrap();
+    let restored = state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    )
+    .unwrap();
     assert_eq!(
         restored.replayed, AFTER_SAVE,
         "every post-save block must have replayed"
@@ -435,13 +457,13 @@ async fn recovery_drill_after_a_save_and_a_crash_restores_to_the_last_applied_bl
 async fn torn_tail_restores_to_last_good_height_then_recovers() {
     let base_path = tmp("torn-base.bin");
     let server = small_server();
-    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
     let node = NodeState::new(server, DeltaRing::new(64), true);
     let plaintext_bits = node.with_server(|s| s.params().plaintext_bits).await;
     let journal_path = journal_path_for(&base_path);
 
     let mut writer =
-        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits).unwrap();
+        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits, None).unwrap();
     for b in 1..=5u64 {
         let (delta, _) = node.apply_block(&update_for(b)).await.unwrap();
         let n_items = node.with_server(|s| s.num_items()).await;
@@ -453,9 +475,14 @@ async fn torn_tail_restores_to_last_good_height_then_recovers() {
     bytes.truncate(bytes.len() - 4); // cut into the last record
     std::fs::write(&journal_path, &bytes).unwrap();
 
-    let restored =
-        state::load_with_journal_restore(&base_path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
-            .unwrap();
+    let restored = state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    )
+    .unwrap();
     assert_eq!(restored.replayed, 4, "the torn 5th record must not be used");
     assert_eq!(restored.loaded.server.block(), 4);
     assert!(matches!(restored.scan_stop, Some(ScanStop::Invalid { .. })));
@@ -465,7 +492,7 @@ async fn torn_tail_restores_to_last_good_height_then_recovers() {
     assert_eq!(end_height, 4);
 
     let mut writer2 =
-        JournalWriter::adopt(&journal_path, plaintext_bits, end_offset, end_height).unwrap();
+        JournalWriter::adopt(&journal_path, plaintext_bits, end_offset, end_height, None).unwrap();
     let mut resumed_server = restored.loaded.server;
     for b in 5..=8u64 {
         let delta = resumed_server.apply_block(&update_for(b)).unwrap();
@@ -473,9 +500,14 @@ async fn torn_tail_restores_to_last_good_height_then_recovers() {
     }
     drop(writer2);
 
-    let restored2 =
-        state::load_with_journal_restore(&base_path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
-            .unwrap();
+    let restored2 = state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    )
+    .unwrap();
     assert_eq!(
         restored2.replayed, 8,
         "adopt + further appends must restore cleanly again"
@@ -494,13 +526,13 @@ async fn torn_tail_restores_to_last_good_height_then_recovers() {
 async fn mid_file_corruption_stops_replay_there() {
     let base_path = tmp("corrupt-base.bin");
     let server = small_server();
-    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
     let node = NodeState::new(server, DeltaRing::new(64), true);
     let plaintext_bits = node.with_server(|s| s.params().plaintext_bits).await;
     let journal_path = journal_path_for(&base_path);
 
     let mut writer =
-        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits).unwrap();
+        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits, None).unwrap();
     for b in 1..=6u64 {
         let (delta, _) = node.apply_block(&update_for(b)).await.unwrap();
         let n_items = node.with_server(|s| s.num_items()).await;
@@ -513,9 +545,14 @@ async fn mid_file_corruption_stops_replay_there() {
     bytes[flip_at] ^= 0x01;
     std::fs::write(&journal_path, &bytes).unwrap();
 
-    let restored =
-        state::load_with_journal_restore(&base_path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
-            .unwrap();
+    let restored = state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    )
+    .unwrap();
     assert!(
         restored.replayed < 6,
         "the corruption must have stopped replay before all 6 records"
@@ -544,15 +581,27 @@ async fn base_mismatch_falls_back_to_plain_load() {
     let base_path = tmp("mismatch-base.bin");
     let server = small_server();
     let plaintext_bits = server.params().plaintext_bits;
-    let _report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let _report = state::save(&server, &codec(), true, &base_path, None).unwrap();
     let journal_path = journal_path_for(&base_path);
 
     // A journal bound to a wholly different digest/height.
-    JournalWriter::create(&journal_path, 0xDEAD_BEEF_0000_0001, 999, plaintext_bits).unwrap();
+    JournalWriter::create(
+        &journal_path,
+        0xDEAD_BEEF_0000_0001,
+        999,
+        plaintext_bits,
+        None,
+    )
+    .unwrap();
 
-    let restored =
-        state::load_with_journal_restore(&base_path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
-            .unwrap();
+    let restored = state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    )
+    .unwrap();
     assert_eq!(restored.replayed, 0);
     assert_eq!(restored.tail_deltas.len(), 0);
     assert!(restored.adopt_at.is_none());
@@ -574,13 +623,13 @@ async fn base_mismatch_falls_back_to_plain_load() {
 async fn gap_is_refused_at_append_time_and_replay_stops_at_the_prefix() {
     let base_path = tmp("gap-base.bin");
     let server = small_server();
-    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
     let node = NodeState::new(server, DeltaRing::new(64), true);
     let plaintext_bits = node.with_server(|s| s.params().plaintext_bits).await;
     let journal_path = journal_path_for(&base_path);
 
     let mut writer =
-        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits).unwrap();
+        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits, None).unwrap();
     let (d1, _) = node.apply_block(&update_for(1)).await.unwrap();
     let n1 = node.with_server(|s| s.num_items()).await;
     writer.append(&d1, n1).unwrap();
@@ -598,9 +647,14 @@ async fn gap_is_refused_at_append_time_and_replay_stops_at_the_prefix() {
     }
     drop(writer);
 
-    let restored =
-        state::load_with_journal_restore(&base_path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
-            .unwrap();
+    let restored = state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    )
+    .unwrap();
     assert_eq!(
         restored.replayed, 1,
         "only block 1 was ever actually written to disk"
@@ -625,13 +679,13 @@ async fn gap_is_refused_at_append_time_and_replay_stops_at_the_prefix() {
 async fn restore_caps_and_orders_the_tail_deltas() {
     let base_path = tmp("tail-base.bin");
     let server = small_server();
-    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
     let node = NodeState::new(server, DeltaRing::new(64), true);
     let plaintext_bits = node.with_server(|s| s.params().plaintext_bits).await;
     let journal_path = journal_path_for(&base_path);
 
     let mut writer =
-        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits).unwrap();
+        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits, None).unwrap();
     for b in 1..=10u64 {
         let (delta, _) = node.apply_block(&update_for(b)).await.unwrap();
         let n_items = node.with_server(|s| s.num_items()).await;
@@ -645,6 +699,7 @@ async fn restore_caps_and_orders_the_tail_deltas() {
         SimpleConfig::with_lwe_dim(256),
         &codec(),
         ring_capacity,
+        None,
     )
     .unwrap();
     assert_eq!(restored.replayed, 10);
@@ -679,7 +734,7 @@ async fn semantically_wrong_record_is_an_apply_failure_not_a_fallback() {
         0,
         "precondition: a fresh store's first cell is empty (zero)"
     );
-    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
     let journal_path = journal_path_for(&base_path);
 
     // Largest negative delta the wire codec itself accepts (|Δ| < p):
@@ -687,7 +742,7 @@ async fn semantically_wrong_record_is_an_apply_failure_not_a_fallback() {
     // apply-impossible against this base.
     let poison = -((1i64 << plaintext_bits) - 1);
     let mut writer =
-        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits).unwrap();
+        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits, None).unwrap();
     writer
         .append(
             &BlockDelta {
@@ -704,6 +759,7 @@ async fn semantically_wrong_record_is_an_apply_failure_not_a_fallback() {
         SimpleConfig::with_lwe_dim(256),
         &codec(),
         64,
+        None,
     ) {
         Err(RestoreError::ApplyFailure(msg)) => {
             assert!(
@@ -731,17 +787,22 @@ async fn oversized_record_length_is_a_clean_stop_not_an_oom() {
     let base_path = tmp("oversize-base.bin");
     let server = small_server();
     let plaintext_bits = server.params().plaintext_bits;
-    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
     let journal_path = journal_path_for(&base_path);
 
-    JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits).unwrap();
+    JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits, None).unwrap();
     let mut bytes = std::fs::read(&journal_path).unwrap();
     bytes.extend_from_slice(&u32::MAX.to_le_bytes());
     std::fs::write(&journal_path, &bytes).unwrap();
 
-    let restored =
-        state::load_with_journal_restore(&base_path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
-            .unwrap();
+    let restored = state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    )
+    .unwrap();
     assert_eq!(restored.replayed, 0);
     assert!(matches!(restored.scan_stop, Some(ScanStop::Invalid { .. })));
     assert_eq!(restored.loaded.server.block(), 0);
@@ -761,13 +822,13 @@ async fn matching_digest_but_wrong_base_block_is_refused() {
     let base_path = tmp("wrongbase-base.bin");
     let server = small_server();
     let plaintext_bits = server.params().plaintext_bits;
-    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
     let journal_path = journal_path_for(&base_path);
 
     // The REAL digest, the wrong height: only the new cross-check can
     // tell this journal apart from a healthy one.
     let mut writer =
-        JournalWriter::create(&journal_path, report.digest, 5, plaintext_bits).unwrap();
+        JournalWriter::create(&journal_path, report.digest, 5, plaintext_bits, None).unwrap();
     writer
         .append(
             &BlockDelta {
@@ -779,9 +840,14 @@ async fn matching_digest_but_wrong_base_block_is_refused() {
         .unwrap();
     drop(writer);
 
-    let restored =
-        state::load_with_journal_restore(&base_path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
-            .unwrap();
+    let restored = state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    )
+    .unwrap();
     assert_eq!(
         restored.replayed, 0,
         "a wrong-base-block journal must not be replayed"
@@ -811,11 +877,11 @@ async fn row_straddling_offset_is_an_apply_failure() {
     let params = server.params();
     let plaintext_bits = params.plaintext_bits;
     let row_width = params.bucket_size * params.cells_per_slot();
-    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
     let journal_path = journal_path_for(&base_path);
 
     let mut writer =
-        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits).unwrap();
+        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits, None).unwrap();
     writer
         .append(
             &BlockDelta {
@@ -835,6 +901,7 @@ async fn row_straddling_offset_is_an_apply_failure() {
         SimpleConfig::with_lwe_dim(256),
         &codec(),
         64,
+        None,
     ) {
         Err(RestoreError::ApplyFailure(msg)) => {
             assert!(
@@ -848,6 +915,200 @@ async fn row_straddling_offset_is_an_apply_failure() {
             restored.loaded.server.block()
         ),
     }
+
+    std::fs::remove_file(&base_path).unwrap();
+    std::fs::remove_file(&journal_path).unwrap();
+}
+
+/// Writes a one-record journal (block 1, `delta`) onto a fresh base and
+/// returns `(base_path, journal_path)`.
+fn base_with_one_record(name: &str, per_segment: Vec<SegmentRowDeltas>) -> (PathBuf, PathBuf) {
+    let base_path = tmp(name);
+    let server = small_server();
+    let params = server.params();
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
+    let journal_path = journal_path_for(&base_path);
+    let mut writer =
+        JournalWriter::create(&journal_path, report.digest, 0, params.plaintext_bits, None)
+            .unwrap();
+    writer
+        .append(
+            &BlockDelta {
+                block: 1,
+                per_segment,
+            },
+            1,
+        )
+        .unwrap();
+    drop(writer);
+    (base_path, journal_path)
+}
+
+/// Fuzz finding (`journal_replay`, #78): a checksum-valid record carrying a
+/// row index `>= segment_size` with **zero** cell edits was never
+/// bounds-checked (the old bound came implicitly from `slice.get_mut(idx)`,
+/// which an edit-free row never reaches), so it passed `apply_delta_in_place`
+/// and then reached the pinned IKPIR `apply_patch_entry_level`, whose
+/// `debug_assert!(row < n_rows)` panicked (and which in release builds would
+/// have seeded `GET /delta` with an out-of-range row). It must be a clean
+/// `ApplyFailure` instead, exactly like the row-with-edits case.
+#[tokio::test]
+async fn out_of_range_row_without_edits_is_an_apply_failure() {
+    let seg = small_server().params().segment_size() as u32;
+    let (base_path, journal_path) =
+        base_with_one_record("emptyrow-oob-base.bin", vec![vec![(seg, vec![])], vec![]]);
+
+    match state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    ) {
+        Err(RestoreError::ApplyFailure(msg)) => {
+            assert!(msg.contains("row"), "{msg}");
+        }
+        Err(other) => panic!("expected ApplyFailure, got: {other}"),
+        Ok(restored) => panic!(
+            "an out-of-range empty row must never load; got a server at block {}",
+            restored.loaded.server.block()
+        ),
+    }
+
+    std::fs::remove_file(&base_path).unwrap();
+    std::fs::remove_file(&journal_path).unwrap();
+}
+
+/// The same row index *with* edits was already rejected (implicitly); pin
+/// that it still is, now through the explicit bound.
+#[tokio::test]
+async fn out_of_range_row_with_edits_is_an_apply_failure() {
+    let seg = small_server().params().segment_size() as u32;
+    let (base_path, journal_path) = base_with_one_record(
+        "editrow-oob-base.bin",
+        vec![vec![(seg, vec![(0, 1)])], vec![]],
+    );
+
+    match state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    ) {
+        Err(RestoreError::ApplyFailure(msg)) => {
+            assert!(msg.contains("row"), "{msg}");
+        }
+        Err(other) => panic!("expected ApplyFailure, got: {other}"),
+        Ok(_) => panic!("an out-of-range row with edits must never load"),
+    }
+
+    std::fs::remove_file(&base_path).unwrap();
+    std::fs::remove_file(&journal_path).unwrap();
+}
+
+/// No false rejection: an *in-range* row with no edits (the last valid row
+/// and the first) still replays cleanly and leaves the cells untouched.
+#[tokio::test]
+async fn in_range_row_without_edits_still_replays() {
+    let seg = small_server().params().segment_size() as u32;
+    let (base_path, journal_path) = base_with_one_record(
+        "emptyrow-ok-base.bin",
+        vec![vec![(0, vec![]), (seg - 1, vec![])], vec![]],
+    );
+
+    let restored = state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    )
+    .unwrap();
+    assert_eq!(restored.replayed, 1);
+    assert_eq!(restored.loaded.server.block(), 1);
+    assert!(restored.loaded.server.cells().iter().all(|&c| c == 0));
+
+    std::fs::remove_file(&base_path).unwrap();
+    std::fs::remove_file(&journal_path).unwrap();
+}
+
+/// A record's `num_items_after` is covered only by the unkeyed record
+/// checksum, so it is as attacker-chosen as the rest of the file: one above
+/// the base's slot count (here 128 buckets x 4 slots) is an apply failure,
+/// never an item count the store could not hold.
+#[tokio::test]
+async fn num_items_after_above_capacity_is_an_apply_failure() {
+    let base_path = tmp("numitems-base.bin");
+    let server = small_server();
+    let plaintext_bits = server.params().plaintext_bits;
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
+    let journal_path = journal_path_for(&base_path);
+
+    let mut writer =
+        JournalWriter::create(&journal_path, report.digest, 0, plaintext_bits, None).unwrap();
+    writer
+        .append(
+            &BlockDelta {
+                block: 1,
+                per_segment: vec![vec![(0, vec![(0, 1)])], vec![]],
+            },
+            128 * 4 + 1,
+        )
+        .unwrap();
+    drop(writer);
+
+    match state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    ) {
+        Err(RestoreError::ApplyFailure(msg)) => {
+            assert!(msg.contains("slots"), "{msg}");
+        }
+        Err(other) => panic!("expected ApplyFailure, got: {other}"),
+        Ok(_) => panic!("a record claiming more items than slots must not load"),
+    }
+
+    std::fs::remove_file(&base_path).unwrap();
+    std::fs::remove_file(&journal_path).unwrap();
+}
+
+/// A header at `base_block = u64::MAX` (valid, unkeyed checksum; the real
+/// base digest) is a journal that cannot be read: the restore path ignores
+/// it and loads the base alone, instead of overflowing.
+#[tokio::test]
+async fn journal_header_at_u64_max_base_block_is_ignored() {
+    let base_path = tmp("maxbase-base.bin");
+    let server = small_server();
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
+    let journal_path = journal_path_for(&base_path);
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RPJL1");
+    bytes.extend_from_slice(&report.digest.to_le_bytes());
+    bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    hasher.update(&bytes);
+    bytes.extend_from_slice(&hasher.digest().to_le_bytes());
+    std::fs::write(&journal_path, &bytes).unwrap();
+
+    let restored = state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    )
+    .unwrap();
+    assert_eq!(restored.replayed, 0);
+    assert!(
+        restored.adopt_at.is_none(),
+        "the journal must not be adopted"
+    );
+    assert_eq!(restored.loaded.server.block(), 0);
 
     std::fs::remove_file(&base_path).unwrap();
     std::fs::remove_file(&journal_path).unwrap();

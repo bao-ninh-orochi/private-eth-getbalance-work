@@ -33,6 +33,38 @@
 //! starting at `base_block + 1`) both at write time ([`JournalWriter::append`])
 //! and at read time ([`JournalReader`]).
 //!
+//! # Format `RPJL2` — the keyed journal (ADR-0069)
+//!
+//! When a state key is configured ([`crate::state_mac::StateKey`]) the
+//! journal is written, and only read, as `RPJL2`: the same framing, with an
+//! HMAC-SHA256 tag in place of each xxh3.
+//!
+//! ```text
+//! header:  magic b"RPJL2" ‖ u64 base_digest ‖ u64 base_block ‖ [u8;32] header_tag
+//!          header_tag = HMAC(K, "risepir-journal-hdr-v1\0" ‖ magic ‖ base_digest ‖ base_block)
+//! records: u32 len ‖ u64 num_items_after ‖ payload ‖ [u8;32] tag
+//!          tag = HMAC(K, "risepir-journal-rec-v1\0" ‖ header_tag ‖ len ‖ num_items_after ‖ payload)
+//! ```
+//!
+//! Binding every record tag to the header tag ties a record to *this*
+//! journal and, through `base_digest` and the MAC-verified base, to this base:
+//! a record spliced from another journal fails. Reordering and mid-file
+//! deletion are already refused by the height-continuity rule (the height is
+//! inside the authenticated payload); tail truncation is a valid shorter
+//! prefix, the same staleness a torn tail is today. There is no chain, so
+//! [`JournalWriter::adopt`] needs only the key, re-reading the header tag.
+//!
+//! Each tag is verified before its record is decoded and handed to the
+//! replay loop, so a forged record at *k* leaves exactly the valid prefix
+//! `0..k` applied ([`ScanStop::Invalid`]). A base authenticated by its MAC
+//! with an unauthenticated journal would be worthless — replay applies
+//! arbitrary deltas onto it — which is why the journal ships with the state
+//! MAC. With a key configured only `RPJL2` is replayed; an `RPJL1` journal is
+//! ignored with a warning ([`JournalError::FormatMismatch`]), and without a
+//! key an `RPJL2` one is ignored the same way. The journal is only a
+//! replay-avoidance prefix (ADR-0026), so ignoring one costs at most one save
+//! interval of replay, never correctness.
+//!
 //! # The two failure classes (never a silently wrong answer)
 //!
 //! - **Pre-apply validation failure** — a bad header, a base mismatch, a
@@ -56,9 +88,21 @@ use std::path::{Path, PathBuf};
 
 use risepir_proto::BlockDelta;
 
+use crate::state_mac::StateKey;
+
 const MAGIC: &[u8; 5] = b"RPJL1";
-/// Header length in bytes: `magic(5) + base_digest(8) + base_block(8) + xxh3(8)`.
+/// The keyed format's magic (module docs, "Format `RPJL2`").
+const MAGIC_KEYED: &[u8; 5] = b"RPJL2";
+/// `RPJL1` header length in bytes: `magic(5) + base_digest(8) + base_block(8) + xxh3(8)`.
 const HEADER_LEN: u64 = 5 + 8 + 8 + 8;
+/// `RPJL2` header length in bytes: `magic(5) + base_digest(8) + base_block(8) + tag(32)`.
+const HEADER_LEN_KEYED: u64 = 5 + 8 + 8 + 32;
+/// Length of an `RPJL1` record's trailing xxh3.
+const XXH_LEN: u64 = 8;
+/// Length of an `RPJL2` record's trailing HMAC tag.
+const TAG_LEN: u64 = 32;
+const HEADER_DOMAIN: &[u8] = b"risepir-journal-hdr-v1\0";
+const RECORD_DOMAIN: &[u8] = b"risepir-journal-rec-v1\0";
 /// Per-record payload cap, checked *before* any allocation is sized from
 /// the on-disk `len` field — the repo's validate-every-length rule
 /// applies to the journal exactly as it does to the state file and every
@@ -75,6 +119,11 @@ pub enum JournalError {
     /// header at all, wrong magic, or a header whose own checksum does
     /// not match.
     Corrupt(String),
+    /// The file is a well-formed journal of the *other* format: `RPJL1` while
+    /// a state key is configured, or `RPJL2` while none is. Kept apart from
+    /// [`Self::Corrupt`] because callers log it as a warning — it is ignored,
+    /// not damaged.
+    FormatMismatch(String),
     /// [`JournalWriter::append`] was asked to write a block that does not
     /// extend the journal by exactly one. Nothing is written when this is
     /// returned; the caller must not call `append` again this run without
@@ -93,6 +142,7 @@ impl std::fmt::Display for JournalError {
         match self {
             Self::Io(m) => write!(f, "journal I/O: {m}"),
             Self::Corrupt(m) => write!(f, "journal rejected: {m}"),
+            Self::FormatMismatch(m) => write!(f, "journal ignored: {m}"),
             Self::Gap { expected, found } => {
                 write!(
                     f,
@@ -180,7 +230,15 @@ pub struct ScanRecord {
     pub end_offset: u64,
 }
 
-/// Streaming, validating reader over an `RPJL1` journal: never
+/// What authenticates an `RPJL2` journal's records: the key, and the header
+/// tag each record tag is bound to.
+#[derive(Debug)]
+struct RecordAuth {
+    key: StateKey,
+    header_tag: [u8; 32],
+}
+
+/// Streaming, validating reader over an `RPJL1` (or, with a key, `RPJL2`) journal: never
 /// materializes the whole file (one record is decoded at a time and
 /// dropped once the caller has consumed it), stops — rather than erroring
 /// the whole read — at the first invalid record, and reports exactly
@@ -199,6 +257,9 @@ pub struct JournalReader<R> {
     reader: R,
     plaintext_bits: u32,
     arity: u32,
+    /// `Some` for an `RPJL2` journal: the key and the header tag every
+    /// record tag is bound to. `None` for `RPJL1`.
+    auth: Option<RecordAuth>,
     remaining: u64,
     consumed: u64,
     expected_block: u64,
@@ -229,42 +290,98 @@ impl<R: Read> JournalReader<R> {
     /// here — this reader has no notion of "the current base"; the
     /// caller compares the returned [`JournalHeader`] against its own
     /// loaded state before trusting anything else this reader produces.
+    ///
+    /// `key` selects the format: `None` reads `RPJL1`, `Some` reads `RPJL2`
+    /// (module docs). A journal of the other format is
+    /// [`JournalError::FormatMismatch`].
     pub fn open(
         mut reader: R,
         total_len: u64,
         plaintext_bits: u32,
         arity: u32,
+        key: Option<&StateKey>,
     ) -> Result<(JournalHeader, Self), JournalError> {
         if total_len < HEADER_LEN {
             return Err(JournalError::Corrupt(format!(
                 "file too short for a journal header ({total_len} bytes, need {HEADER_LEN})"
             )));
         }
-        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
         let mut magic = [0u8; 5];
         reader.read_exact(&mut magic).map_err(io_err)?;
-        if &magic != MAGIC {
+        let keyed = if &magic == MAGIC {
+            if key.is_some() {
+                return Err(JournalError::FormatMismatch(
+                    "this is an unkeyed RPJL1 journal but a state key is configured; only RPJL2 is \
+                     replayed when keyed (the next save starts a fresh one)"
+                        .to_string(),
+                ));
+            }
+            false
+        } else if &magic == MAGIC_KEYED {
+            if key.is_none() {
+                return Err(JournalError::FormatMismatch(
+                    "this is a keyed RPJL2 journal but no state key is configured, so it cannot be \
+                     verified (the next save starts an unkeyed one)"
+                        .to_string(),
+                ));
+            }
+            if total_len < HEADER_LEN_KEYED {
+                return Err(JournalError::Corrupt(format!(
+                    "file too short for an RPJL2 header ({total_len} bytes, need {HEADER_LEN_KEYED})"
+                )));
+            }
+            true
+        } else {
             return Err(JournalError::Corrupt(
-                "bad magic (not an RPJL1 journal)".to_string(),
+                "bad magic (not an RPJL1/RPJL2 journal)".to_string(),
             ));
-        }
-        hasher.update(&magic);
+        };
         let mut bd_bytes = [0u8; 8];
         reader.read_exact(&mut bd_bytes).map_err(io_err)?;
-        hasher.update(&bd_bytes);
         let base_digest = u64::from_le_bytes(bd_bytes);
         let mut bb_bytes = [0u8; 8];
         reader.read_exact(&mut bb_bytes).map_err(io_err)?;
-        hasher.update(&bb_bytes);
         let base_block = u64::from_le_bytes(bb_bytes);
-        let mut stored_bytes = [0u8; 8];
-        reader.read_exact(&mut stored_bytes).map_err(io_err)?;
-        let stored = u64::from_le_bytes(stored_bytes);
-        if hasher.digest() != stored {
-            return Err(JournalError::Corrupt(
-                "header checksum mismatch".to_string(),
-            ));
-        }
+
+        let (auth, header_len) = if keyed {
+            let key = key.expect("keyed is only set when a key was supplied");
+            let mut tag = [0u8; 32];
+            reader.read_exact(&mut tag).map_err(io_err)?;
+            if !key.verify(&[HEADER_DOMAIN, &magic, &bd_bytes, &bb_bytes], &tag) {
+                return Err(JournalError::Corrupt(
+                    "header tag mismatch (forged, or written with another key)".to_string(),
+                ));
+            }
+            (
+                Some(RecordAuth {
+                    key: key.clone(),
+                    header_tag: tag,
+                }),
+                HEADER_LEN_KEYED,
+            )
+        } else {
+            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+            hasher.update(&magic);
+            hasher.update(&bd_bytes);
+            hasher.update(&bb_bytes);
+            let mut stored_bytes = [0u8; 8];
+            reader.read_exact(&mut stored_bytes).map_err(io_err)?;
+            if hasher.digest() != u64::from_le_bytes(stored_bytes) {
+                return Err(JournalError::Corrupt(
+                    "header checksum mismatch".to_string(),
+                ));
+            }
+            (None, HEADER_LEN)
+        };
+
+        // The header checksum is unkeyed, so `base_block` is attacker-chosen:
+        // `u64::MAX` would overflow the continuity seed below (a panic in
+        // debug builds, a wrap to 0 and a later `0 - 1` in release).
+        let expected_block = base_block.checked_add(1).ok_or_else(|| {
+            JournalError::Corrupt(format!(
+                "header base_block {base_block} leaves no next block height"
+            ))
+        })?;
 
         let header = JournalHeader {
             base_digest,
@@ -274,9 +391,10 @@ impl<R: Read> JournalReader<R> {
             reader,
             plaintext_bits,
             arity,
-            remaining: total_len - HEADER_LEN,
-            consumed: HEADER_LEN,
-            expected_block: base_block + 1,
+            auth,
+            remaining: total_len - header_len,
+            consumed: header_len,
+            expected_block,
             done: false,
             stop: None,
         };
@@ -335,8 +453,14 @@ impl<R: Read> JournalReader<R> {
         }
         // Remaining-file-size bound, checked *before* the payload
         // allocation below: num_items_after(8) + payload(len) + the
-        // trailing xxh3(8) must all still fit in what is left.
-        let need = 8u64 + u64::from(len) + 8u64;
+        // trailing xxh3 (8) or HMAC tag (32) must all still fit in what is
+        // left.
+        let trailer_len = if self.auth.is_some() {
+            TAG_LEN
+        } else {
+            XXH_LEN
+        };
+        let need = 8u64 + u64::from(len) + trailer_len;
         if need > self.remaining {
             return Err((
                 format!(
@@ -368,24 +492,52 @@ impl<R: Read> JournalReader<R> {
         })?;
         self.remaining -= u64::from(len);
 
-        let mut xxh_bytes = [0u8; 8];
-        self.reader.read_exact(&mut xxh_bytes).map_err(|e| {
-            (
-                format!("I/O error reading record checksum: {e}"),
-                self.consumed,
-            )
-        })?;
-        self.remaining -= 8;
-        let stored = u64::from_le_bytes(xxh_bytes);
+        if let Some(auth) = &self.auth {
+            // Verified here, before the payload is decoded and long before
+            // the replay loop applies it: a forged record stops the scan
+            // with every earlier record intact.
+            let mut tag = [0u8; 32];
+            self.reader
+                .read_exact(&mut tag)
+                .map_err(|e| (format!("I/O error reading record tag: {e}"), self.consumed))?;
+            self.remaining -= TAG_LEN;
+            if !auth.key.verify(
+                &[
+                    RECORD_DOMAIN,
+                    &auth.header_tag,
+                    &len_bytes,
+                    &n_bytes,
+                    &payload,
+                ],
+                &tag,
+            ) {
+                return Err((
+                    "record tag mismatch (forged, spliced from another journal, or written with \
+                     another key)"
+                        .to_string(),
+                    self.consumed,
+                ));
+            }
+        } else {
+            let mut xxh_bytes = [0u8; 8];
+            self.reader.read_exact(&mut xxh_bytes).map_err(|e| {
+                (
+                    format!("I/O error reading record checksum: {e}"),
+                    self.consumed,
+                )
+            })?;
+            self.remaining -= XXH_LEN;
+            let stored = u64::from_le_bytes(xxh_bytes);
 
-        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-        hasher.update(&n_bytes);
-        hasher.update(&payload);
-        if hasher.digest() != stored {
-            return Err((
-                "record checksum mismatch (corrupt or torn record)".to_string(),
-                self.consumed,
-            ));
+            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+            hasher.update(&n_bytes);
+            hasher.update(&payload);
+            if hasher.digest() != stored {
+                return Err((
+                    "record checksum mismatch (corrupt or torn record)".to_string(),
+                    self.consumed,
+                ));
+            }
         }
 
         let delta =
@@ -402,8 +554,14 @@ impl<R: Read> JournalReader<R> {
             ));
         }
 
-        self.consumed += 4 + 8 + u64::from(len) + 8;
-        self.expected_block += 1;
+        let Some(next_block) = self.expected_block.checked_add(1) else {
+            return Err((
+                format!("block height {} leaves no next height", self.expected_block),
+                self.consumed,
+            ));
+        };
+        self.consumed += 4 + 8 + u64::from(len) + trailer_len;
+        self.expected_block = next_block;
         Ok(Some(ScanRecord {
             delta,
             num_items_after,
@@ -471,6 +629,7 @@ pub fn scan_report_only(
     base_digest: u64,
     plaintext_bits: u32,
     arity: u32,
+    key: Option<&StateKey>,
 ) -> std::io::Result<Option<JournalReportOnly>> {
     let file = match File::open(path) {
         Ok(f) => f,
@@ -483,8 +642,13 @@ pub fn scan_report_only(
         total_len,
         plaintext_bits,
         arity,
+        key,
     ) {
         Ok(pair) => pair,
+        Err(e @ JournalError::FormatMismatch(_)) => {
+            logln!("risepir-rpc: WARNING: {}: {e}", path.display());
+            return Ok(None);
+        }
         Err(_) => return Ok(None),
     };
     if header.base_digest != base_digest {
@@ -505,6 +669,109 @@ pub fn scan_report_only(
     }))
 }
 
+/// The 29-byte `RPJL1` header for a journal extending the base file whose
+/// trailing digest is `base_digest` at height `base_block`: magic, the two
+/// fields, then the xxh3 of those 21 bytes (see the module docs' format).
+///
+/// A pure encoder, the single place the header layout is written:
+/// [`JournalWriter::create`] calls it, and so do the tests and the fuzz
+/// harnesses (`fuzz/harness/`), so a framed input always reaches the reader
+/// in exactly the shape the writer produces. It does not refuse
+/// `base_block == u64::MAX` (the writer does; the reader must cope with such
+/// a header from a hostile file, so the fuzzers need to be able to build one).
+pub fn encode_header(base_digest: u64, base_block: u64) -> [u8; HEADER_LEN as usize] {
+    let mut out = [0u8; HEADER_LEN as usize];
+    out[..5].copy_from_slice(MAGIC);
+    out[5..13].copy_from_slice(&base_digest.to_le_bytes());
+    out[13..21].copy_from_slice(&base_block.to_le_bytes());
+    let digest = xxhash_rust::xxh3::xxh3_64(&out[..21]);
+    out[21..].copy_from_slice(&digest.to_le_bytes());
+    out
+}
+
+/// One framed `RPJL1` record around `payload` (an
+/// [`risepir_proto::codec::encode_block_delta`] encoding): `len`,
+/// `num_items_after`, the payload, then the xxh3 over
+/// `num_items_after_le ‖ payload`. The pure encoder behind
+/// [`JournalWriter::append`], shared with the tests and the fuzz harnesses
+/// like [`encode_header`]. It does not apply the reader's `0 < len <=
+/// MAX_RECORD_BYTES` bound, so a harness can frame a record the reader must
+/// refuse.
+///
+/// # Errors
+///
+/// [`JournalError::Io`] if the payload does not fit the `u32` length field.
+pub fn encode_record(num_items_after: u64, payload: &[u8]) -> Result<Vec<u8>, JournalError> {
+    let len = u32::try_from(payload.len()).map_err(|_| {
+        JournalError::Io(format!(
+            "record payload {} bytes exceeds u32::MAX",
+            payload.len()
+        ))
+    })?;
+    let n_bytes = num_items_after.to_le_bytes();
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    hasher.update(&n_bytes);
+    hasher.update(payload);
+
+    let mut out = Vec::with_capacity(4 + 8 + payload.len() + 8);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&n_bytes);
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&hasher.digest().to_le_bytes());
+    Ok(out)
+}
+
+/// The 53-byte `RPJL2` header for a journal extending the base file whose
+/// trailing digest is `base_digest` at height `base_block`, and its tag (which
+/// every record tag of this journal is bound to). The keyed twin of
+/// [`encode_header`], also pure and shared by the writer, the tests and the
+/// fuzz harnesses.
+pub fn encode_header_keyed(
+    key: &StateKey,
+    base_digest: u64,
+    base_block: u64,
+) -> ([u8; HEADER_LEN_KEYED as usize], [u8; 32]) {
+    let bd = base_digest.to_le_bytes();
+    let bb = base_block.to_le_bytes();
+    let tag = key.tag(&[HEADER_DOMAIN, MAGIC_KEYED, &bd, &bb]);
+    let mut out = [0u8; HEADER_LEN_KEYED as usize];
+    out[..5].copy_from_slice(MAGIC_KEYED);
+    out[5..13].copy_from_slice(&bd);
+    out[13..21].copy_from_slice(&bb);
+    out[21..].copy_from_slice(&tag);
+    (out, tag)
+}
+
+/// One framed `RPJL2` record around `payload`: `len`, `num_items_after`, the
+/// payload, then the tag bound to `header_tag` (the second element
+/// [`encode_header_keyed`] returned). The keyed twin of [`encode_record`].
+///
+/// # Errors
+///
+/// [`JournalError::Io`] if the payload does not fit the `u32` length field.
+pub fn encode_record_keyed(
+    key: &StateKey,
+    header_tag: &[u8; 32],
+    num_items_after: u64,
+    payload: &[u8],
+) -> Result<Vec<u8>, JournalError> {
+    let len = u32::try_from(payload.len()).map_err(|_| {
+        JournalError::Io(format!(
+            "record payload {} bytes exceeds u32::MAX",
+            payload.len()
+        ))
+    })?;
+    let len_bytes = len.to_le_bytes();
+    let n_bytes = num_items_after.to_le_bytes();
+    let tag = key.tag(&[RECORD_DOMAIN, header_tag, &len_bytes, &n_bytes, payload]);
+    let mut out = Vec::with_capacity(4 + 8 + payload.len() + 32);
+    out.extend_from_slice(&len_bytes);
+    out.extend_from_slice(&n_bytes);
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
 /// Append-only writer for one journal file's lifetime — one instance per
 /// rotation (a fresh [`Self::create`]) or per adopted restart
 /// ([`Self::adopt`]); [`crate::autosave::StateSaver`] owns the current one
@@ -514,6 +781,9 @@ pub struct JournalWriter {
     path: PathBuf,
     plaintext_bits: u32,
     last: u64,
+    /// `Some` writes `RPJL2` records bound to this header tag; `None` writes
+    /// `RPJL1`.
+    auth: Option<(StateKey, [u8; 32])>,
 }
 
 impl JournalWriter {
@@ -527,25 +797,35 @@ impl JournalWriter {
     /// # Errors
     ///
     /// [`JournalError::Io`] on any write/fsync/rename/reopen failure.
+    ///
+    /// With a `key` the journal is `RPJL2` (module docs); without one,
+    /// `RPJL1`.
     pub fn create(
         path: &Path,
         base_digest: u64,
         base_block: u64,
         plaintext_bits: u32,
+        key: Option<&StateKey>,
     ) -> Result<Self, JournalError> {
+        // A header at `u64::MAX` could never be read back (the reader needs
+        // `base_block + 1`) nor appended to.
+        if base_block == u64::MAX {
+            return Err(JournalError::Corrupt(
+                "refusing to start a journal at base_block u64::MAX".to_string(),
+            ));
+        }
         let tmp = tmp_sibling(path);
+        let (header, auth): (Vec<u8>, _) = match key {
+            Some(k) => {
+                let (h, tag) = encode_header_keyed(k, base_digest, base_block);
+                (h.to_vec(), Some((k.clone(), tag)))
+            }
+            None => (encode_header(base_digest, base_block).to_vec(), None),
+        };
         {
             let file = File::create(&tmp).map_err(io_err)?;
             let mut w = BufWriter::new(file);
-            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-            w.write_all(MAGIC).map_err(io_err)?;
-            hasher.update(MAGIC);
-            w.write_all(&base_digest.to_le_bytes()).map_err(io_err)?;
-            hasher.update(&base_digest.to_le_bytes());
-            w.write_all(&base_block.to_le_bytes()).map_err(io_err)?;
-            hasher.update(&base_block.to_le_bytes());
-            w.write_all(&hasher.digest().to_le_bytes())
-                .map_err(io_err)?;
+            w.write_all(&header).map_err(io_err)?;
             w.flush().map_err(io_err)?;
             w.get_ref().sync_all().map_err(io_err)?;
         }
@@ -557,6 +837,7 @@ impl JournalWriter {
             path: path.to_path_buf(),
             plaintext_bits,
             last: base_block,
+            auth,
         })
     }
 
@@ -571,12 +852,23 @@ impl JournalWriter {
     /// # Errors
     ///
     /// [`JournalError::Io`] on any open/truncate failure.
+    ///
+    /// With a `key` the file must be an `RPJL2` journal whose header tag
+    /// verifies under it (re-read here: appended records are bound to that
+    /// tag, and nothing else about a keyed journal needs carrying across a
+    /// restart); the caller's reader already checked this, so a failure is a
+    /// file changed underneath it. [`JournalError::Corrupt`] then.
     pub fn adopt(
         path: &Path,
         plaintext_bits: u32,
         valid_end_offset: u64,
         last_valid_height: u64,
+        key: Option<&StateKey>,
     ) -> Result<Self, JournalError> {
+        let auth = match key {
+            Some(k) => Some((k.clone(), read_verified_header_tag(path, k)?)),
+            None => None,
+        };
         let file = OpenOptions::new().append(true).open(path).map_err(io_err)?;
         file.set_len(valid_end_offset).map_err(io_err)?;
         Ok(Self {
@@ -584,6 +876,7 @@ impl JournalWriter {
             path: path.to_path_buf(),
             plaintext_bits,
             last: last_valid_height,
+            auth,
         })
     }
 
@@ -622,29 +915,129 @@ impl JournalWriter {
         }
 
         let payload = risepir_proto::codec::encode_block_delta(delta, self.plaintext_bits);
-        let len = u32::try_from(payload.len()).map_err(|_| {
-            JournalError::Io(format!(
-                "record payload {} bytes exceeds u32::MAX",
-                payload.len()
-            ))
-        })?;
+        let record = match &self.auth {
+            Some((key, header_tag)) => {
+                encode_record_keyed(key, header_tag, num_items_after, &payload)?
+            }
+            None => encode_record(num_items_after, &payload)?,
+        };
 
-        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-        let n_bytes = num_items_after.to_le_bytes();
-        hasher.update(&n_bytes);
-        hasher.update(&payload);
-        let xxh3 = hasher.digest();
-
-        self.file.write_all(&len.to_le_bytes()).map_err(io_err)?;
-        self.file.write_all(&n_bytes).map_err(io_err)?;
-        self.file.write_all(&payload).map_err(io_err)?;
-        self.file.write_all(&xxh3.to_le_bytes()).map_err(io_err)?;
+        self.file.write_all(&record).map_err(io_err)?;
         self.file.flush().map_err(io_err)?;
         self.file.sync_data().map_err(io_err)?;
 
         self.last = delta.block;
         Ok(())
     }
+}
+
+/// Reads `path`'s `RPJL2` header and returns its tag after verifying it under
+/// `key`, with the base fields it commits to.
+fn read_header(path: &Path, key: &StateKey) -> Result<(u64, u64, [u8; 32]), JournalError> {
+    let mut f = File::open(path).map_err(io_err)?;
+    let mut h = [0u8; HEADER_LEN_KEYED as usize];
+    f.read_exact(&mut h).map_err(|_| {
+        JournalError::Corrupt(format!(
+            "{} is too short for an RPJL2 header",
+            path.display()
+        ))
+    })?;
+    if &h[..5] != MAGIC_KEYED {
+        return Err(JournalError::FormatMismatch(format!(
+            "{} is not an RPJL2 journal",
+            path.display()
+        )));
+    }
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(&h[21..]);
+    if !key.verify(&[HEADER_DOMAIN, &h[..5], &h[5..13], &h[13..21]], &tag) {
+        return Err(JournalError::Corrupt(
+            "header tag mismatch (forged, or written with another key)".to_string(),
+        ));
+    }
+    let base_digest = u64::from_le_bytes(h[5..13].try_into().expect("8 bytes"));
+    let base_block = u64::from_le_bytes(h[13..21].try_into().expect("8 bytes"));
+    Ok((base_digest, base_block, tag))
+}
+
+fn read_verified_header_tag(path: &Path, key: &StateKey) -> Result<[u8; 32], JournalError> {
+    read_header(path, key).map(|(_, _, tag)| tag)
+}
+
+/// What [`verify_tags`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TagsVerified {
+    /// The base digest the header commits to.
+    pub base_digest: u64,
+    /// The base height the header commits to.
+    pub base_block: u64,
+    /// Records whose tags verified.
+    pub records: u64,
+}
+
+/// `state-verify --journal`: walks an `RPJL2` journal's frames and verifies
+/// the header tag and every record tag, without decoding a single payload
+/// (so it needs no geometry) and without checking height continuity (that is
+/// replay's job). Any torn tail, bad length or bad tag is an `Err`: unlike a
+/// replay, which may use the valid prefix, a transfer check wants the file
+/// whole.
+///
+/// # Errors
+///
+/// A message naming the first failure.
+pub fn verify_tags(path: &Path, key: &StateKey) -> Result<TagsVerified, String> {
+    let (base_digest, base_block, header_tag) =
+        read_header(path, key).map_err(|e| e.to_string())?;
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let total_len = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    let mut r = std::io::BufReader::new(file);
+    let mut skip = [0u8; HEADER_LEN_KEYED as usize];
+    r.read_exact(&mut skip).map_err(|e| e.to_string())?;
+    let mut remaining = total_len - HEADER_LEN_KEYED;
+    let mut records = 0u64;
+    let mut offset = HEADER_LEN_KEYED;
+    while remaining > 0 {
+        let at = |why: &str| format!("record {} at byte {offset}: {why}", records + 1);
+        if remaining < 4 {
+            return Err(at("torn tail: fewer than 4 bytes left for a length prefix"));
+        }
+        let mut len_bytes = [0u8; 4];
+        r.read_exact(&mut len_bytes)
+            .map_err(|e| at(&e.to_string()))?;
+        let len = u32::from_le_bytes(len_bytes);
+        if len == 0 || u64::from(len) > MAX_RECORD_BYTES {
+            return Err(at(&format!("length {len} out of bounds")));
+        }
+        let need = 4 + 8 + u64::from(len) + TAG_LEN;
+        if need > remaining {
+            return Err(at("torn tail: the record runs past the end of the file"));
+        }
+        let mut n_bytes = [0u8; 8];
+        r.read_exact(&mut n_bytes).map_err(|e| at(&e.to_string()))?;
+        let mut payload = vec![0u8; len as usize];
+        r.read_exact(&mut payload).map_err(|e| at(&e.to_string()))?;
+        let mut tag = [0u8; 32];
+        r.read_exact(&mut tag).map_err(|e| at(&e.to_string()))?;
+        if !key.verify(
+            &[RECORD_DOMAIN, &header_tag, &len_bytes, &n_bytes, &payload],
+            &tag,
+        ) {
+            return Err(at(
+                "tag mismatch (forged, spliced, or written with another key)",
+            ));
+        }
+        remaining -= need;
+        offset += need;
+        records += 1;
+    }
+    Ok(TagsVerified {
+        base_digest,
+        base_block,
+        records,
+    })
 }
 
 #[cfg(test)]
@@ -673,7 +1066,7 @@ mod tests {
     fn open_scan(path: &Path) -> (JournalHeader, JournalReader<File>) {
         let file = File::open(path).unwrap();
         let len = file.metadata().unwrap().len();
-        JournalReader::open(file, len, PB, ARITY).unwrap()
+        JournalReader::open(file, len, PB, ARITY, None).unwrap()
     }
 
     /// A freshly created journal with zero records must scan as an empty,
@@ -681,7 +1074,7 @@ mod tests {
     #[test]
     fn empty_journal_is_valid() {
         let path = tmp("empty.journal");
-        JournalWriter::create(&path, 0xAAAA, 100, PB).unwrap();
+        JournalWriter::create(&path, 0xAAAA, 100, PB, None).unwrap();
         let (header, mut reader) = open_scan(&path);
         assert_eq!(header.base_digest, 0xAAAA);
         assert_eq!(header.base_block, 100);
@@ -697,7 +1090,7 @@ mod tests {
     #[test]
     fn round_trip_preserves_every_record() {
         let path = tmp("roundtrip.journal");
-        let mut w = JournalWriter::create(&path, 0x1234, 10, PB).unwrap();
+        let mut w = JournalWriter::create(&path, 0x1234, 10, PB, None).unwrap();
         for b in 11u64..=15 {
             w.append(&delta(b, b as i64), 1000 + b).unwrap();
         }
@@ -720,17 +1113,46 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// The pure encoders are the writer's encoders: a file built from
+    /// `encode_header` + `encode_record` is byte-identical to what
+    /// `JournalWriter` puts on disk, which is what lets the fuzz harnesses
+    /// frame inputs with them and still exercise the production reader.
+    #[test]
+    fn pure_encoders_match_the_writers_bytes() {
+        let path = tmp("encoders.journal");
+        let mut w = JournalWriter::create(&path, 0xABCD, 7, PB, None).unwrap();
+        w.append(&delta(8, 3), 42).unwrap();
+        w.append(&delta(9, -2), 43).unwrap();
+        drop(w);
+
+        let mut expected = encode_header(0xABCD, 7).to_vec();
+        for (d, n) in [(delta(8, 3), 42), (delta(9, -2), 43)] {
+            let payload = risepir_proto::codec::encode_block_delta(&d, PB);
+            expected.extend_from_slice(&encode_record(n, &payload).unwrap());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        std::fs::remove_file(&path).unwrap();
+
+        // And the reader refuses, cleanly, the header at the extreme the writer
+        // refuses to write.
+        let bytes = encode_header(1, u64::MAX);
+        assert!(matches!(
+            JournalReader::open(Cursor::new(bytes), bytes.len() as u64, PB, ARITY, None),
+            Err(JournalError::Corrupt(_))
+        ));
+    }
+
     /// Header corruption (bad magic) must be a clean `Corrupt` error, not
     /// a panic, and must not be confused with "zero records".
     #[test]
     fn header_corruption_is_rejected() {
         let path = tmp("badheader.journal");
-        JournalWriter::create(&path, 1, 1, PB).unwrap();
+        JournalWriter::create(&path, 1, 1, PB, None).unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[0] ^= 0xFF;
         std::fs::remove_file(&path).unwrap();
         let len = bytes.len() as u64;
-        match JournalReader::open(Cursor::new(bytes), len, PB, ARITY) {
+        match JournalReader::open(Cursor::new(bytes), len, PB, ARITY, None) {
             Err(JournalError::Corrupt(msg)) => assert!(msg.contains("magic")),
             other => panic!("expected a Corrupt(magic) rejection, got {other:?}"),
         }
@@ -742,15 +1164,52 @@ mod tests {
     #[test]
     fn header_checksum_mismatch_is_rejected() {
         let path = tmp("badheadersum.journal");
-        JournalWriter::create(&path, 0xDEAD_BEEF, 42, PB).unwrap();
+        JournalWriter::create(&path, 0xDEAD_BEEF, 42, PB, None).unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         bytes[10] ^= 0x01; // inside base_block's 8 bytes
         let len = bytes.len() as u64;
-        match JournalReader::open(Cursor::new(bytes), len, PB, ARITY) {
+        match JournalReader::open(Cursor::new(bytes), len, PB, ARITY, None) {
             Err(JournalError::Corrupt(msg)) => assert!(msg.contains("checksum")),
             other => panic!("expected a Corrupt(checksum) rejection, got {other:?}"),
         }
+    }
+
+    /// Hand-builds a header with a *valid* checksum (it is unkeyed, so
+    /// anyone who can write the file can) at `base_block = u64::MAX`:
+    /// `open` must refuse it cleanly — `base_block + 1` used to overflow
+    /// (a panic in debug and fuzz builds, a wrap to 0 in release) — and
+    /// the writer must not produce one.
+    #[test]
+    fn base_block_u64_max_is_a_clean_corrupt_not_an_overflow() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&7u64.to_le_bytes());
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        hasher.update(&bytes);
+        bytes.extend_from_slice(&hasher.digest().to_le_bytes());
+        let len = bytes.len() as u64;
+        match JournalReader::open(Cursor::new(bytes), len, PB, ARITY, None) {
+            Err(JournalError::Corrupt(msg)) => assert!(msg.contains("base_block"), "{msg}"),
+            Err(other) => panic!("expected Corrupt, got {other}"),
+            Ok(_) => panic!("a header at base_block u64::MAX must not open"),
+        }
+
+        // One below the maximum is the last legal base.
+        let path = tmp("basemax.journal");
+        JournalWriter::create(&path, 7, u64::MAX - 1, PB, None).unwrap();
+        let (header, reader) = open_scan(&path);
+        assert_eq!(header.base_block, u64::MAX - 1);
+        assert_eq!(reader.last_valid_height(), u64::MAX - 1);
+        std::fs::remove_file(&path).unwrap();
+
+        let path = tmp("basemax-refused.journal");
+        assert!(matches!(
+            JournalWriter::create(&path, 7, u64::MAX, PB, None),
+            Err(JournalError::Corrupt(_))
+        ));
+        assert!(!path.exists());
     }
 
     /// Matching `base_digest` against the currently loaded base is the
@@ -763,7 +1222,7 @@ mod tests {
     #[test]
     fn base_mismatch_is_the_callers_responsibility() {
         let path = tmp("wrongbase.journal");
-        JournalWriter::create(&path, 0x1111_1111, 50, PB).unwrap();
+        JournalWriter::create(&path, 0x1111_1111, 50, PB, None).unwrap();
         let (header, _reader) = open_scan(&path);
         let loaded_base_digest = 0x2222_2222u64; // pretend the actual loaded base differs
         assert_ne!(
@@ -778,7 +1237,7 @@ mod tests {
     #[test]
     fn torn_tail_mid_record_stops_cleanly() {
         let path = tmp("torn.journal");
-        let mut w = JournalWriter::create(&path, 1, 0, PB).unwrap();
+        let mut w = JournalWriter::create(&path, 1, 0, PB, None).unwrap();
         w.append(&delta(1, 3), 1).unwrap();
         w.append(&delta(2, 4), 2).unwrap();
         drop(w);
@@ -788,7 +1247,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let len = bytes.len() as u64;
         let (_header, mut reader) =
-            JournalReader::open(Cursor::new(bytes), len, PB, ARITY).unwrap();
+            JournalReader::open(Cursor::new(bytes), len, PB, ARITY, None).unwrap();
 
         let rec1 = reader.next().expect("first record must still parse");
         assert_eq!(rec1.delta.block, 1);
@@ -803,7 +1262,7 @@ mod tests {
     #[test]
     fn mid_file_bit_flip_stops_at_that_record() {
         let path = tmp("bitflip.journal");
-        let mut w = JournalWriter::create(&path, 1, 0, PB).unwrap();
+        let mut w = JournalWriter::create(&path, 1, 0, PB, None).unwrap();
         for b in 1u64..=4 {
             w.append(&delta(b, b as i64), b).unwrap();
         }
@@ -817,7 +1276,7 @@ mod tests {
         bytes[flip_at] ^= 0x01;
         let len = bytes.len() as u64;
         let (_header, mut reader) =
-            JournalReader::open(Cursor::new(bytes), len, PB, ARITY).unwrap();
+            JournalReader::open(Cursor::new(bytes), len, PB, ARITY, None).unwrap();
 
         let mut got = Vec::new();
         for rec in reader.by_ref() {
@@ -846,7 +1305,7 @@ mod tests {
     fn height_gap_stops_the_scan() {
         let path = tmp("gap.journal");
         {
-            let mut w = JournalWriter::create(&path, 1, 0, PB).unwrap();
+            let mut w = JournalWriter::create(&path, 1, 0, PB, None).unwrap();
             w.append(&delta(1, 1), 1).unwrap();
         }
         // Splice in a hand-built record for block 3 (skipping 2) after
@@ -866,7 +1325,7 @@ mod tests {
 
         let len = bytes.len() as u64;
         let (_header, mut reader) =
-            JournalReader::open(Cursor::new(bytes), len, PB, ARITY).unwrap();
+            JournalReader::open(Cursor::new(bytes), len, PB, ARITY, None).unwrap();
         let rec1 = reader.next().expect("block 1 must parse");
         assert_eq!(rec1.delta.block, 1);
         assert!(reader.next().is_none(), "the gapped record must not parse");
@@ -883,7 +1342,7 @@ mod tests {
     #[test]
     fn oversized_len_is_rejected_without_allocating() {
         let path = tmp("oversize.journal");
-        JournalWriter::create(&path, 1, 0, PB).unwrap();
+        JournalWriter::create(&path, 1, 0, PB, None).unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         // A record header claiming u32::MAX bytes, with nothing behind
@@ -892,7 +1351,7 @@ mod tests {
         bytes.extend_from_slice(&u32::MAX.to_le_bytes());
         let len = bytes.len() as u64;
         let (_header, mut reader) =
-            JournalReader::open(Cursor::new(bytes), len, PB, ARITY).unwrap();
+            JournalReader::open(Cursor::new(bytes), len, PB, ARITY, None).unwrap();
         assert!(reader.next().is_none());
         match reader.stop() {
             Some(ScanStop::Invalid { reason, .. }) => assert!(reason.contains("out of bounds")),
@@ -907,7 +1366,7 @@ mod tests {
     #[test]
     fn declared_length_exceeding_remaining_file_size_is_rejected() {
         let path = tmp("shortfile.journal");
-        JournalWriter::create(&path, 1, 0, PB).unwrap();
+        JournalWriter::create(&path, 1, 0, PB, None).unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         // A plausible-looking length (well under MAX_RECORD_BYTES) with
@@ -916,7 +1375,7 @@ mod tests {
         bytes.extend_from_slice(&[0u8; 5]); // far short of num_items_after(8) + 1000 + xxh3(8)
         let len = bytes.len() as u64;
         let (_header, mut reader) =
-            JournalReader::open(Cursor::new(bytes), len, PB, ARITY).unwrap();
+            JournalReader::open(Cursor::new(bytes), len, PB, ARITY, None).unwrap();
         assert!(reader.next().is_none());
         match reader.stop() {
             Some(ScanStop::Invalid { reason, .. }) => {
@@ -931,7 +1390,7 @@ mod tests {
     #[test]
     fn append_refuses_a_gap() {
         let path = tmp("appendgap.journal");
-        let mut w = JournalWriter::create(&path, 1, 0, PB).unwrap();
+        let mut w = JournalWriter::create(&path, 1, 0, PB, None).unwrap();
         w.append(&delta(1, 1), 1).unwrap();
         match w.append(&delta(3, 1), 2) {
             Err(JournalError::Gap {
@@ -954,7 +1413,7 @@ mod tests {
     fn adopt_truncates_bad_tail_and_resumes() {
         let path = tmp("adopt.journal");
         {
-            let mut w = JournalWriter::create(&path, 1, 0, PB).unwrap();
+            let mut w = JournalWriter::create(&path, 1, 0, PB, None).unwrap();
             w.append(&delta(1, 1), 1).unwrap();
             w.append(&delta(2, 2), 2).unwrap();
         }
@@ -982,6 +1441,7 @@ mod tests {
             PB,
             reader.valid_end_offset(),
             reader.last_valid_height(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1010,19 +1470,19 @@ mod tests {
     fn scan_report_only_folds_absent_corrupt_and_mismatched_into_none() {
         let missing = tmp("does-not-exist.journal");
         assert_eq!(
-            scan_report_only(&missing, 1, PB, ARITY)
+            scan_report_only(&missing, 1, PB, ARITY, None)
                 .unwrap()
                 .map(|_| ()),
             None
         );
 
         let corrupt = tmp("corrupt-header.journal");
-        JournalWriter::create(&corrupt, 1, 0, PB).unwrap();
+        JournalWriter::create(&corrupt, 1, 0, PB, None).unwrap();
         let mut bytes = std::fs::read(&corrupt).unwrap();
         bytes[0] ^= 0xFF;
         std::fs::write(&corrupt, &bytes).unwrap();
         assert_eq!(
-            scan_report_only(&corrupt, 1, PB, ARITY)
+            scan_report_only(&corrupt, 1, PB, ARITY, None)
                 .unwrap()
                 .map(|_| ()),
             None
@@ -1030,9 +1490,9 @@ mod tests {
         std::fs::remove_file(&corrupt).unwrap();
 
         let mismatched = tmp("mismatched-base.journal");
-        JournalWriter::create(&mismatched, 0xAAA, 0, PB).unwrap();
+        JournalWriter::create(&mismatched, 0xAAA, 0, PB, None).unwrap();
         assert_eq!(
-            scan_report_only(&mismatched, 0xBBB, PB, ARITY)
+            scan_report_only(&mismatched, 0xBBB, PB, ARITY, None)
                 .unwrap()
                 .map(|_| ()),
             None
@@ -1044,13 +1504,13 @@ mod tests {
     #[test]
     fn scan_report_only_reports_a_matching_journal() {
         let path = tmp("matching.journal");
-        let mut w = JournalWriter::create(&path, 0x777, 5, PB).unwrap();
+        let mut w = JournalWriter::create(&path, 0x777, 5, PB, None).unwrap();
         for b in 6u64..=8 {
             w.append(&delta(b, 2), b).unwrap();
         }
         drop(w);
 
-        let report = scan_report_only(&path, 0x777, PB, ARITY)
+        let report = scan_report_only(&path, 0x777, PB, ARITY, None)
             .unwrap()
             .expect("must match");
         assert_eq!(report.count, 3);

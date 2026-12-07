@@ -91,13 +91,14 @@ fn shadowed_writes_are_visible_to_clients_and_survive_journal_replay() {
     ));
     let mut server = small_server();
     let (b, a) = colliding_pair(&server.params()); // `a` is inserted second ⇒ shadowed
-    let report = state::save(&server, &codec(), true, &base_path).unwrap();
+    let report = state::save(&server, &codec(), true, &base_path, None).unwrap();
     let journal_path = journal_path_for(&base_path);
     let mut writer = JournalWriter::create(
         &journal_path,
         report.digest,
         0,
         server.params().plaintext_bits,
+        None,
     )
     .unwrap();
     let mut client: RisePirClient<SimplePirBackend> =
@@ -139,9 +140,14 @@ fn shadowed_writes_are_visible_to_clients_and_survive_journal_replay() {
     drop(writer);
 
     // Restore through the real path (state file + journal replay).
-    let restored =
-        state::load_with_journal_restore(&base_path, SimpleConfig::with_lwe_dim(256), &codec(), 64)
-            .unwrap();
+    let restored = state::load_with_journal_restore(
+        &base_path,
+        SimpleConfig::with_lwe_dim(256),
+        &codec(),
+        64,
+        None,
+    )
+    .unwrap();
     assert_eq!(restored.replayed, script.len() as u64);
     assert!(matches!(restored.scan_stop, Some(ScanStop::Eof)));
     let rs = restored.loaded.server;
@@ -159,8 +165,8 @@ fn shadowed_writes_are_visible_to_clients_and_survive_journal_replay() {
         "risepir-shadowed-test-{}-saved.bin",
         std::process::id()
     ));
-    state::save(&server, &codec(), true, &saved).unwrap();
-    let reloaded = state::load(&saved, SimpleConfig::with_lwe_dim(256), &codec()).unwrap();
+    state::save(&server, &codec(), true, &saved, None).unwrap();
+    let reloaded = state::load(&saved, SimpleConfig::with_lwe_dim(256), &codec(), None).unwrap();
     assert_eq!(reloaded.server.num_items(), server.num_items());
     assert_eq!(reloaded.server.cells(), server.cells());
 

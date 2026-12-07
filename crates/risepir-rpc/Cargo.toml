@@ -57,8 +57,10 @@ rand       = "0.9"
 
 axum       = "0.8"
 # Request timeout on the JSON-RPC listener (rpc.rs) — same layer the PIR
-# transport already uses; already in the graph via risepir-http.
-tower-http = { version = "0.6", features = ["timeout"] }
+# transport already uses; already in the graph via risepir-http. `cors`
+# answers the preflight for `--allow-origin` only (ADR-0067); a feature of
+# the same crate, no new package.
+tower-http = { version = "0.6", features = ["timeout", "cors"] }
 tokio      = { version = "1", features = ["full"] }
 serde_json = "1"
 serde      = { version = "1", features = ["derive"] }

@@ -3,6 +3,7 @@
 //! window").
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use risepir_proto::BlockDelta;
 
@@ -31,7 +32,7 @@ pub const DEFAULT_CAPACITY: usize = 300;
 /// specifically.
 pub struct DeltaRing {
     capacity: usize,
-    buf: VecDeque<BlockDelta>,
+    buf: VecDeque<Arc<BlockDelta>>,
 }
 
 impl DeltaRing {
@@ -66,7 +67,7 @@ impl DeltaRing {
         if self.buf.len() == self.capacity {
             self.buf.pop_front();
         }
-        self.buf.push_back(d);
+        self.buf.push_back(Arc::new(d));
     }
 
     /// Coalesced delta for `(from_block, to_block]`.
@@ -87,11 +88,25 @@ impl DeltaRing {
     ///   only correct resolution is a caller-driven full resync;
     /// - `to_block` is beyond the window's current head.
     pub fn range(&self, from_block: u64, to_block: u64) -> Option<BlockDelta> {
+        let selected = self.select(from_block, to_block)?;
+        let refs: Vec<&BlockDelta> = selected.iter().map(|d| d.as_ref()).collect();
+        BlockDelta::coalesce_refs(&refs).ok()
+    }
+
+    /// The per-block deltas of `(from_block, to_block]`, as shared handles
+    /// (pointer copies, no delta is cloned) — the cheap half of
+    /// [`Self::range`]. A caller that holds a lock around the ring can take
+    /// this under it, drop the lock, and do the expensive
+    /// [`BlockDelta::coalesce_refs`] outside it (the `/sync` handler does,
+    /// #74). `None` in exactly the cases [`Self::range`] returns `None` for
+    /// a missing block or a backwards range: the result, when `Some`, holds
+    /// every block of the range, in ascending order.
+    pub fn select(&self, from_block: u64, to_block: u64) -> Option<Vec<Arc<BlockDelta>>> {
         if from_block >= to_block {
             return None;
         }
         let want = to_block - from_block;
-        let selected: Vec<BlockDelta> = self
+        let selected: Vec<Arc<BlockDelta>> = self
             .buf
             .iter()
             .filter(|d| d.block > from_block && d.block <= to_block)
@@ -106,7 +121,7 @@ impl DeltaRing {
             // this length check is load-bearing, not redundant.
             return None;
         }
-        BlockDelta::coalesce(&selected).ok()
+        Some(selected)
     }
 
     /// Maximum number of blocks this ring retains — the value [`Self::new`]
@@ -187,6 +202,23 @@ mod tests {
         }
         let expected = BlockDelta::coalesce(&deltas[1..5]).unwrap(); // blocks 2..=5
         assert_eq!(ring.range(1, 5), Some(expected));
+    }
+
+    #[test]
+    fn select_returns_shared_deltas_and_matches_range() {
+        let mut ring = DeltaRing::new(10);
+        for b in 1..=6u64 {
+            ring.push(delta(b));
+        }
+        let selected = ring.select(1, 5).expect("covered");
+        let blocks: Vec<u64> = selected.iter().map(|d| d.block).collect();
+        assert_eq!(blocks, vec![2, 3, 4, 5]);
+        let refs: Vec<&BlockDelta> = selected.iter().map(|d| d.as_ref()).collect();
+        assert_eq!(BlockDelta::coalesce_refs(&refs).ok(), ring.range(1, 5));
+        // The same refusals as `range`.
+        assert!(ring.select(0, 9).is_none(), "ahead of the head");
+        assert!(ring.select(3, 3).is_none(), "empty range");
+        assert!(ring.select(5, 3).is_none(), "backwards range");
     }
 
     #[test]

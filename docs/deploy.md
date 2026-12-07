@@ -544,6 +544,30 @@ which is why the target moved too, not just the arity.)
   connect and show balances that lag public `"latest"` by ~13 min (finalized).
   Anything the wallet does beyond balance display needs the proxy, with the
   stated leak.
+- Who may call the local port (ADR-0067, #73). The JSON-RPC listener answers
+  only `Content-Type: application/json` (`curl` needs
+  `-H 'content-type: application/json'`; `curl -d` alone sends a form type and
+  gets `415`), a `Host` of `localhost` or an IP literal (`403` otherwise; add
+  a DNS name with `--allow-host <name>`, repeatable), and no web `Origin`
+  (`403`; a local dapp at `http://localhost:3000` opts in with
+  `--allow-origin http://localhost:3000`, repeatable, exact string, which also
+  makes the port answer that origin's CORS preflight; with no
+  `--allow-origin` the port never sends a CORS header). MetaMask's custom
+  network works unchanged: its requests carry a browser-extension origin
+  (`chrome-extension://...`, `moz-extension://...`), which is always allowed.
+  That last point is reasoned from how browsers stamp extension requests and
+  **has not been tested against a real MetaMask**: test it once after
+  deploying (a refusal is `403` for `Host`/`Origin`, `415` for `Content-Type`). `cast`, `ethers`, `viem` and `alloy` send
+  `application/json` and no `Origin`, so they are unaffected. The PIR port
+  (`:8645`) is public by design and is not guarded this way.
+- `--proxy-upstream` hardening (ADR-0067): the upstream URL is never sent back
+  to the caller (errors are fixed strings) and the startup warning prints only
+  its scheme and host, because the URL may carry an API key; redirects are not
+  followed, the connect/total timeouts are 5 s / 30 s, and a response over 8 MiB
+  is refused; only `eth_*`, `net_*`, `web3_*` are forwarded, and
+  `eth_sendTransaction`, `eth_sign*`, `eth_accounts`, `eth_coinbase` are
+  refused with `-32601` (they matter only if the upstream is a local node with
+  unlocked accounts).
 - What the PIR server sees per query: LWE query vectors and which of its own
   endpoints you hit — never the address, and (by LWE hardness) nothing statistical
   about it either. The delta stream is identical bytes for every client.
@@ -803,7 +827,8 @@ what runs, and §3.7 records it end to end.
 ```bash
 sudo apt-get install -y caddy       # auto-provisions Let's Encrypt
 sudo cp ops/caddy/Caddyfile /etc/caddy/Caddyfile   # edit the hostname first
-sudo systemctl restart caddy
+caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile
+sudo systemctl restart caddy        # never `reload`: there is no admin API (§3.7)
 ```
 
 Serve **only** the PIR port (`:8645`) this way — it is what remote clients
@@ -876,11 +901,15 @@ requires. Every command below was executed as written.
 open and hand the client a second origin to trust; the same-origin shape is
 load-bearing, not incidental.
 
-The original origin, `private-eth-getbalance.duckdns.org`, is **still served
-alongside** it (both names are in one Caddy site block) so links that predate
-the move keep working. It is retained, not repointed elsewhere: a released
-DuckDNS subdomain can be claimed by anyone, and it appears in earlier evidence
-in this file.
+The original origin, `private-eth-getbalance.duckdns.org`, is **no longer
+served** (ADR-0066): it was kept alongside `demo.` for a while so old links
+would keep working, but its single bearer token (the DuckDNS update token)
+made it a weaker path for delivering the same cryptographic client, and the
+threat model already listed it as retired. The shipped `ops/caddy/Caddyfile`
+has one site block, `demo.risepir.org`. The name appears throughout the
+dated records below (§5.x, "Verified on the public origin") as the history it
+is; those commands were run against it and are not to be re-run. See "Edge
+hardening" below for the host-side cleanup.
 
 Nothing else is exposed: the firewall opens **only 80/443**, both listeners stay
 on `127.0.0.1`, and Caddy has no route to `:8545`.
@@ -948,7 +977,9 @@ misconfigured loop can lock you out for up to a week, so validate the whole
 path — DNS, `:80` reachability, proxy — against the staging CA, which is not
 rate-limited (browsers will warn; expected). Then remove the `acme_ca` line and
 **restart** for the real certificate — `systemctl restart caddy`, not
-`reload`. A reload does **not** re-issue across a CA change: storage is split
+`reload`. (Since ADR-0066 `reload` cannot work at all: the Caddyfile sets
+`admin off`, and `caddy reload` pushes the new config through the admin API.)
+A reload would also not re-issue across a CA change: storage is split
 per issuer on disk, but the in-memory cache is keyed by hostname and is not
 re-checked, so the reload silently issues nothing at all — no error, no
 attempt, just an empty journal (§5.9 measured 10+ minutes of it, then 5
@@ -961,6 +992,138 @@ tmux new-session -d -s risepir "cd ~/private-eth-getbalance && exec \
   ./target/release/risepir-rpc mainnet --partial --partial-capacity 1000000 \
   --web web --state ~/risepir-state.bin >> ~/server.log 2>&1"
 ```
+
+### Edge hardening (ADR-0066)
+
+`ops/caddy/Caddyfile` is the whole edge. What it does, and the operator steps
+that go with it (none of them can be done from the repo):
+
+**Caddy version.** `request_body { max_size }` needs **Caddy >= 2.10**. Run
+`caddy version` on the host first; the repo does not record what is installed.
+If it is older, upgrade (`sudo apt-get install --only-upgrade caddy`), which
+also picks up security fixes; the current stable release is 2.11.9 and the
+shipped file was validated with it. A one-line `request_body max_size 2MB` is
+silently accepted by the adapter *without* setting any limit, which is why the
+file uses the block form; check the adapted JSON (`caddy adapt`) if you edit it.
+
+**No admin API.** The global block sets `admin off`. The default admin
+endpoint on `127.0.0.1:2019` is unauthenticated and reachable by every local
+process, so a foothold in any of them could reconfigure the proxy or read the
+TLS keys (#69). The consequence: **every config change is
+`caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile`, then
+`sudo systemctl restart caddy`.** Never `systemctl reload caddy` — the
+packaged unit's `ExecReload` runs `caddy reload`, which needs the admin API;
+it fails with connection refused and leaves the running config untouched. A
+restart takes a few seconds; certificates persist in Caddy's data dir.
+
+**HSTS.** `demo.risepir.org` sends
+`Strict-Transport-Security: max-age=63072000; includeSubDomains` (#66), so a
+browser that has seen it once will not speak plain HTTP to the name and an
+on-path attacker can no longer strip TLS to serve a modified client. Two
+costs to know about. First, the pin is two years: **if the certificate ever
+lapses** (renewal needs the VM up; see "Certificate renewal" below), browsers
+that have the pin hard-fail with no click-through. That is the point for a
+code-delivery origin, but it makes a stopped-for-weeks VM visible rather than
+merely dead. If you want a staged rollout, set `max-age=300` for the first
+deploy and raise it afterwards. Second, there is no `preload` on `demo.`: the
+preload list is keyed on the registrable domain, so it is an apex decision
+(hstspreload.org says removal takes months), and the first-visit gap stays
+open for browsers that have never seen the header. `site/_headers` sends HSTS
+for the apex without `includeSubDomains` or `preload`.
+
+**Operator-only `/metrics` and `/status`.** Caddy answers `404` for
+`/metrics`, `/status`, `/status.js` and `/status.css` (#75); `/healthz` stays
+public. Read them on the host:
+
+```bash
+ssh <host> curl -s http://127.0.0.1:8645/metrics
+# or tunnel and open /status in a browser:
+ssh -L 8645:127.0.0.1:8645 <host>      # then http://127.0.0.1:8645/status
+```
+
+**One site, per-route limits.** Only `demo.risepir.org` is served. `/answer`,
+`/setup` and everything else are separate `handle` blocks with their own
+upstream pool, dial and response-header timeouts and `max_conns_per_host`
+(8 / 16 / uncapped), and global `servers { timeouts }` bound slow header and
+body readers (`read_header 10s`, `read_body 60s`, `write 30m`, `idle 2m`), plus
+a 2 MB request-body cap against the ~435 KB `/answer` body (#74, edge half;
+the server-side admission control is the next section). `/setup` is
+deliberately *not* given a low connection cap: Go's transport queues surplus
+requests without bound, so a few slow readers on a cap of 2-4 would starve
+every new bootstrap until the `write` timeout.
+
+**Rate limiting.** Standard Caddy has no rate-limit directive. The plugin
+(`caddy-ratelimit`) needs a custom binary (`xcaddy build`) on the host that
+holds the TLS keys; that is a supply-chain decision for the operator, not
+something this repo makes (source, version and signing of the build need
+vetting first), and it is not in the shipped config. Plugin-free options:
+
+1. the per-route caps and timeouts above (they bound in-flight work per
+   route, not per client);
+2. per-source-IP connection limits at the host firewall, e.g. an nftables
+   `ct count over N` drop on new connections to 443 keyed on `ip saddr` (and
+   `ip6 saddr` at /64). This bounds connections per address, not bytes
+   (HTTP/2 multiplexes many streams on one connection). The rule syntax is
+   not tested on this repo's host; treat it as an operator-owned step;
+3. an AWS Budgets alarm on data transfer: looping `/setup` is ~553 MB of
+   egress per download, about $0.05 each on a credit-funded account.
+
+**Post-deploy checks** (run from a machine that is not the host):
+
+```bash
+curl -sI https://demo.risepir.org | grep -i '^strict-transport-security'  # max-age=63072000; includeSubDomains
+curl -s -o /dev/null -w '%{http_code}\n' https://demo.risepir.org/metrics        # 404
+curl -s -o /dev/null -w '%{http_code}\n' https://demo.risepir.org/METRICS        # 404 (case variant)
+curl -s -o /dev/null -w '%{http_code}\n' --path-as-is 'https://demo.risepir.org/%6detrics'  # 404 (encoding variant)
+curl -s -o /dev/null -w '%{http_code}\n' https://demo.risepir.org/status         # 404
+curl -s -o /dev/null -w '%{http_code}\n' https://demo.risepir.org/healthz        # 200
+curl -s -m 5 http://demo.risepir.org:2019/config/ ; echo "exit=$?"                 # refused, not 200 (and on the host: curl 127.0.0.1:2019 -> refused)
+curl -sv https://private-eth-getbalance.duckdns.org 2>&1 | grep -i -E 'alert|handshake|ssl'  # TLS failure: no certificate for the name
+```
+
+**Retiring the DuckDNS name on the host** (operator-only; #71, #72):
+
+1. `sudo systemctl restart caddy` with the new Caddyfile; Caddy stops serving
+   and renewing the name.
+2. Remove the stored certificate *and its private key*:
+   `sudo rm -r /var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/private-eth-getbalance.duckdns.org`
+   (the path is the Debian package default; confirm with `ls` first).
+3. At duckdns.org, delete the record and retire or rotate the token.
+4. On the box, delete `~/.duckdns-token` and `~/duckdns-update.sh`, and scrub
+   any unencrypted AMI/snapshot that captured them (#72).
+
+### Admission control on the PIR port (ADR-0068, #74)
+
+The server bounds the work a cheap request can cause, independent of Caddy
+(it holds for a port exposed directly with `--bind 0.0.0.0`). Nothing to
+configure; the numbers are constants in `risepir-http/src/node.rs`.
+
+| route | bound | when exceeded |
+|---|---|---|
+| `POST /answer` | 2 scans running (`ANSWER_MAX_RUNNING`), 16 waiting (`ANSWER_MAX_QUEUED`), scans on blocking threads off the runtime workers; body limit = exact query length + 4 KiB (~0.44 MiB at the deployed geometry, derived from the geometry, not configured) | **`503`, `Retry-After: 2`**, `Cache-Control: no-store`. Malformed bodies are `400` before they can take a queue place; a request whose client left while queued is not scanned |
+| `GET /sync` | 2 coalesce-and-encode jobs running (`SYNC_MAX_RUNNING`), off the store's lock; last 4 encoded responses memoized by `(from, to)` | waits for a slot (bounded by the 30 s request timeout, `408`); the `409` (outside the retained window, epoch) is unchanged and is decided before the memo |
+| `GET /setup` | 3 encoded bundles alive at once (`MAX_LIVE_SETUP_GENERATIONS`): the cached one plus any a slow reader, or a `Range` slice, still pins | a request that needs a regeneration gets **`503`, `Retry-After: 300`** instead of another ~553 MB buffer; existing downloads, other routes and `304`/`206` of the cached bundle are unaffected |
+
+What a `503` means for a client: the server is shedding load, nothing is
+wrong with the data; retry after the `Retry-After` seconds. The browser and the
+Rust client treat any non-2xx as an error and show it; they do not retry
+automatically. Behind Caddy the `/answer` pool is capped at 8 connections, so
+the server-side `503` mostly fires only if the port is reached some other way;
+what the cap buys behind Caddy is that scans no longer stall the runtime.
+
+New `/metrics` series (operator-only, ADR-0066): `risepir_answer_running`,
+`risepir_answer_queued`, `risepir_sync_running`, `risepir_setup_live_generations`
+(gauges) and `risepir_overload_refusals_total{route="answer"|"setup"}` (counter;
+refusals are also in `risepir_request_errors_total{class="Overloaded"}`).
+Worth alerting on: a rising refusal counter, and `risepir_setup_live_generations`
+sitting at 3 (a reader is pinning old bundles; the edge `write 30m` timeout cuts
+it).
+
+**Not covered, operator-owned:** per-client rate limits and quotas, and egress
+cost. Looping `/setup` is about $0.05 per download. Set an **AWS Budgets alarm**
+on data transfer for the account that runs the VM (a few minutes in the
+console, catches abuse within hours) and, optionally, the per-source connection
+limits above.
 
 ### Verified on the public origin (2026-07-26, block 25616255–25616318)
 
@@ -1277,16 +1440,17 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   name, never a formatted message), store occupancy, `/setup` cache
   regenerations, state-save/journal outcomes, and every `reconcile_*`
   field above, as proper gauges/counters instead of `key=value` text.
-  `curl -s <host>:8645/metrics` works from any box with network access to
-  the PIR port. `/status` (served only with `--web`, same mechanism as the
-  browser front end) is the same data as a small page that polls
-  `/metrics` every 5 s — open it in a browser instead of reaching for
-  `curl`. Both are public wherever Caddy proxies the whole PIR port, as it
-  already does (§3.7) — every field is an aggregate, never per-query, but
-  see `docs/threat-model.md` §5/§8 for what publishing them means for this
-  deployment's traffic-analysis posture, and `ops/caddy/Caddyfile`'s
-  commented-out stanza for taking public exposure back without touching
-  the binary.
+  `curl -s http://127.0.0.1:8645/metrics` on the host works. `/status`
+  (served only with `--web`, same mechanism as the browser front end) is the
+  same data as a small page that polls `/metrics` every 5 s — open it in a
+  browser over an SSH tunnel instead of reaching for `curl`. **Both are
+  operator-only (ADR-0066, amending ADR-0039):** the server itself still
+  serves them on the PIR port, but `ops/caddy/Caddyfile` answers `404` for
+  them at the edge, because the per-route request counters and latency
+  histogram would otherwise let anyone who polls them count and time other
+  users' queries (`docs/threat-model.md` §5/§8). Without Caddy in front (a
+  bare `:8645` bind exposed some other way) they are public again; anything
+  that exposes the PIR port must keep that rule (post-deploy checks, §3.7).
 - **Transient feed errors** (rate limits, truncated bodies) retry the same block
   forever and are routine on keyless tiers; only evidence of *drift* halts.
   Every feed request is bounded (ADR-0057): a total deadline (trace 120 s, block

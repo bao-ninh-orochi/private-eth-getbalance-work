@@ -40,8 +40,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"]
 # switches on the named feature. (A `tower::limit::ConcurrencyLimitLayer`
 # used to sit on the huge-response `/setup` route here too — removed in
 # ADR-0028, which found it never bounded body transfer at all and made the
-# memory hazard it targeted O(1) instead; see that ADR and
-# `risepir-http::node`'s route-building comment.)
+# memory hazard it targeted O(live generations) instead, bounded by ADR-0068;
+# see those ADRs and `risepir-http::node`'s route-building comment.)
 tower-http = { version = "0.6", features = ["timeout"] }
 
 # Stage 0.4: the async counterpart to this crate's own axum server —
@@ -60,4 +60,4 @@ risepir-client = { path = "../risepir-client" }
 
 # `ServiceExt::oneshot` — in-process request driving with no real network.
 tower = { version = "0.5", features = ["util"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

@@ -5,7 +5,7 @@
 //! `/answer` path).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,7 +25,7 @@ use axum::Router;
 // point (`setup_cache`, which awaits `inner.read()` inside it). Getting
 // these the wrong way round is either a needlessly async lock or a
 // blocking one held across a yield — the second stalls the executor.
-use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tower_http::timeout::TimeoutLayer;
 
 use ikpir_common::backend::simple::SimpleServerParams;
@@ -41,7 +41,51 @@ use crate::wire;
 /// starts (`docs/plan.md`'s "malformed/hostile bytes" hazard applies to
 /// the transport layer too, not just the codec: an attacker should not be
 /// able to force an unbounded read just by sending a very long body).
+///
+/// This is the router's *default* ceiling. `POST /answer`, the only route
+/// that reads a body, overrides it with a limit derived from the deployment's
+/// geometry (`answer_body_limit`, #74): the exact query-bundle length plus
+/// [`ANSWER_BODY_SLACK_BYTES`], ~0.44 MiB at the deployed geometry.
 pub const MAX_ANSWER_BODY_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
+
+/// Headroom, in bytes, on top of the exact encoded query-bundle length in
+/// `POST /answer`'s body limit (`answer_body_limit`). The body is checked
+/// for its exact length by [`wire::decode_query_bundle`]; the limit only
+/// bounds what is buffered before that check, so it need not be tight.
+pub const ANSWER_BODY_SLACK_BYTES: usize = 4 * 1024;
+
+/// How many `POST /answer` scans may run at once (#74, ADR-0068). A scan is
+/// a memory-bandwidth-bound pass over the whole store (~23.6 GB at the
+/// deployed geometry, ~0.4-0.6 s), so a second concurrent scan adds almost
+/// no throughput and more than that only starves everything else.
+pub const ANSWER_MAX_RUNNING: usize = 2;
+
+/// How many `POST /answer` requests may wait for a running slot (#74,
+/// ADR-0068). A request that finds the queue full is refused `503` at once.
+/// 16 waiters at ~0.5 s per scan on two slots is a worst-case wait of about
+/// 4-8 s, under [`REQUEST_TIMEOUT`].
+pub const ANSWER_MAX_QUEUED: usize = 16;
+
+/// `Retry-After` (seconds) on an `/answer` overload `503`.
+const ANSWER_RETRY_AFTER_SECS: &str = "2";
+
+/// How many `GET /sync` coalesce-and-encode jobs may run at once (#74,
+/// ADR-0068). Separate from the `/answer` budget so a sync flood cannot
+/// starve answers or the other way round.
+pub const SYNC_MAX_RUNNING: usize = 2;
+
+/// How many encoded `/sync` responses are memoized, keyed by `(from, to)`
+/// (#74, ADR-0068). Four ~6.5 MB entries at most at the deployed ring size.
+pub const SYNC_CACHE_CAPACITY: usize = 4;
+
+/// How many encoded `/setup` buffers may be alive at once — the current
+/// cache entry plus whatever slow readers still pin from older generations
+/// (#74, ADR-0068). Past this, a request that needs a regeneration is
+/// refused `503` instead of encoding another ~553 MB buffer.
+pub const MAX_LIVE_SETUP_GENERATIONS: usize = 3;
+
+/// `Retry-After` (seconds) on a `/setup` generation-bound `503`.
+const SETUP_RETRY_AFTER_SECS: &str = "300";
 
 /// Per-request service timeout. Bounds both a slow-trickled request body
 /// and a handler stuck behind the write lock; expiry is a clean `408`,
@@ -432,6 +476,9 @@ struct Inner {
 /// re-exported as [`axum::body::Bytes`]) is a refcount bump, never a copy,
 /// which is what makes handing every concurrent `/setup` caller its own
 /// clone O(1) in the number of callers instead of O(N) in encoded bytes.
+/// (Per *generation*: a slow reader keeps its generation's buffer alive after
+/// the cache has moved on, so the live total is O(live generations), which
+/// [`MAX_LIVE_SETUP_GENERATIONS`] bounds — [`SetupBuf`].)
 struct CachedSetup {
     /// The block this bundle was pinned at when it was encoded — compared
     /// against the server's *current* head to decide whether the bytes are
@@ -439,6 +486,66 @@ struct CachedSetup {
     block: u64,
     /// The full `GET /setup` response body.
     bytes: Bytes,
+}
+
+/// The owner behind a cached `/setup` response's [`Bytes`]: the encoded
+/// buffer plus a gauge of how many such buffers are alive. The gauge goes up
+/// when one is built and down when its last [`Bytes`] handle — the cache
+/// entry, a streaming response, or a `Range` slice of either, since a slice
+/// keeps the whole allocation — is dropped. That makes it the number of
+/// ~553 MB buffers actually resident, which is what
+/// [`MAX_LIVE_SETUP_GENERATIONS`] has to bound (#74).
+struct SetupBuf {
+    buf: Vec<u8>,
+    live: Arc<AtomicUsize>,
+}
+
+impl SetupBuf {
+    fn new(buf: Vec<u8>, live: Arc<AtomicUsize>) -> Self {
+        live.fetch_add(1, Ordering::SeqCst);
+        Self { buf, live }
+    }
+}
+
+impl AsRef<[u8]> for SetupBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for SetupBuf {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// [`NodeState::setup_bytes`] needed a regeneration while
+/// [`MAX_LIVE_SETUP_GENERATIONS`] encoded buffers were already alive.
+struct SetupBusy;
+
+/// Instrumentation for the admission-control tests (#74): a delay injected
+/// into the `/answer` scan and the `/sync` coalesce, and counters of how many
+/// of each actually started. All zero by default and settable only through
+/// the `#[doc(hidden)]` `NodeState::test_*` methods, which nothing in this
+/// workspace but the tests calls — no CLI flag, no environment variable.
+#[derive(Default)]
+struct TestHooks {
+    scan_delay_ms: AtomicU64,
+    coalesce_delay_ms: AtomicU64,
+    scans_started: AtomicUsize,
+    coalesces_started: AtomicUsize,
+}
+
+/// Sets its flag when dropped. The `/answer` handler holds one across the
+/// scan: if the client goes away (or the request timeout fires) the handler
+/// future is dropped, the flag is set, and a scan that has not yet started is
+/// skipped instead of burning the store's bandwidth for nobody.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 /// Shared server state behind `Arc` (ADR-0010).
@@ -539,6 +646,26 @@ pub struct NodeState {
     /// `.await` (the `inner.read()` inside [`Self::setup_bytes`]), which a
     /// blocking mutex must never be.
     setup_cache: AsyncMutex<Option<CachedSetup>>,
+
+    /// Running `/answer` scans (#74, ADR-0068): [`ANSWER_MAX_RUNNING`]
+    /// permits. A scan holds one for its whole duration, on a blocking
+    /// thread, even if its client has gone.
+    answer_slots: Arc<Semaphore>,
+    /// Waiting `/answer` requests: [`ANSWER_MAX_QUEUED`] permits, held from
+    /// admission until a running slot is won. No permit ⇒ `503`.
+    answer_queue: Arc<Semaphore>,
+    /// Running `/sync` coalesce-and-encode jobs ([`SYNC_MAX_RUNNING`]).
+    sync_slots: Arc<Semaphore>,
+    /// The most recent encoded `/sync` responses, `(from, to)` → bytes,
+    /// oldest first ([`SYNC_CACHE_CAPACITY`]). A key is immutable — the ring
+    /// only ever appends, and an entry is made only for a range the ring
+    /// fully covered — so eviction is the only invalidation. `std` mutex:
+    /// a few pointer moves, no `.await` inside.
+    sync_cache: Mutex<VecDeque<((u64, u64), Bytes)>>,
+    /// Encoded `/setup` buffers currently alive ([`SetupBuf`]).
+    live_setup_generations: Arc<AtomicUsize>,
+    /// Test-only instrumentation ([`TestHooks`]).
+    test_hooks: TestHooks,
 
     /// How many times [`Self::setup_bytes`] has actually (re)encoded a
     /// bundle, as opposed to serving an existing cache hit. Test-only
@@ -698,6 +825,12 @@ impl NodeState {
             reconcile: Mutex::new(ReconcileHealth::default()),
             snapshot_audit: Mutex::new("unknown".to_string()),
             setup_cache: AsyncMutex::new(None),
+            answer_slots: Arc::new(Semaphore::new(ANSWER_MAX_RUNNING)),
+            answer_queue: Arc::new(Semaphore::new(ANSWER_MAX_QUEUED)),
+            sync_slots: Arc::new(Semaphore::new(SYNC_MAX_RUNNING)),
+            sync_cache: Mutex::new(VecDeque::with_capacity(SYNC_CACHE_CAPACITY)),
+            live_setup_generations: Arc::new(AtomicUsize::new(0)),
+            test_hooks: TestHooks::default(),
             setup_generation: AtomicUsize::new(0),
             epoch,
             started: Instant::now(),
@@ -1263,6 +1396,97 @@ impl NodeState {
         self.counters_lock().answer_duration.observe(d);
     }
 
+    /// Bumps `risepir_overload_refusals_total{route}` — a request refused
+    /// `503` by admission control (#74). `route` is a literal this crate
+    /// chose, like every other label.
+    fn bump_overload(&self, route: &'static str) {
+        *self
+            .counters_lock()
+            .overload_refusals
+            .entry(route)
+            .or_insert(0) += 1;
+    }
+
+    /// `/answer` scans running right now (`risepir_answer_running`).
+    fn answer_running(&self) -> usize {
+        ANSWER_MAX_RUNNING.saturating_sub(self.answer_slots.available_permits())
+    }
+
+    /// `/answer` requests waiting for a running slot
+    /// (`risepir_answer_queued`).
+    fn answer_queued(&self) -> usize {
+        ANSWER_MAX_QUEUED.saturating_sub(self.answer_queue.available_permits())
+    }
+
+    /// `/sync` coalesce-and-encode jobs running right now
+    /// (`risepir_sync_running`).
+    fn sync_running(&self) -> usize {
+        SYNC_MAX_RUNNING.saturating_sub(self.sync_slots.available_permits())
+    }
+
+    /// Encoded `/setup` buffers currently alive
+    /// (`risepir_setup_live_generations`) — see [`SetupBuf`].
+    #[doc(hidden)]
+    pub fn live_setup_generations(&self) -> usize {
+        self.live_setup_generations.load(Ordering::SeqCst)
+    }
+
+    fn sync_cache_lock(&self) -> std::sync::MutexGuard<'_, VecDeque<((u64, u64), Bytes)>> {
+        self.sync_cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The memoized encoded `/sync` response for `(from, to)`, if any, moved
+    /// to the newest position.
+    fn sync_cache_get(&self, key: (u64, u64)) -> Option<Bytes> {
+        let mut cache = self.sync_cache_lock();
+        let pos = cache.iter().position(|(k, _)| *k == key)?;
+        let entry = cache.remove(pos)?;
+        let bytes = entry.1.clone();
+        cache.push_back(entry);
+        Some(bytes)
+    }
+
+    fn sync_cache_put(&self, key: (u64, u64), bytes: Bytes) {
+        let mut cache = self.sync_cache_lock();
+        if cache.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        while cache.len() >= SYNC_CACHE_CAPACITY {
+            cache.pop_front();
+        }
+        cache.push_back((key, bytes));
+    }
+
+    /// Test hook: make every `/answer` scan sleep `d` (holding the read lock
+    /// and a running slot) before it starts, to stand in for a slow scan.
+    #[doc(hidden)]
+    pub fn test_set_scan_delay(&self, d: Duration) {
+        self.test_hooks
+            .scan_delay_ms
+            .store(d.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Test hook: make every `/sync` coalesce sleep `d` (holding a sync slot,
+    /// and — the property under test — no lock) before it starts.
+    #[doc(hidden)]
+    pub fn test_set_coalesce_delay(&self, d: Duration) {
+        self.test_hooks
+            .coalesce_delay_ms
+            .store(d.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Test hook: how many `/answer` scans have actually started.
+    #[doc(hidden)]
+    pub fn test_scans_started(&self) -> usize {
+        self.test_hooks.scans_started.load(Ordering::SeqCst)
+    }
+
+    /// Test hook: how many `/sync` coalesces have actually started.
+    #[doc(hidden)]
+    pub fn test_coalesces_started(&self) -> usize {
+        self.test_hooks.coalesces_started.load(Ordering::SeqCst)
+    }
+
     /// `(cumulative /answer computations served, cumulative seconds spent
     /// computing them)` this process has observed so far — the same
     /// counter and running sum the `risepir_answer_duration_seconds`
@@ -1359,6 +1583,11 @@ impl NodeState {
             process_rss_bytes: process_rss_bytes(),
             setup_bytes: self.cached_setup_bytes().await,
             setup_regenerations: self.setup_generation() as u64,
+            setup_live_generations: self.live_setup_generations() as u64,
+            answer_running: self.answer_running() as u64,
+            answer_queued: self.answer_queued() as u64,
+            sync_running: self.sync_running() as u64,
+            overload_refusals: counters.overload_refusals,
             reconcile: self.reconcile_health(),
             integrity_halted: self.is_halted(),
             quarantined_keys: self.quarantine_count() as u64,
@@ -1667,7 +1896,21 @@ impl NodeState {
     /// blocking behind one encode is the intended trade — they then all
     /// get the fresh bytes rather than each paying their own 553.82 MB
     /// clone plus encode (was 830.73 MB before ADR-0034).
-    async fn setup_bytes(&self) -> (Bytes, u64) {
+    ///
+    /// # Bounded generations (#74, ADR-0068)
+    ///
+    /// A regeneration replaces the cache entry, but a connection still
+    /// streaming the old one keeps its buffer alive until the last byte is
+    /// written, and nothing times that out in-process — so what is alive is
+    /// *O(live generations)*, not O(1). When a regeneration is due and
+    /// [`MAX_LIVE_SETUP_GENERATIONS`] buffers are already alive, this returns
+    /// [`SetupBusy`] (the handler answers `503` + `Retry-After`) instead of
+    /// encoding another one, so resident memory is structurally bounded
+    /// whatever the edge in front of it is configured to do. The stale cache
+    /// entry is released *before* the check and the encode: it can never be
+    /// served again, and freeing it first keeps the peak to the live
+    /// generations plus the one being built.
+    async fn setup_bytes(&self) -> Result<(Bytes, u64), SetupBusy> {
         let mut cache = self.setup_cache.lock().await;
 
         let inner = self.inner.read().await;
@@ -1681,23 +1924,31 @@ impl NodeState {
                 let bytes = cached.bytes.clone();
                 let block = cached.block;
                 drop(inner);
-                return (bytes, block);
+                return Ok((bytes, block));
             }
         }
 
         // Absent or stale: regenerate now, still holding both locks — see
         // this method's docs for why that is the intended trade rather
-        // than a bug.
+        // than a bug. First release the stale entry and check the bound.
+        drop(cache.take());
+        if self.live_setup_generations.load(Ordering::SeqCst) >= MAX_LIVE_SETUP_GENERATIONS {
+            drop(inner);
+            return Err(SetupBusy);
+        }
         let bundle = inner.server.setup();
         drop(inner);
-        let bytes = Bytes::from(wire::encode_setup(&bundle));
+        let bytes = Bytes::from_owner(SetupBuf::new(
+            wire::encode_setup(&bundle),
+            self.live_setup_generations.clone(),
+        ));
         let block = bundle.block;
         self.setup_generation.fetch_add(1, Ordering::SeqCst);
         *cache = Some(CachedSetup {
             block,
             bytes: bytes.clone(),
         });
-        (bytes, block)
+        Ok((bytes, block))
     }
 
     /// How many times [`Self::setup_bytes`] has actually (re)encoded a
@@ -1728,8 +1979,14 @@ impl NodeState {
     /// page reach `/setup`, `/answer` and `/sync` with no CORS, no mixed
     /// content, and a `connect-src 'self'` CSP. See [`crate::web`].
     pub fn router_with_web(state: Arc<NodeState>, web: Option<crate::web::WebAssets>) -> Router {
+        // `/answer`'s body limit comes from the geometry, once, here — never
+        // a hardcoded size (#74; CLAUDE.md: never hardcode geometry).
+        let answer_limit = answer_body_limit(&state.backend_params);
         let api = Router::new()
-            .route("/answer", post(answer))
+            .route(
+                "/answer",
+                post(answer).layer(DefaultBodyLimit::max(answer_limit)),
+            )
             .route("/delta/{block}", get(delta_by_block))
             .route("/sync", get(sync))
             // No concurrency cap on this route (ADR-0028 — a
@@ -1745,22 +2002,28 @@ impl NodeState {
             //     not after the last one does. Measured: 20 throttled
             //     readers already mid-transfer did not stop a 21st request
             //     from completing with the full body.
-            // (2) the actual hazard it was meant to bound — many
-            //     concurrent 553.82 MB response buffers alive at once
-            //     (was 830.73 MB before ADR-0034) — is now structurally
-            //     impossible: every `/setup` caller gets
-            //     a refcounted clone of one shared, cached encode
-            //     (`NodeState::setup_bytes`), so live buffers are O(1) in
-            //     caller count, not O(N).
+            // (2) the hazard it was meant to bound — many concurrent
+            //     553.82 MB response buffers alive at once (was 830.73 MB
+            //     before ADR-0034) — does not scale with caller count:
+            //     every `/setup` caller of one generation gets a refcounted
+            //     clone of one shared, cached encode
+            //     (`NodeState::setup_bytes`). It does scale with the number
+            //     of *live generations* — a reader that stalls across a
+            //     regeneration pins its generation's buffer — so live
+            //     memory is O(live generations), bounded by
+            //     `MAX_LIVE_SETUP_GENERATIONS` (#74, ADR-0068): at the
+            //     bound a regeneration is refused `503`, not encoded.
             // Bandwidth exhaustion from many legitimate-*looking* `/setup`
             // fetches is still a real concern for a public deployment;
-            // that defense now belongs entirely to the reverse proxy
-            // already in front of this server (Caddy, `docs/deploy.md`
-            // §3.7) or a CDN (roadmap C3/C5) — a layer that can meter
-            // bytes actually on the wire, which an in-process limiter on a
-            // fully-materialized-body handler never could. Do not re-add a
-            // cap that holds its permit across the transfer instead of
-            // just the handler: that reintroduces exactly this ceiling.
+            // that defense belongs to the reverse proxy already in front
+            // of this server (Caddy, `docs/deploy.md` §3.7, whose `write`
+            // timeout also bounds how long a stalled reader pins a
+            // generation) or a CDN (roadmap C3/C5) — a layer that can
+            // meter bytes actually on the wire, which an in-process
+            // limiter on a fully-materialized-body handler never could.
+            // Do not re-add a cap that holds its permit across the
+            // transfer instead of just the handler: that reintroduces
+            // exactly this ceiling (ADR-0068 repeats the argument).
             .route("/setup", get(setup))
             .route("/head", get(head))
             .route("/mode", get(mode))
@@ -1770,7 +2033,11 @@ impl NodeState {
             .route("/metrics", get(metrics))
             // These two bound the *API* routes only: a body limit and a
             // request timeout are about `/answer`'s attacker-controlled
-            // blob, not about handing back a preloaded static file.
+            // blob, not about handing back a preloaded static file. The
+            // limit here is the default ceiling for every other route
+            // (none of which reads a body); `/answer` carries its own,
+            // tighter one, set on the route above and so applied after
+            // this layer.
             .layer(DefaultBodyLimit::max(MAX_ANSWER_BODY_BYTES))
             .layer(TimeoutLayer::with_status_code(
                 StatusCode::REQUEST_TIMEOUT,
@@ -1830,6 +2097,28 @@ const ANSWER_HANDLER_NS_HEADER: HeaderName = HeaderName::from_static("x-risepir-
 /// client's pipeline forces the `/sync` that would catch the mismatch —
 /// the garbage decodes straight to a fingerprint miss, which complete
 /// mode maps to `0x0`.
+///
+/// # Admission control (#74, ADR-0068)
+///
+/// The scan is the one expensive thing a cheap request can trigger — a full
+/// pass over the store — and it used to run inline on a tokio worker with no
+/// cap, so a handful of well-formed junk queries stalled the whole runtime
+/// and an abandoned request still finished its scan. Now:
+///
+/// 1. The cheap refusals (halted, epoch gate) and the decode of the query
+///    bundle — which rejects malformed bodies — happen first, under a read
+///    lock held only for the geometry read, *before* the request is queued:
+///    garbage never takes a queue place.
+/// 2. A queue permit ([`ANSWER_MAX_QUEUED`]) is taken without waiting; none
+///    free is `503` with `Retry-After`, never a wrong answer.
+/// 3. A running slot ([`ANSWER_MAX_RUNNING`]) is awaited (the request
+///    timeout still bounds the wait), and the scan runs on a blocking
+///    thread, taking the store's read lock only once it holds the slot. The
+///    slot is released when the scan ends, not when the handler does.
+/// 4. If the handler future is dropped before the scan starts (client gone,
+///    timeout), a flag set by a drop guard makes the blocking job skip it.
+///
+/// The response bytes are exactly what the inline path produced.
 async fn answer(
     State(state): State<Arc<NodeState>>,
     RawQuery(raw): RawQuery,
@@ -1847,8 +2136,12 @@ async fn answer(
     if let Some(refusal) = epoch_gate(&state, raw.as_deref()) {
         return refusal;
     }
-    let inner = state.inner.read().await;
-    let params = inner.server.params();
+    // The geometry is fixed for the process lifetime (`inner.server` is
+    // never replaced — the only write paths are `apply_block*` and
+    // `seed_history`), so decoding against it before a slot is won is sound;
+    // `RisePirServer::answer` re-checks the query count under the lock
+    // regardless.
+    let params = state.inner.read().await.server.params();
     let expected_len_per_seg: Vec<u32> = state
         .backend_params
         .iter()
@@ -1859,31 +2152,98 @@ async fn answer(
         Ok(q) => q,
         Err(e) => return bad_request(&e, e.metric_class()),
     };
+    drop(body);
 
-    // Timed around `inner.server.answer(&queries)` **only** — not the lock
-    // acquisition above, not the wire decode/encode around it (ADR-0039).
-    // `NodeState::apply_block` sets the identical precedent for the same
-    // reason: lock-*wait* time attributed to "answer latency" would be
-    // someone else's cost (whatever held the lock before this request got
-    // it) recorded under this request's name. See `docs/adr/README.md`
-    // ADR-0039's timing-side-channel analysis for why this histogram
-    // cannot leak the queried bucket: `RisePirServer::answer` folds over
-    // `cells[start..start + seg_cells]` for every segment unconditionally,
-    // regardless of query content, so the wall-clock cost measured here is
-    // a function of this deployment's geometry alone, never of the query.
-    let t0 = Instant::now();
-    let answer_result = inner.server.answer(&queries);
-    let compute_ns = t0.elapsed();
+    let Ok(queue_permit) = state.answer_queue.clone().try_acquire_owned() else {
+        return overloaded(
+            &state,
+            "answer",
+            ANSWER_RETRY_AFTER_SECS,
+            "answer queue is full; retry shortly",
+        );
+    };
+    let Ok(run_permit) = state.answer_slots.clone().acquire_owned().await else {
+        // The semaphore is never closed; refuse rather than panic if that
+        // ever changes.
+        return overloaded(
+            &state,
+            "answer",
+            ANSWER_RETRY_AFTER_SECS,
+            "answer queue is full; retry shortly",
+        );
+    };
+    drop(queue_permit);
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(cancelled.clone());
+    let job_state = state.clone();
+    let job = tokio::task::spawn_blocking(move || {
+        // Held until the scan is over, even if the handler is dropped
+        // meanwhile: the cap is on running scans, not on live handlers.
+        let _slot: OwnedSemaphorePermit = run_permit;
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        // Only now, with a slot held, contend for the store's lock. A
+        // pending `apply_block` write makes this wait; the wait costs a
+        // blocking thread, not a runtime worker.
+        let inner = job_state.inner.blocking_read();
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        job_state
+            .test_hooks
+            .scans_started
+            .fetch_add(1, Ordering::SeqCst);
+        let delay_ms = job_state.test_hooks.scan_delay_ms.load(Ordering::SeqCst);
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        // Timed around `inner.server.answer(&queries)` **only** — not the
+        // lock acquisition above, not the wire decode/encode (ADR-0039).
+        // `NodeState::apply_block` sets the identical precedent for the same
+        // reason: lock-*wait* time attributed to "answer latency" would be
+        // someone else's cost (whatever held the lock before this request
+        // got it) recorded under this request's name. See
+        // `docs/adr/README.md` ADR-0039's timing-side-channel analysis for
+        // why this histogram cannot leak the queried bucket:
+        // `RisePirServer::answer` folds over `cells[start..start +
+        // seg_cells]` for every segment unconditionally, regardless of query
+        // content, so the wall-clock cost measured here is a function of
+        // this deployment's geometry alone, never of the query.
+        let t0 = Instant::now();
+        let result = inner.server.answer(&queries);
+        let compute = t0.elapsed();
+        // Read under the read lock, so the count is the one this very
+        // answer was computed at (ADR-0056).
+        let quarantined = job_state.quarantine_count();
+        Some((result, compute, quarantined))
+    });
+
+    let (answer_result, compute_ns, quarantined) = match job.await {
+        Ok(Some(done)) => done,
+        // Cancelled before it ran: nobody is waiting for this response.
+        Ok(None) => {
+            return classed(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "request abandoned",
+                "Cancelled",
+            )
+        }
+        Err(_) => {
+            return classed(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "answer failed",
+                "Internal",
+            )
+        }
+    };
     state.observe_answer_duration(compute_ns);
 
     let (responses, head) = match answer_result {
         Ok(r) => r,
         Err(e) => return bad_request(&e, e.metric_class()),
     };
-    // Read under the read lock, so the count is the one this very answer was
-    // computed at (ADR-0056).
-    let quarantined = state.quarantine_count();
-    drop(inner);
 
     let mut resp = with_quarantine_header(
         octet_response(
@@ -1895,8 +2255,8 @@ async fn answer(
 
     // `--answer-timing-header` (off by default): two headers naming
     // exactly what the histogram above observes (`compute-ns`) and the
-    // whole handler's own wall-clock span (`handler-ns`, decode + read-
-    // lock wait + compute + encode — everything from `handler_t0` to
+    // whole handler's own wall-clock span (`handler-ns`, decode + queue
+    // wait + lock wait + compute + encode — everything from `handler_t0` to
     // here). Both are safe to expose for the identical reason the
     // histogram itself is (ADR-0039's timing-side-channel analysis,
     // referenced above): `RisePirServer::answer` folds over the *entire*
@@ -1906,7 +2266,8 @@ async fn answer(
     // only on this success path (an error response has no well-defined
     // "compute" duration to report) and only when the flag is on; when it
     // is off, neither header is inserted and nothing else about this
-    // response changes.
+    // response changes. (`handler-ns` now includes time queued behind other
+    // scans: it is a function of load, never of the query.)
     if timing_enabled {
         let handler_ns = handler_t0.elapsed();
         let h = resp.headers_mut();
@@ -1977,7 +2338,9 @@ async fn delta_by_block(
 /// another bootstrap's hint decodes to garbage, and in complete mode
 /// garbage can surface as a silent `0x0`). Either way the client must
 /// resync from `/setup`. Unparseable query params are rejected with
-/// `400`, never treated as `0`/silently ignored. Read lock only.
+/// `400`, never treated as `0`/silently ignored. The read lock is held only
+/// for the retention check; coalescing and encoding run off it, on a bounded
+/// blocking pool, with the last few encoded responses memoized (#74).
 async fn sync(State(state): State<Arc<NodeState>>, RawQuery(raw): RawQuery) -> Response {
     let resp = sync_inner(&state, raw).await;
     if resp.status() == StatusCode::OK {
@@ -2002,18 +2365,73 @@ async fn sync_inner(state: &Arc<NodeState>, raw: Option<String>) -> Response {
         );
     };
 
-    let inner = state.inner.read().await;
-    let plaintext_bits = inner.server.params().plaintext_bits;
-    let delta = inner.ring.range(from, to);
-    drop(inner);
-
-    match delta {
-        Some(delta) => octet_response(StatusCode::OK, codec::encode_block_delta(&delta, plaintext_bits)),
-        None => classed(
+    // Under the read lock: only the retention/completeness check and the
+    // collection of the range's shared per-block deltas (pointer copies).
+    // The coalesce and the encode — the expensive part — happen after the
+    // lock is gone (#74, ADR-0068), so a maximal range no longer holds up
+    // `apply_block`'s write lock, and through it every new reader.
+    let (plaintext_bits, selected) = {
+        let inner = state.inner.read().await;
+        (
+            inner.server.params().plaintext_bits,
+            inner.ring.select(from, to),
+        )
+    };
+    let out_of_window = || {
+        classed(
             StatusCode::CONFLICT,
             "requested range is outside the retained delta window; a full resync via /setup is required",
             "OutOfWindow",
-        ),
+        )
+    };
+    // The 409 check has run; only a range the ring fully covers reaches the
+    // cache, so a hit can never turn a 409 into a 200.
+    let Some(selected) = selected else {
+        return out_of_window();
+    };
+    let key = (from, to);
+    if let Some(bytes) = state.sync_cache_get(key) {
+        return octet_response(StatusCode::OK, bytes);
+    }
+
+    let Ok(slot) = state.sync_slots.clone().acquire_owned().await else {
+        return overloaded(
+            state,
+            "sync",
+            ANSWER_RETRY_AFTER_SECS,
+            "sync is busy; retry shortly",
+        );
+    };
+    let job_state = state.clone();
+    let job = tokio::task::spawn_blocking(move || {
+        let _slot: OwnedSemaphorePermit = slot;
+        // A request that waited behind an identical one finds its result
+        // here instead of coalescing again: a bootstrap herd all asking
+        // `(setup block, head)` costs one coalesce.
+        if let Some(bytes) = job_state.sync_cache_get(key) {
+            return Some(bytes);
+        }
+        job_state
+            .test_hooks
+            .coalesces_started
+            .fetch_add(1, Ordering::SeqCst);
+        let delay_ms = job_state
+            .test_hooks
+            .coalesce_delay_ms
+            .load(Ordering::SeqCst);
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let refs: Vec<&BlockDelta> = selected.iter().map(|d| d.as_ref()).collect();
+        let delta = BlockDelta::coalesce_refs(&refs).ok()?;
+        let bytes = Bytes::from(codec::encode_block_delta(&delta, plaintext_bits));
+        job_state.sync_cache_put(key, bytes.clone());
+        Some(bytes)
+    });
+    match job.await {
+        Ok(Some(bytes)) => octet_response(StatusCode::OK, bytes),
+        Ok(None) => out_of_window(),
+        Err(_) => classed(StatusCode::INTERNAL_SERVER_ERROR, "sync failed", "Internal"),
     }
 }
 
@@ -2110,7 +2528,17 @@ async fn setup_inner(state: &Arc<NodeState>, headers: HeaderMap) -> Response {
     if let Some(refusal) = halted_refusal(state) {
         return refusal;
     }
-    let (bytes, block) = state.setup_bytes().await;
+    let (bytes, block) = match state.setup_bytes().await {
+        Ok(x) => x,
+        Err(SetupBusy) => {
+            return overloaded(
+                state,
+                "setup",
+                SETUP_RETRY_AFTER_SECS,
+                "setup is busy: too many bundle generations are still being downloaded; retry later",
+            );
+        }
+    };
     let etag = format!("\"setup-{}-{block}\"", state.epoch);
     // Epoch is 16 lowercase-hex chars and `block` plain ASCII decimal
     // digits, so this can never contain a byte a `HeaderValue` rejects.
@@ -2638,6 +3066,34 @@ fn if_none_match_hits(raw: &HeaderValue, etag: &str) -> bool {
         let tok = tok.trim();
         tok == "*" || tok == etag || tok.strip_prefix("W/").map(str::trim) == Some(etag)
     })
+}
+
+/// `POST /answer`'s body limit for a deployment with these per-segment
+/// geometries: the exact encoded query-bundle length
+/// ([`wire::query_bundle_len`]) plus [`ANSWER_BODY_SLACK_BYTES`]. Computed
+/// once at router construction from the live geometry, never hardcoded.
+fn answer_body_limit(backend_params: &[SimpleServerParams]) -> usize {
+    let lens: Vec<u32> = backend_params.iter().map(|sp| sp.reshape_rows).collect();
+    wire::query_bundle_len(&lens).saturating_add(ANSWER_BODY_SLACK_BYTES)
+}
+
+/// A `503` from admission control (#74): `Retry-After` and
+/// `Cache-Control: no-store`, tagged `class="Overloaded"` for
+/// `risepir_request_errors_total` and counted per route in
+/// `risepir_overload_refusals_total`. The refusal is an error, never a
+/// degraded answer.
+fn overloaded(
+    state: &NodeState,
+    route: &'static str,
+    retry_after: &'static str,
+    msg: &'static str,
+) -> Response {
+    state.bump_overload(route);
+    let mut resp = classed(StatusCode::SERVICE_UNAVAILABLE, msg, "Overloaded");
+    let h = resp.headers_mut();
+    h.insert(header::RETRY_AFTER, HeaderValue::from_static(retry_after));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 /// How long a halted deployment tells clients to wait before retrying, in

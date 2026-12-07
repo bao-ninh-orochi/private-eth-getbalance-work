@@ -42,7 +42,7 @@ connections.
 error — never a panic, never an attempted oversized allocation, and never a
 value that decodes "successfully" into something a PIR call indexes
 out-of-bounds. Mechanisms: request bodies are size-capped before buffering
-(`MAX_ANSWER_BODY_BYTES`, `risepir-http/src/node.rs`); every wire length is
+(`/answer`'s limit is the exact query length plus 4 KiB, derived from the geometry at router construction, ADR-0068; `MAX_ANSWER_BODY_BYTES` is the router-wide default, `risepir-http/src/node.rs`); every wire length is
 validated against bytes-actually-present before allocation, and query/response
 /hint segment lengths are checked **exactly** against the deployment geometry,
 not merely bounded (`risepir-http/src/wire.rs` module docs — the exactness is
@@ -50,14 +50,45 @@ load-bearing: upstream slices on that assumption with only a
 `debug_assert`). Enforced by unit tests, in-tree byte-fuzz tests, and
 coverage-guided fuzz targets (`fuzz/`).
 
-**Not guaranteed:** resistance to volumetric denial of service. `/answer` has
-a server-side compute cost by design (a PIR answer touches the whole
-database); `/setup` is a ~46.51 MB response at 1M-account scale
-(`--partial-capacity 1000000`, the deployed `(arity 2, bucket_size 4)`
-geometry — ADR-0034; ~48.96 MB before that retune). A per-request
-timeout and a small concurrency cap on `/setup` bound the trivial cases;
-production-grade rate limiting, per-IP quotas, and a CDN for `/setup` (it is
-immutable per epoch pin) are documented follow-ups, not present.
+**Asymmetric denial of service (#74, ADR-0066 edge, ADR-0068 server).** Three
+requests cost the server far more than the caller, and are now bounded
+in-process. `POST /answer` has a server-side compute cost by design (a PIR
+answer touches the whole database, ~23.6 GB at the deployed geometry): scans
+run on blocking threads, at most 2 at a time, behind a queue of 16
+(`ANSWER_MAX_RUNNING`, `ANSWER_MAX_QUEUED`); a request past the queue is
+`503` with `Retry-After`, malformed bodies are rejected before they can queue,
+a request whose client left while queued is never scanned, and the body is
+capped at the exact query length plus 4 KiB, derived from the geometry. So a
+handful of forged valid-length queries can no longer stall the runtime, the
+follow loop, `/head` or autosave. `GET /sync` coalesces and encodes off the
+store's lock, two at a time, with the last four encoded responses memoized, so
+a maximal-range request costs one coalesce per distinct range, not one per
+request, and no longer blocks `apply_block`. `GET /setup` is a ~553.82 MB
+response at the deployed geometry (~46.51 MB at 1M-account partial scale,
+ADR-0034): every reader of one generation shares one refcounted buffer, and a
+reader that stalls across a regeneration pins its generation's buffer, so live
+buffers are bounded at `MAX_LIVE_SETUP_GENERATIONS = 3`; past that a
+regeneration is `503` + `Retry-After: 300` rather than another 553 MB
+allocation, which bounds resident memory (about 2.8 GB) even if the edge
+timeout is misconfigured or the port is exposed directly.
+
+**Not guaranteed:** resistance to volumetric denial of service. What the
+bounds above do and do not mean: they cap the work and memory one cheap
+request can cause, not the rate or number of requests a source may send. The
+shared `/answer` queue can still be kept full by a sender with 18 requests in
+flight, which denies honest `/answer` requests (`503`) without stalling
+anything else; three stalled `/setup` connections, one per generation, deny
+*new* bootstraps until the edge `write` timeout cuts them (existing clients
+and every other route are unaffected). An attacker's own `/answer` latency
+reveals server load (queue wait), never another user's query. Per-client
+rate limiting and quotas (they need a trusted-proxy source address), a CDN
+for `/setup` (it must authenticate the bytes first, ADR-0068), and **egress
+cost** (~$0.05 per `/setup` download against a credit-funded account) remain
+open. The mitigation for the last is operational: an AWS Budget alarm on data
+transfer, and optionally per-source connection limits at the host firewall
+(deploy.md §3.7). `/metrics` gains gauges for answer running/queued, sync
+running and live setup generations, and a per-route overload-refusal counter,
+so an attack of this kind is visible on the host.
 
 The same discipline runs in the *other* direction: the Rust client transport
 (`risepir-http/src/client.rs`) and the browser client (`web/pir.js`) cap every
@@ -73,6 +104,29 @@ state-file loader applies it to disk
 input too (`setup_len` bounded by the file's own size before allocation,
 `RPST2` whole-file checksum) — "validate every length before allocating"
 holds on every input path, not just the listener.
+
+**Drive-by web pages and DNS rebinding (the local JSON-RPC port, #73).**
+`127.0.0.1:8545` is reachable by any page the user visits, so loopback is not
+a boundary by itself. Two attacks: a page `POST`s `Content-Type: text/plain`
+(a "simple" request that needs no CORS preflight) and so drives lookups, which
+also lets it observe when a lookup holds the session lock; and a page that
+rebinds its own name to `127.0.0.1` becomes same-origin and can *read*
+responses. Both are closed in `rpc_guard.rs` before the body is read (ADR-0067):
+`Content-Type` must be `application/json` (a page cannot send that cross-site
+without a preflight, which is answered only for `--allow-origin`), `Host` must
+be `localhost` or an IP literal or an `--allow-host` name (rebinding forges a
+name, not an IP literal), and `Origin` must be absent, an `--allow-origin`
+value, or a browser-extension origin. No CORS header is sent unless
+`--allow-origin` is set. **Not defended:** an installed browser extension (it
+can already talk to localhost; MetaMask needs this), and any local process,
+which is outside the listener adversary. With `--proxy-upstream` the upstream
+URL (which may hold an API key) is no longer echoed to the caller or printed in
+full at startup, redirects are not followed, the upstream response is capped
+at 8 MiB, and signing/account methods are not forwarded. Operator-supplied
+`--feed-url` values that carry keys are still printed by two log lines (the
+feed's trace-size line and the `feed <urls>` startup failure); transport
+errors are now stripped of the URL, the rest is recorded in ADR-0067 as a
+follow-up.
 
 ## 4. Adversary: the PIR operator
 
@@ -164,7 +218,16 @@ specific party — until then, trust extends to the network path.
 
 **As of 2026-07-26 the public deployment has TLS** (Caddy + Let's Encrypt in
 front of a loopback-only `:8645`, deploy.md §3.7), which closes the on-path
-gap above — and, in closing it, names the parties. *Who* is now trusted is
+gap above **once the browser is on HTTPS** — and, in closing it, names the
+parties. TLS alone leaves the first hop open: a first visit, a typed
+hostname or an `http://` link starts on port 80, whose redirect an on-path
+attacker can suppress while serving a modified client. Since ADR-0066 the
+edge sends `Strict-Transport-Security: max-age=63072000; includeSubDomains`
+for `demo.risepir.org`, which closes that hole for any browser that has
+**seen the header once**; a browser that has never visited is still exposed,
+because `demo.` is not on the HSTS preload list (preload is keyed on the
+apex and is an operator decision, ADR-0066). The apex page sends a shorter
+HSTS pin without `includeSubDomains` or `preload`. *Who* is now trusted is
 worth being explicit about, because it is more than "the operator":
 
 - **Whoever controls the DNS record.** Anyone who can repoint the hostname at
@@ -184,7 +247,12 @@ control still implies certificate control, inherently — but it shrinks and
 hardens the set of parties who hold it:
 
 - **Out:** DuckDNS, a free service authenticated by a bearer token with no
-  second factor, plus a subdomain the operator never owned.
+  second factor, plus a subdomain the operator never owned. This was true of
+  the *design* from 2026-08-17 but not of the deployment, which kept serving
+  the DuckDNS name (valid certificate, same client) until ADR-0066 removed it
+  from the Caddyfile. The remaining host-side steps (delete the DuckDNS
+  record, retire the token, remove the stored certificate key, scrub images
+  that captured the token) are operator actions, deploy.md §3.7.
 - **In:** Cloudflare, as registrar and DNS for a domain held on an account
   with 2FA and a registrar lock (`clientTransferProhibited`).
 - **New, and not previously available on a free subdomain:** DNSSEC on the
@@ -332,18 +400,25 @@ to change that:
   regularly it follows the chain.
 
 **`GET /metrics`/`GET /status` (ADR-0039) do not change this status, but
-they do change who can observe it.** Both are public wherever Caddy
-proxies the whole PIR port (as it does today, deploy.md §3.7), and both
-expose only aggregates — request rate and outcome by route, error counts
+they would change who can observe it — which is why, since ADR-0066, they
+are operator-only.** The server still serves them on the PIR port, but the
+Caddy edge answers `404` for `/metrics`, `/status`, `/status.js` and
+`/status.css` and the lookup page no longer links to them; the operator
+reads them on the host (`curl -s http://127.0.0.1:8645/metrics`) or through
+an SSH tunnel. Left public, both would expose only aggregates — request rate and outcome by route, error counts
 by class, block lag, store occupancy, an answer-latency histogram — never
 which account any single request named. The answer-latency histogram in
 particular cannot leak the queried bucket: `RisePirServer::answer` folds
 over its *entire* segment for every query regardless of content (ADR-0039
-has the full argument, and what would falsify it). What genuinely changes
-is reach: the query-rate/timing metadata this section already treats as
-conceded previously required a position on the network path to observe;
-after this change, anyone can obtain the same order of metadata — request
-volume, timing, error rates — by just asking the server.
+has the full argument, and what would falsify it). What genuinely
+changed, while they were public (to 2026-11), was reach: the query-rate/timing
+metadata this section already treats as conceded previously required a
+position on the network path to observe; anyone could obtain the same order of
+metadata — request volume, timing, error rates — by just polling the server,
+including per-second counts of other users' `/answer` and `/setup` requests
+(#75). That exposure is closed at the edge. It reopens if the PIR port is ever
+exposed without the Caddy rule, so the post-deploy check (deploy.md §3.7) is
+part of the control.
 
 Mitigations, cheap to expensive, all future work and none implemented: state
 this in the UI; a Tor onion service; fixed-rate polling / cover traffic; an
@@ -567,13 +642,15 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | DNS/CA holder serves a modified client under the deployment's name | **undefended, narrowed** (§4.2) — inherent: DNS control implies certificate control. Since 2026-08-17 the chain is a registered domain on a 2FA'd, transfer-locked registrar account rather than a free subdomain and its bearer token, with DNSSEC on the zone and CAA narrowing the issuer set from ~50 CAs to five (not one — the DNS provider injects records for its own CAs; §4.2). The `demo.` record stays **unproxied** so no TLS-terminating CDN rejoins the chain |
 | Apex-page host (`risepir.org`, Cloudflare Pages) sends a reader to the wrong demo, or shows false screenshots | **undefended** (§4.2, ADR-0043) — but it delivers no client and holds no key, and a wrong destination is visible in the address bar where a tampered wasm client is visible to nobody. Adds no party: Cloudflare is already this zone's registrar and DNS, so the same account could already repoint `demo.` |
 | Traffic analysis / timing correlation | **undefended** (§5) |
-| `GET /metrics`/`GET /status` publish aggregate request-rate, error-rate, block-lag, and answer-latency metadata publicly | **same status as traffic analysis above, now ask-able without a network position** (§5, ADR-0039) — every field is an aggregate, never per-query, and the latency histogram is timing-side-channel-safe by construction |
+| `GET /metrics`/`GET /status` would publish aggregate request-rate, error-rate, block-lag, and answer-latency metadata to anyone | **closed at the edge** (§5, ADR-0066 amending ADR-0039): Caddy answers `404`, the operator reads them over SSH. Depends on the Caddy rule staying in place; no in-process guard yet (a bare `:8645` exposed some other way would serve them). Every field is an aggregate, never per-query, and the latency histogram is timing-side-channel-safe by construction |
+| Slow-reader / oversized-body / connection-flood denial of service on the PIR port | **bounded work and memory, not closed** (ADR-0066 edge, ADR-0068 server): header/body/write timeouts, a 2 MB request-body cap, per-route upstream pools and caps at the edge; in-process, `/answer` scans run off the runtime under a cap of 2 with a queue of 16 (`503` past it), `/sync` coalesces off the lock under a cap of 2 with a 4-entry memo, live `/setup` buffers are capped at 3, and `/answer`'s body is capped at its exact derived length + 4 KiB. **Open:** no per-client rate limit or quota (standard Caddy has none; a plugin or trusted-proxy source address is an operator/design decision), so a sender can still fill the shared `/answer` queue or pin three `/setup` generations to deny those routes, and egress cost is unbounded without an AWS Budget alarm (operator) |
+| Local process reconfigures the TLS proxy via Caddy's admin API | **closed** (ADR-0066): `admin off`; config changes are `caddy validate` + `systemctl restart caddy` |
 | Feed poisoning between reconcile checkpoints | systematic corruption detected with lag by unpredictable uniform sampling (§6, ADR-0059); a **targeted** single-account lie is caught with ~0.1% probability per lie — only the deterministic checks (block binding, reference-block cross-check for senders and withdrawals, ADR-0058/0060) and A3 bound that |
 | A feed that omits an account's change | **a transaction sender or a withdrawal on a checkpointed block: detected deterministically** by the reference-block cross-check (§6, ADR-0060) and halted on; **any other account: undetected by sampling** (the candidates are the feed's own list) — bounded only by A3 |
 | A feed that lies consistently in body and trace (invented hash, transactions) | detected at the next checkpoint by the reference-block cross-check (§6, ADR-0060): the hash, and through the parent-hash chain every block since the last checkpoint; the contents of un-checkpointed blocks are not compared |
 | The reference is behind, or its block fetches fail | the cross-check is dark for that checkpoint — logged, `degraded=reference_behind` / `crosscheck_dark` on `/healthz`, never a halt (§6, ADR-0060) |
 | Feed + reconcile providers collude | undetected (§6) |
-| Volumetric DoS | partially mitigated (§3) |
+| Volumetric DoS | partially mitigated (§3, ADR-0066, ADR-0068); per-client quotas and egress cost open |
 | Hostile server OOMs/hangs/panics a client | **Closed for `/setup`, `/sync` and `/answer`, on the Rust and browser clients** (ADR-0062). `/setup`: body capped at the policy's resource ceiling (2 GiB + 4 KiB) and every dimension checked against the geometry derived from the cuckoo parameters. `/sync`: the delta's block must equal the requested `to`; every row must be `< segment_size` and every offset `< row_width` (an offset at the row width used to rewind a neighbouring bucket's column silently); the pending delta holds at most 9,830,400 cells, beyond which the host re-bootstraps; the whole delta is validated first, so a rejected one changes nothing; the body is capped at 78.7 MB. `/answer`: capped at its exact derived length. `/head`, `/mode`, `/recent`, `/quarantine`: 64 B, 64 B, 64 KiB, `4 + 32 * 1024` B. In the browser a cap hit is a `PirError`, never an out-of-memory crash. **Not closed:** a server can still make a client re-bootstrap (a 409, or a delta that would pass the cap) and can still stall or refuse, which is availability, not safety |
 | Disk corruption of the state file silently loads | detected at load: `RPST2` whole-file checksum |
 | Cuckoo false positive answers garbage for an absent account | ~2⁻⁶⁰ (ADR-0009), bounded by conformance sampling |

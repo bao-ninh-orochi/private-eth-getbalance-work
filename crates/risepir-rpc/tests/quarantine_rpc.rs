@@ -138,7 +138,7 @@ async fn quarantined_key_reads_as_error_not_zero() {
     );
 
     // And as the JSON-RPC front end surfaces it.
-    let rpc = risepir_rpc::rpc::router(eth);
+    let rpc = risepir_rpc::rpc::router(eth, risepir_rpc::rpc::RpcGuard::default());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, rpc).await.unwrap() });

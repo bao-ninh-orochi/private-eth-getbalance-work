@@ -128,6 +128,15 @@ impl BlockDelta {
     /// number of segments. [`CoalesceError::Overflow`] on `i64` overflow
     /// while summing (see the variant's doc).
     pub fn coalesce(deltas: &[BlockDelta]) -> Result<BlockDelta, CoalesceError> {
+        let refs: Vec<&BlockDelta> = deltas.iter().collect();
+        Self::coalesce_refs(&refs)
+    }
+
+    /// [`Self::coalesce`] over borrowed deltas, so a caller that holds the
+    /// per-block deltas behind `Arc`s (the server's `DeltaRing`) can fold
+    /// them without cloning each one first. Same contract, same errors,
+    /// same output.
+    pub fn coalesce_refs(deltas: &[&BlockDelta]) -> Result<BlockDelta, CoalesceError> {
         let first = deltas.first().ok_or(CoalesceError::Empty)?;
         let num_segments = first.per_segment.len();
 
@@ -225,6 +234,29 @@ mod tests {
         assert_eq!(rows, vec![1, 9]);
         let offsets_row1: Vec<u16> = out.per_segment[0][0].1.iter().map(|(o, _)| *o).collect();
         assert_eq!(offsets_row1, vec![2, 9]);
+    }
+
+    #[test]
+    fn coalesce_refs_matches_coalesce() {
+        let ds = vec![
+            delta(10, vec![vec![(2, vec![(5, 3), (7, 1)])]]),
+            delta(
+                11,
+                vec![vec![(2, vec![(5, -3), (7, 1)]), (4, vec![(1, 9)])]],
+            ),
+            delta(12, vec![vec![(4, vec![(1, -9), (2, 2)])]]),
+        ];
+        let refs: Vec<&BlockDelta> = ds.iter().collect();
+        assert_eq!(BlockDelta::coalesce_refs(&refs), BlockDelta::coalesce(&ds));
+        assert_eq!(BlockDelta::coalesce_refs(&[]), Err(CoalesceError::Empty));
+        let gap: Vec<&BlockDelta> = vec![&ds[0], &ds[2]];
+        assert_eq!(
+            BlockDelta::coalesce_refs(&gap),
+            Err(CoalesceError::NonContiguous {
+                expected: 11,
+                found: 12
+            })
+        );
     }
 
     #[test]

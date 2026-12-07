@@ -945,9 +945,11 @@ version = "0.0.0"
 dependencies = [
  "ikpir-common",
  "libfuzzer-sys",
+ "risepir-client",
  "risepir-http",
  "risepir-proto",
  "risepir-rpc",
+ "risepir-server",
  "segmented-cuckoo",
 ]
 

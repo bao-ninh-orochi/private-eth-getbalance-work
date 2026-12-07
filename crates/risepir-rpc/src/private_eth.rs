@@ -663,6 +663,10 @@ impl PrivateEth {
             // guess, never panic on live input" even for a branch this
             // method's own logic should have already foreclosed.
             risepir_client::ClientError::ResponseBlockMismatch { .. } => RpcError::Stalled,
+            // ADR-0064: a corrupted/tampered response or a wrong hint. Its
+            // own variant, not `DecodeFailed` (a checksum mismatch) and not
+            // the generic `Client` (an `internal error` in JSON-RPC).
+            risepir_client::ClientError::NoiseMarginExceeded { .. } => RpcError::IntegrityFailed,
             other => RpcError::from(other),
         })?;
 
@@ -763,6 +767,8 @@ impl PrivateEth {
     /// [`RpcError::Stalled`] if the server reports the range as outside
     /// its retention window (`PirHttpClient::sync` returning `Ok(None)`)
     /// — never treated as "nothing to do".
+    /// [`RpcError::Stalled`] also if the pending delta would pass its cell cap
+    /// (`ClientError::DeltaCells`): re-bootstrap, as for an aged-out range.
     /// [`RpcError::Client`] if [`RisePirClient::ingest_delta`] itself
     /// rejects the delta (should not happen given the strict
     /// `pending_head`-gated call pattern above, but not assumed away).
@@ -801,7 +807,15 @@ impl PrivateEth {
                 // `BalanceTimings`' docs.
                 let cells_in_delta = sink.as_ref().map_or(0, |_| delta_cells(&delta));
                 let t_ingest = Instant::now();
-                session.client.ingest_delta(&delta)?;
+                // A pending delta past its cell cap (ADR-0062) has the same
+                // only-sound-recovery as a range the ring no longer holds:
+                // re-bootstrap from a fresh `/setup`.
+                match session.client.ingest_delta(&delta) {
+                    Err(risepir_client::ClientError::DeltaCells { .. }) => {
+                        return Err(RpcError::Stalled)
+                    }
+                    other => other?,
+                }
                 let ingest = t_ingest.elapsed();
                 session.pending_head = new_head;
                 if let Some(s) = sink {

@@ -41,6 +41,38 @@ pub enum ClientError {
     /// modulus, `< 2^31`), but checked rather than assumed — mirrors
     /// [`risepir_proto::CoalesceError::Overflow`].
     DeltaOverflow,
+    /// A delta carried a row at or past the segment's row count. Honest
+    /// deltas never do; rejected before anything is applied (ADR-0062,
+    /// "Delta and transport bounds").
+    DeltaRow {
+        /// Segment the offending row was in.
+        segment: usize,
+        /// The offending row.
+        row: u32,
+        /// Rows per segment (the exclusive bound).
+        segment_size: u32,
+    },
+    /// A delta carried a cell offset at or past the row width. Applying it
+    /// would have landed in a neighbouring bucket's column (a wrong answer,
+    /// not a crash). Rejected before anything is applied.
+    DeltaOffset {
+        /// Segment the offending cell was in.
+        segment: usize,
+        /// Row the offending cell was in.
+        row: u32,
+        /// The offending offset.
+        offset: u16,
+        /// Cells per row (the exclusive bound).
+        row_width: u32,
+    },
+    /// The pending delta would hold more distinct cells than the client
+    /// agrees to (`risepir_proto::MAX_PENDING_DELTA_CELLS`), or a single delta
+    /// listed more than that. Not recoverable by retrying: the host must
+    /// re-bootstrap from a fresh `/setup`, as for a stalled sync.
+    DeltaCells {
+        /// The cell cap that was exceeded.
+        limit: usize,
+    },
     /// [`crate::RisePirClient::collect_garbage`] was asked to garbage
     /// collect up to a block other than exactly the pending delta's
     /// current head. Partial garbage collection is not supported by this
@@ -98,6 +130,19 @@ pub enum ClientError {
         /// Cell offset within the row.
         offset: u16,
     },
+    /// The noise-margin self-check failed for a segment: the response, once
+    /// rewound, does not decode to the same cells when shifted by `±Δ/4`
+    /// (ADR-0064). An honest response carries only small LWE noise, so it
+    /// decodes identically at all three offsets; a corrupted or tampered
+    /// response, or one decoded against a wrong hint, leaves a rounding
+    /// residual that is uniform over `(-Δ/2, Δ/2]` and fails with
+    /// probability 1/2 per cell. Raised *instead of* letting that read fall
+    /// through the fingerprint scan as `NotFound` (`0x0` in complete mode).
+    /// A `Δ`-aligned shift is not detectable this way — see ADR-0064.
+    NoiseMarginExceeded {
+        /// Segment whose decode failed the check.
+        segment: usize,
+    },
 }
 
 impl fmt::Display for ClientError {
@@ -111,6 +156,18 @@ impl fmt::Display for ClientError {
                 write!(f, "segment count mismatch: expected {expected}, found {found}")
             }
             Self::DeltaOverflow => write!(f, "pending delta accumulator overflowed i64"),
+            Self::DeltaRow { segment, row, segment_size } => write!(
+                f,
+                "delta row {row} in segment {segment} is outside the segment's {segment_size} rows"
+            ),
+            Self::DeltaOffset { segment, row, offset, row_width } => write!(
+                f,
+                "delta offset {offset} at segment {segment} row {row} is outside the {row_width}-cell row"
+            ),
+            Self::DeltaCells { limit } => write!(
+                f,
+                "pending delta would exceed {limit} cells; re-bootstrap from a fresh setup"
+            ),
             Self::GcTargetMismatch { pending_head, requested } => write!(
                 f,
                 "collect_garbage target mismatch: pending delta head is {pending_head}, requested {requested}"
@@ -128,6 +185,11 @@ impl fmt::Display for ClientError {
             Self::CellOutOfRange { segment, row, offset } => write!(
                 f,
                 "corrected cell out of range at segment {segment} row {row} offset {offset}"
+            ),
+            Self::NoiseMarginExceeded { segment } => write!(
+                f,
+                "response failed the noise-margin self-check at segment {segment} (corrupted, \
+                 tampered, or decoded against a mismatched hint); refusing to answer"
             ),
         }
     }

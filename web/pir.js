@@ -192,6 +192,23 @@ function entropyImport(getInstance, counter) {
 //     on as a hard error, never a warning — so a corrupt or mismatched
 //     cache entry can only ever become a slower answer, never a wrong one.
 //
+// Integrity (ADR-0065, #81). Every flushed chunk's SHA-256 is recorded in the
+// meta record (`schema: 2`, `chunkSize`, `chunkSha256`) at the moment it is
+// written, and every chunk is re-hashed against it before a single byte is
+// handed to the wasm module -- on a complete-entry replay and on the replayed
+// prefix of a resumed partial entry alike. Any disagreement, a missing digest,
+// or a record without `schema: 2` evicts the epoch and falls through to the
+// network: a damaged cache costs one re-download, never a wrong balance. The
+// digests are per chunk, so the memory budget is untouched (no whole-body
+// hashing). `crypto.subtle` exists only in a secure context; without it
+// nothing is cached rather than cached unverified. The cache also heals
+// itself: a bundle that fails `risepir_init`, decodes to an epoch other than
+// the one it was keyed on, or makes a lookup fail the noise-margin
+// self-check (ADR-0064) while coming from the cache or a resumed download,
+// is evicted. A `206` is accepted only if its `Content-Range` continues
+// exactly the bytes already held. The digests are local: they catch
+// corruption and a persisted bad entry, not a hostile server (ADR-0065).
+//
 // At most one epoch's data is ever retained: starting a fresh download for
 // a new epoch clears the whole store first, so a browser tab can never
 // accumulate an unbounded history of past bootstraps.
@@ -205,6 +222,9 @@ function entropyImport(getInstance, counter) {
 
 const IDB_NAME = "risepir-hint-cache";
 const IDB_VERSION = 1;
+/// The cache record format (ADR-0065). An entry without exactly this value is
+/// a miss and is evicted, so a format change costs one re-download.
+const CACHE_SCHEMA = 2;
 const IDB_META_STORE = "meta";
 const IDB_CHUNK_STORE = "chunks";
 
@@ -219,6 +239,10 @@ const CHUNK_SIZE = 16 * 1024 * 1024;
 /// the same `TimeoutError` a stall always has. Bounds a flapping
 /// connection to a handful of retries rather than an unbounded loop.
 const MAX_SETUP_RESUME_ATTEMPTS = 3;
+
+/// The wasm module's wording for a failed noise-margin self-check (ADR-0064),
+/// which `web/app.js` also keys its copy on.
+const NOISE_MARGIN_FAILURE = /noise-margin/;
 
 /// Where the hint bytes now backing a session came from — surfaced via
 /// `connect`'s `onSource` callback so the boot UI can say so truthfully
@@ -248,11 +272,16 @@ function idbTxDone(tx) {
 /// reach the boot path.
 ///
 /// Two stores: `meta` keyed by `epoch` (one record:
-/// `{epoch, mode, pinnedBlock, etag, totalBytes, bytesWritten, complete,
-/// updatedAt}`), and `chunks` keyed by the compound `[epoch, index]` (one
-/// record per ~[`CHUNK_SIZE`] slice: `{epoch, index, bytes}`).
+/// `{schema, epoch, mode, pinnedBlock, etag, totalBytes, bytesWritten,
+/// complete, chunkSize, chunkSha256, updatedAt}`), and `chunks` keyed by the
+/// compound `[epoch, index]` (one record per ~[`CHUNK_SIZE`] slice:
+/// `{epoch, index, bytes}`).
+///
+/// `null` also when `crypto.subtle` is missing (a non-secure context): the
+/// cache is verified or it is not used at all (ADR-0065).
 async function idbOpen() {
   if (typeof indexedDB === "undefined") return null;
+  if (typeof globalThis.crypto?.subtle?.digest !== "function") return null;
   try {
     const req = indexedDB.open(IDB_NAME, IDB_VERSION);
     req.onupgradeneeded = () => {
@@ -353,6 +382,83 @@ async function idbEvictEpoch(db, epoch) {
   await idbClearAll(db);
 }
 
+/// Lowercase hex SHA-256 of one chunk (ADR-0065). Called per ~16 MiB chunk,
+/// never on the whole body.
+async function sha256Hex(bytes) {
+  const digest = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
+  let out = "";
+  for (const b of digest) out += b.toString(16).padStart(2, "0");
+  return out;
+}
+
+/// The exact length chunk `index` of a `total`-byte bundle must have.
+function expectedChunkLength(total, index) {
+  return Math.min(CHUNK_SIZE, total - index * CHUNK_SIZE);
+}
+
+/// Fetches chunk `index` and checks it against the recorded digest. Resolves
+/// the bytes, or `null` for anything wrong -- missing, wrong type, wrong
+/// length, digest mismatch -- so a caller can only ever hold verified bytes.
+async function idbGetVerifiedChunk(db, meta, index) {
+  const chunk = await idbGetChunk(db, meta.epoch, index);
+  if (!(chunk instanceof Uint8Array)) return null;
+  if (chunk.length !== expectedChunkLength(meta.totalBytes, index)) return null;
+  const want = meta.chunkSha256[index];
+  if (typeof want !== "string" || (await sha256Hex(chunk)) !== want) return null;
+  return chunk;
+}
+
+/// Whether a meta record has the shape this code writes (ADR-0065): the
+/// current schema, this build's chunk size, and one hex digest per chunk it
+/// claims to hold. `chunks` is how many it must have digests for.
+function metaIsWellFormed(meta, chunks) {
+  return (
+    meta.schema === CACHE_SCHEMA &&
+    meta.chunkSize === CHUNK_SIZE &&
+    Array.isArray(meta.chunkSha256) &&
+    meta.chunkSha256.length === chunks &&
+    meta.chunkSha256.every((d) => typeof d === "string" && /^[0-9a-f]{64}$/.test(d))
+  );
+}
+
+/// The meta record written after each flushed chunk and at completion.
+function cacheMeta({ epoch, mode, etag, total, bytesWritten, complete, chunkDigests }) {
+  return {
+    schema: CACHE_SCHEMA,
+    epoch,
+    mode,
+    pinnedBlock: blockFromEtag(etag),
+    etag,
+    totalBytes: total,
+    bytesWritten,
+    complete,
+    chunkSize: CHUNK_SIZE,
+    chunkSha256: chunkDigests.slice(),
+    updatedAt: Date.now(),
+  };
+}
+
+/// Whether a `206` response fails to continue the `off` bytes already held of
+/// a `total`-byte bundle whose `ETag` is `etag` (ADR-0065). Every check is
+/// against what this client asked for and holds, never against what the
+/// response claims: `Content-Range: bytes <off>-<total-1>/<total>` exactly,
+/// a `Content-Length` (if any) equal to the range's length, and an `ETag` (if
+/// any) equal to the one the held bytes came from. `true` means refuse it.
+function continuationProblem(resp, off, total, etag) {
+  const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(resp.headers.get("content-range") ?? "");
+  if (!m) return true;
+  const first = Number(m[1]);
+  const last = Number(m[2]);
+  const instance = Number(m[3]);
+  if (![first, last, instance].every(Number.isSafeInteger)) return true;
+  if (total === null || first !== off || last !== total - 1 || instance !== total) return true;
+  const cl = resp.headers.get("content-length");
+  if (cl !== null && !(/^\d+$/.test(cl) && Number(cl) === last - first + 1)) return true;
+  const respEtag = resp.headers.get("etag");
+  if (respEtag !== null && respEtag !== etag) return true;
+  return false;
+}
+
 /// Pulls the block number out of a `"setup-<epoch>-<block>"` ETag —
 /// informational only (recorded in the cache metadata so a stored entry
 /// is legible without decoding the bundle), never load-bearing: the ETag
@@ -364,21 +470,109 @@ function blockFromEtag(etag) {
   return m ? Number(m[1]) : null;
 }
 
-/// A crude sanity bound on any byte-length read back from IndexedDB before
-/// it is ever used to size a wasm allocation (`risepir_in_reserve`) — this
-/// project's "validate every length before allocating" discipline
-/// (`CLAUDE.md`), applied here to a store that is nominally trusted
-/// (written by this same code) but not immune to disk corruption or a
-/// curious user editing it by hand in DevTools. 16 GiB is arbitrary but
-/// generous: comfortably above any hint this project has ever measured
-/// (553.82 MB at the complete mainnet set, `docs/numbers.md` §4c) with
-/// headroom for years of account growth, while still catching a clearly-
-/// impossible value before it reaches a wasm call that would otherwise
-/// attempt to honour it literally.
-const MAX_SANE_CACHE_BYTES = 16 * 1024 * 1024 * 1024;
+/// The largest `/setup` body this client will accept: 2 GiB + 4 KiB. It
+/// mirrors the Rust client policy (`ClientPolicy::max_setup_body_bytes`, ADR-0062):
+/// `MAX_FOOTPRINT_BYTES` (2^31, the most hint-plus-`A` a client agrees to hold)
+/// plus 4 KiB of header slack, since the hints are at most the whole footprint.
+/// Keep the two in step.
+///
+/// It bounds two things, both before anything is sized from the number:
+///   - the live `/setup` `Content-Length`, before `#reserveInput` hands it to
+///     `risepir_in_reserve` — a hostile server could otherwise declare tens of
+///     gigabytes and make the page allocate (or trap) before a single byte of
+///     the bundle, let alone its parameters, has been checked;
+///   - any byte-length read back from IndexedDB before it sizes a wasm
+///     allocation — this project's "validate every length before allocating"
+///     discipline (`CLAUDE.md`), applied to a store that is nominally trusted
+///     (written by this same code) but not immune to disk corruption or a
+///     curious user editing it by hand in DevTools.
+///
+/// The deployed bundle is 553.82 MB (`docs/numbers.md` §4c): this is 3.9x that,
+/// and it sits under wasm32's 4 GiB address space, which the 16 GiB it replaces
+/// did not.
+const MAX_SETUP_BYTES = 2 * 1024 * 1024 * 1024 + 4096;
+const MAX_SANE_CACHE_BYTES = MAX_SETUP_BYTES;
 
 function isSaneByteLength(n) {
   return Number.isInteger(n) && n > 0 && n <= MAX_SANE_CACHE_BYTES;
+}
+
+// ── per-endpoint body caps (ADR-0062, "Delta and transport bounds") ─────────
+//
+// Every body is read through `readBodyCapped`: a declared `Content-Length`
+// above the cap is refused before a byte is read, and the stream is cancelled
+// the moment a running count passes it, so a hostile server can neither make
+// the page buffer gigabytes (OOM, tab crash) nor lie about its length. These
+// mirror the Rust client's (`crates/risepir-http/src/client.rs`); keep in step.
+
+/// `/head` (8 bytes) and `/mode` (1 byte).
+const MAX_TINY_BODY_BYTES = 64;
+/// `/recent`: `count:u32-le` plus at most 128 addresses of 20 bytes, with slack.
+const MAX_RECENT_BODY_BYTES = 64 * 1024;
+/// Error bodies are diagnostic text; anything longer is noise (truncated).
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+/// `/sync`: `risepir_proto::MAX_SYNC_BODY_BYTES` = `MAX_PENDING_DELTA_CELLS`
+/// (600 ring blocks x 16,384 cells a block = 9,830,400) x 8 wire bytes a cell
+/// + 4 KiB. The most a delta the client would accept can take; the honest
+/// maximum measured is 287.5 KB per fetch (`docs/deployment-numbers.md` §3.4).
+export const MAX_SYNC_BODY_BYTES = 600 * 16384 * 8 + 4096;
+/// `/answer` when the module cannot say its exact length (a module older than
+/// `risepir_answer_len`): the Rust client's former blanket cap.
+const MAX_ANSWER_FALLBACK_BYTES = 64 * 1024 * 1024;
+
+/// Read `resp`'s body into one `Uint8Array`, never more than `maxBytes`.
+///
+/// Throws a [`PirError`] when the declared `Content-Length` or the bytes
+/// actually received exceed the cap (cancelling the stream first). `what` is
+/// the request, for the message. `watch`, when given, is told about progress
+/// so a slow-but-moving transfer is not mistaken for a stall.
+async function readBodyCapped(resp, what, maxBytes, watch) {
+  const declared = resp.headers.get("content-length");
+  if (declared !== null) {
+    const n = Number(declared);
+    if (!Number.isFinite(n) || n > maxBytes) {
+      await resp.body?.cancel().catch(() => {});
+      throw new PirError(`${what}: declared length ${declared} exceeds the ${maxBytes}-byte cap`);
+    }
+  }
+  if (!resp.body || typeof resp.body.getReader !== "function") {
+    const all = new Uint8Array(await resp.arrayBuffer());
+    if (all.length > maxBytes) throw new PirError(`${what}: ${all.length} bytes exceeds the ${maxBytes}-byte cap`);
+    return all;
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (watch) watch.progress();
+    total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new PirError(`${what}: more than ${maxBytes} bytes, above the cap`);
+    }
+    chunks.push(value);
+  }
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return out;
+}
+
+/// An error response's text, bounded: a body over [`MAX_ERROR_BODY_BYTES`], or
+/// one that cannot be read, is "" (never buffered past the cap).
+async function readErrorText(resp) {
+  try {
+    const bytes = await readBodyCapped(resp, "error body", MAX_ERROR_BODY_BYTES);
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return "";
+  }
 }
 
 export class PirSession {
@@ -425,6 +619,10 @@ export class PirSession {
   /// was given an override (which only the tests do — they need a stall
   /// to be observable in seconds rather than in 45 of them).
   stallTimeoutMs = STALL_TIMEOUT_MS;
+  /// Body caps this session enforces, per endpoint family. The defaults are
+  /// the derived limits above; like `stallTimeoutMs`, only the tests lower
+  /// them (a real 79 MB body is not needed to prove the cap).
+  bodyLimits = { sync: MAX_SYNC_BODY_BYTES };
 
   constructor(instance, base, fetchImpl, stallTimeoutMs = STALL_TIMEOUT_MS) {
     this.#inst = instance;
@@ -479,6 +677,16 @@ export class PirSession {
     }
   }
 
+  /// Drops this session's cache entry by the key it was stored under, which
+  /// is not `this.epoch` until the bundle has decoded (ADR-0065). Best-effort
+  /// and never thrown from, like [`#evictCacheOnStale`].
+  async #evictCache() {
+    const epoch = this.#cacheEpoch ?? this.epoch;
+    if (this.#db && epoch) {
+      await idbEvictEpoch(this.#db, epoch).catch(() => {});
+    }
+  }
+
   #readOut() {
     const e = this.exports;
     const ptr = e.risepir_out_ptr();
@@ -502,10 +710,10 @@ export class PirSession {
   /// `#attemptSetupDownload`/`#tryReadCacheIntoWasm` (ADR-0038), since none
   /// of those bodies are small enough — or safe enough to retry naively —
   /// to share this path.
-  async #get(path, { onResponse } = {}) {
+  async #get(path, { onResponse, maxBytes } = {}) {
     const watch = stallWatchdog(this.stallTimeoutMs);
     try {
-      return await this.#getWatched(path, watch, { onResponse });
+      return await this.#getWatched(path, watch, { onResponse, maxBytes });
     } catch (e) {
       throw watch.fired ? new TimeoutError(`GET ${path}: no response for ${this.stallTimeoutMs / 1000}s`) : e;
     } finally {
@@ -513,28 +721,31 @@ export class PirSession {
     }
   }
 
-  async #getWatched(path, watch, { onResponse } = {}) {
+  async #getWatched(path, watch, { onResponse, maxBytes } = {}) {
+    // Every body is capped (ADR-0062); a caller that forgot to say how much is
+    // a bug here, not a reason to read without a bound.
+    if (!Number.isFinite(maxBytes)) throw new Error(`internal: GET ${path} without a body cap`);
     const resp = await this.#fetch(`${this.#base}${path}`, { signal: watch.signal });
     watch.progress();
     if (resp.status === 409) {
-      const text = await resp.text();
+      const text = await readErrorText(resp);
       await this.#evictCacheOnStale();
       throw new StaleSetupError(text);
     }
     if (!resp.ok) {
-      throw new PirError(`GET ${path}: ${resp.status} ${await resp.text()}`);
+      throw new PirError(`GET ${path}: ${resp.status} ${await readErrorText(resp)}`);
     }
     // After the status checks, before any body byte: the one caller that
     // uses this (`#probeHead`) reads response *headers* whose meaning is
     // defined only for a 200.
     if (onResponse) onResponse(resp);
-    return new Uint8Array(await resp.arrayBuffer());
+    return readBodyCapped(resp, `GET ${path}`, maxBytes, watch);
   }
 
-  async #post(path, body, { onResponse } = {}) {
+  async #post(path, body, { onResponse, maxBytes } = {}) {
     const watch = stallWatchdog(this.stallTimeoutMs);
     try {
-      return await this.#postWatched(path, body, watch, { onResponse });
+      return await this.#postWatched(path, body, watch, { onResponse, maxBytes });
     } catch (e) {
       throw watch.fired ? new TimeoutError(`POST ${path}: no response for ${this.stallTimeoutMs / 1000}s`) : e;
     } finally {
@@ -542,7 +753,8 @@ export class PirSession {
     }
   }
 
-  async #postWatched(path, body, watch, { onResponse } = {}) {
+  async #postWatched(path, body, watch, { onResponse, maxBytes } = {}) {
+    if (!Number.isFinite(maxBytes)) throw new Error(`internal: POST ${path} without a body cap`);
     const resp = await this.#fetch(`${this.#base}${path}`, {
       method: "POST",
       headers: { "content-type": "application/octet-stream" },
@@ -554,17 +766,17 @@ export class PirSession {
       // /answer's lineage gate (ADR-0033) — same recovery as a stale
       // /sync: only a fresh /setup is sound, so this epoch's cache entry
       // (if any) is evicted right alongside the error (ADR-0038).
-      const text = await resp.text();
+      const text = await readErrorText(resp);
       await this.#evictCacheOnStale();
       throw new StaleSetupError(text);
     }
     if (!resp.ok) {
-      throw new PirError(`POST ${path}: ${resp.status} ${await resp.text()}`);
+      throw new PirError(`POST ${path}: ${resp.status} ${await readErrorText(resp)}`);
     }
     // Same contract as `#getWatched`: only after the status checks, so a
     // header is read only from a response whose meaning is defined.
     if (onResponse) onResponse(resp);
-    return new Uint8Array(await resp.arrayBuffer());
+    return readBodyCapped(resp, `POST ${path}`, maxBytes, watch);
   }
 
   // ── lifecycle ────────────────────────────────────────────────────────
@@ -581,6 +793,7 @@ export class PirSession {
     let epoch = null;
     let mode = null;
     const bytes = await this.#get("/head", {
+      maxBytes: MAX_TINY_BODY_BYTES,
       onResponse: (resp) => {
         epoch = resp.headers.get("x-risepir-epoch");
         const m = resp.headers.get("x-risepir-mode");
@@ -593,9 +806,10 @@ export class PirSession {
   /// Replays a *complete* cached entry straight into the wasm input
   /// buffer — no network at all. Returns `{ mode }` on success, or `null`
   /// on absolutely any failure (a mode disagreement with the live `/head`
-  /// header, a missing/short chunk, a byte count that does not match what
-  /// was recorded): every failure here just means "not a cache hit after
-  /// all", falling through to the ordinary network path in
+  /// header, a missing/short chunk, a chunk that fails its recorded SHA-256
+  /// digest (ADR-0065), a byte count that does not match what was
+  /// recorded): every failure here evicts the entry and just means "not a
+  /// cache hit after all", falling through to the ordinary network path in
   /// `#loadSetupBytes`, never an exception that reaches the boot path.
   ///
   /// `head.mode` — the *live* header, not the cache record — is the
@@ -617,14 +831,18 @@ export class PirSession {
         await idbEvictEpoch(db, meta.epoch);
         return null;
       }
+      const chunkCount = Math.ceil(meta.totalBytes / CHUNK_SIZE);
+      if (!metaIsWellFormed(meta, chunkCount)) {
+        await idbEvictEpoch(db, meta.epoch);
+        return null;
+      }
       const mode = head.mode !== null ? head.mode : meta.mode;
       const dest = this.#reserveInput(meta.totalBytes);
-      const chunkCount = Math.ceil(meta.totalBytes / CHUNK_SIZE);
       let off = 0;
       for (let i = 0; i < chunkCount; i++) {
-        const chunk = await idbGetChunk(db, meta.epoch, i);
-        if (!chunk || chunk.length === 0) throw new Error(`missing cached chunk ${i} of ${chunkCount}`);
-        if (off + chunk.length > meta.totalBytes) throw new Error("cached bytes exceed the recorded total");
+        // Verified before a byte reaches the wasm buffer (ADR-0065).
+        const chunk = await idbGetVerifiedChunk(db, meta, i);
+        if (!chunk) throw new Error(`cached chunk ${i} of ${chunkCount} is missing or fails its digest`);
         dest.set(chunk, off);
         off += chunk.length;
         if (onProgress) onProgress(off, meta.totalBytes);
@@ -632,6 +850,10 @@ export class PirSession {
       if (off !== meta.totalBytes) throw new Error(`assembled ${off} of ${meta.totalBytes} cached bytes`);
       return { mode };
     } catch {
+      // Anything wrong with a *complete* entry means it cannot be trusted:
+      // evict it so the next boot is not tripped by it again, and fall
+      // through to the network.
+      await idbEvictEpoch(db, meta.epoch).catch(() => {});
       return null;
     }
   }
@@ -666,13 +888,18 @@ export class PirSession {
     let dest = null;
     let nextChunk = 0;
     let resumed = false;
+    /// SHA-256 (hex) of every chunk flushed so far, in order (ADR-0065);
+    /// `chunkDigests.length === nextChunk` always.
+    let chunkDigests = [];
 
     const resumeFromIsSane =
       resumeFrom &&
       isSaneByteLength(resumeFrom.totalBytes) &&
       Number.isInteger(resumeFrom.bytesWritten) &&
       resumeFrom.bytesWritten > 0 &&
-      resumeFrom.bytesWritten <= resumeFrom.totalBytes;
+      resumeFrom.bytesWritten <= resumeFrom.totalBytes &&
+      resumeFrom.bytesWritten % CHUNK_SIZE === 0 &&
+      metaIsWellFormed(resumeFrom, resumeFrom.bytesWritten / CHUNK_SIZE);
 
     if (resumeFrom && !resumeFromIsSane) {
       // A corrupt or hand-edited record — never pass these straight to a
@@ -683,11 +910,13 @@ export class PirSession {
       total = resumeFrom.totalBytes;
       etag = resumeFrom.etag;
       dest = this.#reserveInput(total);
-      const cachedChunks = Math.floor(resumeFrom.bytesWritten / CHUNK_SIZE);
+      const cachedChunks = resumeFrom.bytesWritten / CHUNK_SIZE;
       let replayOk = true;
       for (let i = 0; i < cachedChunks; i++) {
-        const chunk = await idbGetChunk(db, epoch, i);
-        if (!chunk || chunk.length !== CHUNK_SIZE) {
+        // Verified against the digest recorded when it was written, before it
+        // is trusted as a prefix of the bundle (ADR-0065).
+        const chunk = await idbGetVerifiedChunk(db, resumeFrom, i);
+        if (!chunk) {
           replayOk = false;
           break;
         }
@@ -696,6 +925,7 @@ export class PirSession {
       if (replayOk) {
         off = cachedChunks * CHUNK_SIZE;
         nextChunk = cachedChunks;
+        chunkDigests = resumeFrom.chunkSha256.slice(0, cachedChunks);
         resumed = true;
       } else {
         // The cached prefix cannot be trusted — never guess at the
@@ -712,7 +942,8 @@ export class PirSession {
       const watch = stallWatchdog(this.stallTimeoutMs);
       try {
         const headers = {};
-        if (off > 0) {
+        const sentRange = off > 0;
+        if (sentRange) {
           headers["range"] = `bytes=${off}-`;
           headers["if-range"] = etag ?? "";
         }
@@ -723,10 +954,29 @@ export class PirSession {
         // today — handled anyway, defensively, the same way every other
         // endpoint here is.
         if (resp.status === 409) {
-          throw new StaleSetupError(await resp.text());
+          throw new StaleSetupError(await readErrorText(resp));
         }
         if (resp.status !== 200 && resp.status !== 206) {
-          throw new PirError(`GET /setup: ${resp.status} ${await resp.text()}`);
+          throw new PirError(`GET /setup: ${resp.status} ${await readErrorText(resp)}`);
+        }
+
+        if (resp.status === 206) {
+          // A `206` is only ever the answer to a `Range` this code sent, and
+          // only valid if it continues exactly the bytes already held
+          // (ADR-0065): splicing anything else at `off` would boot from bytes
+          // that are not a prefix-plus-tail of one bundle.
+          const bad = !sentRange
+            ? "GET /setup: 206 received but no Range was sent"
+            : continuationProblem(resp, off, total, etag)
+              ? "GET /setup: 206 does not continue the bytes already held"
+              : null;
+          if (bad) {
+            // Drop whatever is held for this epoch so the next attempt starts
+            // at byte 0, and do not read the body.
+            if (db && epoch) await idbEvictEpoch(db, epoch);
+            resp.body?.cancel().catch(() => {});
+            throw new PirError(bad);
+          }
         }
 
         if (off > 0 && resp.status === 200) {
@@ -736,6 +986,7 @@ export class PirSession {
           if (epoch) await idbEvictEpoch(db, epoch);
           off = 0;
           nextChunk = 0;
+          chunkDigests = [];
           dest = null;
           total = null; // this 200's own Content-Length is the new total
           resumed = false;
@@ -752,6 +1003,14 @@ export class PirSession {
 
         if (dest === null) {
           const contentLength = Number(resp.headers.get("content-length") ?? 0);
+          // Refuse an absurd declared length before it reaches
+          // `risepir_in_reserve` (ADR-0062). Not retried: a server that
+          // declares this much is not going to declare less.
+          if (!Number.isFinite(contentLength) || contentLength > MAX_SETUP_BYTES) {
+            throw new PirError(
+              `GET /setup: declared length ${resp.headers.get("content-length")} exceeds the ${MAX_SETUP_BYTES}-byte ceiling`,
+            );
+          }
           if (contentLength > 0) {
             total = contentLength;
             dest = this.#reserveInput(total);
@@ -763,7 +1022,9 @@ export class PirSession {
             // simply skipped for this one response rather than adding a
             // third bookkeeping path for a case that should not occur
             // against this project's own server.
-            const buf = new Uint8Array(await resp.arrayBuffer());
+            // Read with the ceiling enforced while streaming, so a body with no
+            // (or a lying) length cannot be buffered past it.
+            const buf = await readBodyCapped(resp, "GET /setup", MAX_SETUP_BYTES, watch);
             total = buf.length;
             dest = this.#reserveInput(total);
             dest.set(buf, 0);
@@ -790,19 +1051,16 @@ export class PirSession {
             if (db && epoch) {
               while ((nextChunk + 1) * CHUNK_SIZE <= off) {
                 const start = nextChunk * CHUNK_SIZE;
-                const ok = await idbPutChunk(db, epoch, nextChunk, dest.slice(start, start + CHUNK_SIZE));
+                const chunk = dest.slice(start, start + CHUNK_SIZE);
+                const digest = await sha256Hex(chunk);
+                const ok = await idbPutChunk(db, epoch, nextChunk, chunk);
                 if (!ok) break; // a write failed; keep downloading, stop trying to cache this session
                 nextChunk += 1;
-                await idbPutMeta(db, {
-                  epoch,
-                  mode,
-                  pinnedBlock: blockFromEtag(etag),
-                  etag,
-                  totalBytes: total,
-                  bytesWritten: nextChunk * CHUNK_SIZE,
-                  complete: false,
-                  updatedAt: Date.now(),
-                });
+                chunkDigests.push(digest);
+                await idbPutMeta(
+                  db,
+                  cacheMeta({ epoch, mode, etag, total, bytesWritten: nextChunk * CHUNK_SIZE, complete: false, chunkDigests }),
+                );
               }
             }
           }
@@ -823,20 +1081,23 @@ export class PirSession {
         // Done: flush the final (possibly short) tail chunk and mark the
         // entry complete.
         if (db && epoch) {
-          if (nextChunk * CHUNK_SIZE < total) {
-            await idbPutChunk(db, epoch, nextChunk, dest.slice(nextChunk * CHUNK_SIZE, total));
-            nextChunk += 1;
+          // The tail chunk, then the meta record -- but only if every chunk
+          // really landed with its digest, so a failed write can never leave a
+          // "complete" record over a short or undigested entry.
+          let allFlushed = nextChunk === chunkDigests.length && total - nextChunk * CHUNK_SIZE <= CHUNK_SIZE;
+          if (allFlushed && nextChunk * CHUNK_SIZE < total) {
+            const tail = dest.slice(nextChunk * CHUNK_SIZE, total);
+            const digest = await sha256Hex(tail);
+            if (await idbPutChunk(db, epoch, nextChunk, tail)) {
+              nextChunk += 1;
+              chunkDigests.push(digest);
+            } else {
+              allFlushed = false;
+            }
           }
-          await idbPutMeta(db, {
-            epoch,
-            mode,
-            pinnedBlock: blockFromEtag(etag),
-            etag,
-            totalBytes: total,
-            bytesWritten: total,
-            complete: true,
-            updatedAt: Date.now(),
-          });
+          if (allFlushed) {
+            await idbPutMeta(db, cacheMeta({ epoch, mode, etag, total, bytesWritten: total, complete: true, chunkDigests }));
+          }
         }
 
         return { total, mode, resumed };
@@ -865,7 +1126,7 @@ export class PirSession {
   /// already staged there (from cache or from the network) stays intact.
   async #resolveMode({ len, mode, fromCache, resumed }) {
     if (mode === null) {
-      const body = await this.#get("/mode");
+      const body = await this.#get("/mode", { maxBytes: MAX_TINY_BODY_BYTES });
       if (!(body.length === 1 && (body[0] === 0 || body[0] === 1))) {
         throw new PirError(`GET /mode returned ${body.length} bytes; expected exactly one byte, 0 or 1`);
       }
@@ -888,21 +1149,29 @@ export class PirSession {
     const head = await this.#probeHead();
     const db = await idbOpen();
     this.#db = db;
-    this.#cacheEpoch = null;
+    // The key this session's entry lives under, whichever source the bytes
+    // come from: `load()` compares it with the decoded epoch (ADR-0065).
+    this.#cacheEpoch = head.epoch;
 
-    if (db && head.epoch) {
-      const meta = await idbGetMeta(db, head.epoch);
-      if (meta && meta.complete && meta.totalBytes > 0) {
-        const hit = await this.#tryReadCacheIntoWasm(db, head, meta, onProgress);
-        if (hit) {
-          if (onSource) onSource(HINT_SOURCE.CACHE);
-          this.#cacheEpoch = head.epoch;
-          return this.#resolveMode({ len: meta.totalBytes, mode: hit.mode, fromCache: true, resumed: false });
-        }
-      }
+    let cached = db && head.epoch ? await idbGetMeta(db, head.epoch) : null;
+    if (cached && cached.schema !== CACHE_SCHEMA) {
+      // Written by an older build: it carries no digests, so it cannot be
+      // verified. One re-download (ADR-0065).
+      await idbEvictEpoch(db, head.epoch);
+      cached = null;
     }
 
-    const partial = db && head.epoch ? await idbGetMeta(db, head.epoch) : null;
+    if (cached && cached.complete && cached.totalBytes > 0) {
+      const hit = await this.#tryReadCacheIntoWasm(db, head, cached, onProgress);
+      if (hit) {
+        if (onSource) onSource(HINT_SOURCE.CACHE);
+        return this.#resolveMode({ len: cached.totalBytes, mode: hit.mode, fromCache: true, resumed: false });
+      }
+      // A failed replay evicts the entry; look again rather than reuse it.
+      cached = await idbGetMeta(db, head.epoch);
+    }
+
+    const partial = cached;
     const resumeFrom = partial && !partial.complete && partial.etag && partial.bytesWritten > 0 ? partial : null;
     if (onSource) onSource(resumeFrom ? HINT_SOURCE.RESUME : HINT_SOURCE.NETWORK);
 
@@ -929,7 +1198,13 @@ export class PirSession {
     // lowers the tab's permanent footprint (wasm memory never shrinks;
     // see ESTIMATED_PEAK_MULTIPLE's derivation below).
     if (this.exports.risepir_init(len) !== 0) {
-      throw new PirError(`GET /setup: ${this.#lastError()}`);
+      const why = this.#lastError();
+      // A bundle the module rejects -- whether damaged on disk or no longer
+      // acceptable under the current policy -- must not be offered again on
+      // the next boot, or the page is wedged until site data is cleared
+      // (ADR-0065). Evicts for a network load too: nothing worth keeping.
+      await this.#evictCache();
+      throw new PirError(`GET /setup: ${why}`);
     }
 
     // The lineage token every /sync and /answer must echo (ADR-0033) —
@@ -943,16 +1218,19 @@ export class PirSession {
     }
     this.epoch = new TextDecoder().decode(this.#readOut());
 
-    if (fromCache && this.epoch !== this.#cacheEpoch) {
-      // A cache entry that decodes to a *different* epoch than the one it
-      // was keyed on is corrupt, not merely stale — a hard error, never a
+    if (this.#cacheEpoch !== null && this.epoch !== this.#cacheEpoch) {
+      // A bundle that decodes to a *different* epoch than the one `/head`
+      // named -- and under which a network load has just cached it -- is
+      // corrupt or mislabelled, not merely stale: a hard error, never a
       // warning, because trusting it would mean serving a hint under the
       // wrong lineage token. Evict immediately so the next boot does not
-      // trip over the same entry.
-      await idbEvictEpoch(this.#db, this.#cacheEpoch).catch(() => {});
+      // trip over the same entry (ADR-0065: for a network load too, which
+      // previously stored mislabelled bytes under the wrong key).
+      await this.#evictCache();
       throw new PirError(
-        `cached hint decoded to epoch ${this.epoch}, but the cache was keyed on ${this.#cacheEpoch} — ` +
-          `evicted the corrupt entry; reload to fetch a fresh hint`,
+        `${fromCache ? "cached" : "downloaded"} hint decoded to epoch ${this.epoch}, but ` +
+          `${fromCache ? "the cache was keyed on" : "/head named"} ${this.#cacheEpoch} — ` +
+          `${fromCache ? "evicted the corrupt entry; " : ""}reload to fetch a fresh hint`,
       );
     }
 
@@ -977,7 +1255,7 @@ export class PirSession {
         this.quarantineSupported = false;
         return new Uint8Array(4); // count 0
       }
-      if (!resp.ok) throw new PirError(`GET /quarantine: ${resp.status} ${await resp.text()}`);
+      if (!resp.ok) throw new PirError(`GET /quarantine: ${resp.status} ${await readErrorText(resp)}`);
       const declared = Number(resp.headers.get("content-length") ?? 0);
       if (declared > QUARANTINE_MAX_BYTES) {
         throw new PirError(`GET /quarantine: declared ${declared} bytes, above the ${QUARANTINE_MAX_BYTES}-byte cap`);
@@ -1064,13 +1342,13 @@ export class PirSession {
 
   /// The server's current block. Public, address-free.
   async head() {
-    return readU64LE(await this.#get("/head"));
+    return readU64LE(await this.#get("/head", { maxBytes: MAX_TINY_BODY_BYTES }));
   }
 
   /// Recently-touched addresses the deployment tracks (public chain data;
   /// see NodeState's `recent` field). `[]` if the server serves none.
   async recent() {
-    const bytes = await this.#get("/recent");
+    const bytes = await this.#get("/recent", { maxBytes: MAX_RECENT_BODY_BYTES });
     if (bytes.length < 4) return [];
     const count = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
     const out = [];
@@ -1086,11 +1364,29 @@ export class PirSession {
   async #syncTo(to) {
     const from = this.pendingHead;
     if (to <= from) return;
-    const bytes = await this.#get(`/sync?from=${from}&to=${to}&epoch=${this.epoch}`);
+    const bytes = await this.#get(`/sync?from=${from}&to=${to}&epoch=${this.epoch}`, {
+      maxBytes: this.bodyLimits.sync,
+    });
     this.traffic.deltaBytes += bytes.length;
-    const head = this.exports.risepir_ingest(this.#writeIn(bytes));
+    // The module checks the delta's block against `to` (ADR-0062, D1). There is
+    // no safe fallback to the unchecked `risepir_ingest`: a server could then
+    // choose the new head, and a module that old cannot be trusted to bound
+    // the rows either. The web assets are served `no-store`, so a mismatch
+    // is only a deploy racing a page load; a reload fixes it.
+    const ingestTo = this.exports.risepir_ingest_to;
+    if (typeof ingestTo !== "function") {
+      throw new PirError("client.wasm predates the delta bounds check (ADR-0062); reload the page");
+    }
+    const head = ingestTo(this.#writeIn(bytes), BigInt(to));
     if (head < 0n) {
-      throw new PirError(`sync (${from}, ${to}]: ${this.#lastError()}`);
+      const why = this.#lastError();
+      // The pending delta would pass its cell cap (D4): not a fault to retry
+      // but the same only-sound-recovery as a stale hint, a fresh /setup.
+      if (why.includes("re-bootstrap")) {
+        await this.#evictCacheOnStale();
+        throw new StaleSetupError(`sync (${from}, ${to}]: ${why}`);
+      }
+      throw new PirError(`sync (${from}, ${to}]: ${why}`);
     }
   }
 
@@ -1114,6 +1410,64 @@ export class PirSession {
 
     const qlen = e.risepir_query(this.#writeIn(addr));
     if (qlen < 0n) throw new PirError(this.#lastError());
+
+    // From here the module holds one in-flight query, and only `finish` (or a
+    // cancel) clears it. ANY failure before `finish` completes -- a stalled or
+    // failed /answer, a rejected answer, a failed sync -- would otherwise leave
+    // it set and refuse every later lookup until reload (#81). The recoverable
+    // refusals (SyncRequired, quarantine stale) are retried *inside*
+    // #completeLookup against the same query, so only a failure that escapes
+    // it reaches the cancel below.
+    try {
+      return await this.#completeLookup();
+    } catch (err) {
+      this.#cancelQuery();
+      // A wrong hint fails every lookup's noise-margin self-check (ADR-0064).
+      // When this hint came out of the browser's cache, or was stitched
+      // together from a resumed download, drop it so the next boot fetches a
+      // fresh one rather than serving the same bytes again (ADR-0065). A hint
+      // downloaded in one go from the live server is not evicted: a corrupted
+      // answer is the likelier cause there and a re-download costs the whole
+      // hint.
+      if (
+        err instanceof PirError &&
+        NOISE_MARGIN_FAILURE.test(err.message) &&
+        (this.traffic.setupFromCache || this.traffic.setupResumed)
+      ) {
+        await this.#evictCache();
+        err.hintEvicted = true;
+      }
+      throw err;
+    }
+  }
+
+  /// Abandon the module's in-flight query so the next lookup is accepted.
+  /// Idempotent. A cached older wasm has no `risepir_cancel`; then this is a
+  /// no-op and behaviour is what it was before the export existed. Never
+  /// throws: it runs on a failure path and must not mask the original error.
+  #cancelQuery() {
+    try {
+      if (typeof this.exports.risepir_cancel === "function") this.exports.risepir_cancel();
+    } catch {
+      // The original error is the one worth reporting.
+    }
+  }
+
+  /// The most an `/answer` body can be: the module's exact response length for
+  /// this session's geometry (`arity * (varint + reshape_row_width * 4) + 13`,
+  /// the only length `decode_response_bundle` accepts), so nothing honest is
+  /// ever cut and nothing larger is ever buffered (ADR-0062, D5).
+  #answerCap() {
+    const f = this.exports.risepir_answer_len;
+    const n = typeof f === "function" ? Number(f()) : 0;
+    return n > 0 ? n : MAX_ANSWER_FALLBACK_BYTES;
+  }
+
+  /// Steps after `risepir_query` succeeded: POST the query, accept the
+  /// answer, reconcile the quarantine list, sync, finish. `getBalance` cancels
+  /// the in-flight query if this throws.
+  async #completeLookup() {
+    const e = this.exports;
     const query = this.#readOut();
     this.traffic.queryBytes = query.length;
     this.lastQueryTail = Array.from(query.subarray(Math.max(0, query.length - 32)))
@@ -1123,6 +1477,7 @@ export class PirSession {
     let serverComputeNs = null;
     let quarantineHeader = null;
     const response = await this.#post(`/answer?epoch=${this.epoch}`, query, {
+      maxBytes: this.#answerCap(),
       onResponse: (resp) => {
         const h = resp.headers.get("x-risepir-answer-compute-ns");
         if (h !== null && /^\d{1,15}$/.test(h)) serverComputeNs = Number(h);

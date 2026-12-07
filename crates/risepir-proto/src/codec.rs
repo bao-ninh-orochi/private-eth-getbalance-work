@@ -42,6 +42,41 @@ use crate::types::{BlockDelta, SegmentRowDeltas};
 
 const MAGIC: [u8; 4] = *b"RPD1";
 
+/// Blocks the server's delta ring retains (`DeltaRing::new(600)` in the
+/// demo and mainnet configurations). A single `GET /sync` never covers more.
+pub const DELTA_RING_BLOCKS: usize = 600;
+
+/// Most distinct cells one block can honestly touch, both segments together.
+///
+/// Measured over 959 mainnet blocks (`docs/deployment-numbers.md` §3.1,
+/// `touched_cells`): mean 3,559, p95 7,147, max 14,039. `2^14 = 16,384` is
+/// the maximum rounded up, about 1.17x headroom.
+pub const MAX_TOUCHED_CELLS_PER_BLOCK: usize = 1 << 14;
+
+/// Most distinct `(segment, row, offset)` cells a client agrees to hold in
+/// its pending delta (ADR-0062, "Delta and transport bounds").
+///
+/// One full ring of worst-case blocks: `600 * 16,384 = 9,830,400`. A single
+/// honest `/sync` cannot exceed it (it covers at most the ring, and
+/// coalescing only merges cells), and a session that has followed head long
+/// enough to reach it is told to re-bootstrap rather than grow without
+/// bound: at roughly 32 bytes a `BTreeMap` entry the cap is about 315 MB,
+/// against the ~1.1 GB hint a browser already holds (ADR-0062 §5).
+pub const MAX_PENDING_DELTA_CELLS: usize = DELTA_RING_BLOCKS * MAX_TOUCHED_CELLS_PER_BLOCK;
+
+/// Wire bytes budgeted per cell when sizing a `/sync` body cap. Honest
+/// deltas cost about 3 B a cell (10,812 B per block over 3,559 touched
+/// cells, `docs/deployment-numbers.md` §3.4); 8 B also covers a sparse row
+/// (row gap and cell count, ~4 B, plus a 1 B offset gap and a 2 B delta).
+pub const MAX_DELTA_WIRE_BYTES_PER_CELL: usize = 8;
+
+/// The most bytes a `GET /sync` body can legitimately have: the cell cap
+/// times [`MAX_DELTA_WIRE_BYTES_PER_CELL`], plus 4 KiB for the header and
+/// the per-segment row counts. 78.7 MB, against a measured honest maximum
+/// of 287.5 KB per fetch.
+pub const MAX_SYNC_BODY_BYTES: usize =
+    MAX_PENDING_DELTA_CELLS * MAX_DELTA_WIRE_BYTES_PER_CELL + 4096;
+
 /// Errors from [`decode_block_delta`] / [`decode_u32s`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodecError {

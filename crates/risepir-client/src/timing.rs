@@ -34,7 +34,9 @@ pub enum FinishPhase {
     SegmentStart,
     /// Step 2 (`B::rewind_response`: `resp -= qᵀ·ΔD`) just completed.
     Rewind,
-    /// Step 3 (`B::client_decode` against the stale hint) just completed.
+    /// Step 3 (`B::client_decode` against the stale hint, plus the two
+    /// shifted decodes of the noise-margin self-check, ADR-0064) just
+    /// completed.
     Decode,
     /// Step 4 (per-cell `cells += ΔD[row]`) just completed.
     DeltaApply,

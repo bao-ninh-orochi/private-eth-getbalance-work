@@ -1,12 +1,12 @@
 //! [`RisePirClient`] — the response-rewind client (`docs/plan.md` §3.3,
 //! ADR-0003). See the crate docs for the rewind steps in full.
 
-use ikpir_common::{HintPatchMode, IncrementalPirBackend, IndexPirBackend};
+use ikpir_common::{HintPatchMode, IncrementalPirBackend, IndexPirBackend, PrecomputingPirBackend};
 use risepir_proto::{AddressHash, BlockDelta, Lookup, ValueCodec};
 use risepir_server::SetupBundle;
 use segmented_cuckoo::{unpack_slot_cells, CuckooParams};
 
-use crate::delta::PendingDelta;
+use crate::delta::{DeltaBounds, PendingDelta};
 use crate::error::ClientError;
 use crate::rewind::ResponseRewind;
 use crate::timing::{FinishObserver, FinishPhase, NoFinishObserver};
@@ -41,6 +41,7 @@ pub struct QueryCtx<B: IndexPirBackend> {
 /// 1. resp  ← server.answer(q)              // answered at the server's head E'
 /// 2. resp -= qᵀ·ΔD[block₀ → E']            // → BIT-EXACT the response a block₀ server would give
 /// 3. cells ← B::client_decode(state, resp) // → the bucket AS OF block₀   (decodes vs the STALE hint)
+///    // …and the same decode at resp ± Δ/4 must agree, else Err(NoiseMarginExceeded) (ADR-0064)
 /// 4. cells += ΔD[row]                      // → the bucket AS OF E'    ***BEFORE STEP 5***
 /// 5. scan cells for fp(key) ∧ key_tag(key), jointly per slot (ADR-0009)
 /// ```
@@ -75,6 +76,9 @@ pub struct RisePirClient<B: IncrementalPirBackend> {
     pinned_block: u64,
     delta: PendingDelta,
     value_codec: ValueCodec,
+    /// Cap on distinct pending cells (`MAX_PENDING_DELTA_CELLS`; a field only
+    /// so a test can lower it).
+    max_pending_cells: usize,
 }
 
 impl<B: IncrementalPirBackend> RisePirClient<B> {
@@ -126,6 +130,7 @@ impl<B: IncrementalPirBackend> RisePirClient<B> {
             pinned_block,
             delta: PendingDelta::new(arity, pinned_block),
             value_codec,
+            max_pending_cells: risepir_proto::MAX_PENDING_DELTA_CELLS,
         }
     }
 
@@ -143,10 +148,26 @@ impl<B: IncrementalPirBackend> RisePirClient<B> {
     ///
     /// See [`ClientError::NonContiguousDelta`] /
     /// [`ClientError::SegmentCountMismatch`] /
-    /// [`ClientError::DeltaOverflow`] — `PendingDelta::ingest` performs
-    /// every check.
+    /// [`ClientError::DeltaRow`] / [`ClientError::DeltaOffset`] /
+    /// [`ClientError::DeltaCells`] / [`ClientError::DeltaOverflow`] —
+    /// `PendingDelta::ingest` performs every check, all of them before the
+    /// first write: a rejected delta leaves the accumulator exactly as it was.
+    /// [`ClientError::DeltaCells`] means the host must re-bootstrap.
     pub fn ingest_delta(&mut self, d: &BlockDelta) -> Result<(), ClientError> {
-        self.delta.ingest(d)
+        // The bounds come from this client's own geometry, never from the
+        // delta. `row_width` is `bucket_size * cells_per_slot` (the server's
+        // row layout); a product that does not fit `u32` is no row width
+        // any server has, so it falls back to 0 and rejects every offset.
+        let bounds = DeltaBounds {
+            segment_size: self.params.segment_size(),
+            row_width: self
+                .params
+                .bucket_size
+                .checked_mul(self.params.cells_per_slot())
+                .unwrap_or(0),
+            max_cells: self.max_pending_cells,
+        };
+        self.delta.ingest(d, &bounds)
     }
 
     /// Fold the *entire* currently-pending `ΔD` into every segment's
@@ -207,7 +228,7 @@ impl<B: IncrementalPirBackend> RisePirClient<B> {
     }
 }
 
-impl<B: IncrementalPirBackend> RisePirClient<B>
+impl<B: IncrementalPirBackend + PrecomputingPirBackend> RisePirClient<B>
 where
     B::Query: Clone,
 {
@@ -227,10 +248,25 @@ where
     /// discards the first query's secret and that first `finish` will
     /// decode garbage. This matches the upstream backends' own
     /// documented contract.
+    ///
+    /// # The decode-side matvec happens here, not in `finish`
+    ///
+    /// Each segment's `c = sᵀ·H` is computed now
+    /// ([`PrecomputingPirBackend::client_precompute_decodes`]) so that
+    /// [`Self::finish`]'s three decodes (the noise-margin self-check,
+    /// ADR-0064) are `O(C)` each instead of three matvecs. The total work
+    /// per lookup is the same single matvec as before; it has moved to
+    /// before the request is sent. A query that is built and never finished
+    /// (cancelled, failed transport) has therefore paid it for nothing.
     pub fn build_query(&mut self, key: &AddressHash) -> (Vec<B::Query>, QueryCtx<B>) {
         let (_fp, indices) = self.params.candidate_buckets(key);
         let arity = self.params.arity();
         let segment_size = self.params.segment_size();
+        // `indices[j] % segment_size` below divides by it. A client built from
+        // a setup bundle that passed `ClientPolicy` cannot have 0 (the policy
+        // requires `num_buckets > 0`); this pins the invariant for any other
+        // constructor.
+        debug_assert!(segment_size > 0, "build_query: segment_size is 0");
 
         let mut to_send = Vec::with_capacity(arity);
         let mut ctx_queries = Vec::with_capacity(arity);
@@ -241,6 +277,9 @@ where
         for j in 0..arity {
             let row = indices[j] % segment_size;
             let q = B::client_query(&mut self.states[j], row);
+            // Attach `c = sᵀ·H` to the slot just put in flight. Kept exact
+            // across `collect_garbage` by `client_patch_state`'s contract.
+            B::client_precompute_decodes(&mut self.states[j]);
             ctx_queries.push(q.clone());
             to_send.push(q);
             rows.push(row);
@@ -306,6 +345,10 @@ impl<B: IncrementalPirBackend + ResponseRewind> RisePirClient<B> {
     /// internal lengths) does not match this deployment's arity.
     /// [`ClientError::ResponseBlockMismatch`] if `at_block` is not
     /// exactly the pending delta's current head.
+    /// [`ClientError::NoiseMarginExceeded`] if a segment's decode fails the
+    /// noise-margin self-check (ADR-0064): the response was corrupted or
+    /// tampered with, or does not match this client's hint. Without it that
+    /// read would fall through the scan as [`Lookup::NotFound`].
     /// [`ClientError::KeyContextMismatch`] if `ctx`'s recorded rows don't
     /// match what `key` hashes to (a caller bug — mismatched `(key,
     /// ctx)` pair). [`ClientError::CellOutOfRange`] if, after step 4, a
@@ -392,11 +435,19 @@ impl<B: IncrementalPirBackend + ResponseRewind> RisePirClient<B> {
                 &ctx.queries[j],
                 &mut resp[j],
                 self.delta.segment(j),
-            );
+            )
+            .map_err(|e| ClientError::CellOutOfRange {
+                segment: j,
+                row: e.row,
+                offset: e.offset,
+            })?;
             obs.mark(FinishPhase::Rewind);
 
-            // Step 3: decode against the STALE (pinned) hint — the bucket AS OF block₀.
-            let mut cells: Vec<u32> = B::client_decode(&self.states[j], &resp[j]);
+            // Step 3: decode against the STALE (pinned) hint — the bucket AS OF
+            // block₀ — and confirm the decode sits well inside the rounding
+            // margin (ADR-0064), so a corrupted read is an error and not a
+            // `NotFound` out of the scan below.
+            let mut cells: Vec<u32> = self.decode_within_margin(j, &resp[j])?;
             obs.mark(FinishPhase::Decode);
 
             // Step 4: cells += ΔD[row] — the bucket AS OF E'. MUST precede step 5.
@@ -452,6 +503,45 @@ impl<B: IncrementalPirBackend + ResponseRewind> RisePirClient<B> {
     }
 }
 
+impl<B: IncrementalPirBackend + ResponseRewind> RisePirClient<B> {
+    /// Step 3 plus the noise-margin self-check (ADR-0064): decode segment
+    /// `j`'s (already rewound) response, and require the same cells when
+    /// every word is shifted by `+Δ/4` and by `−Δ/4`.
+    ///
+    /// With rounding residual `e` per cell, the cell is unchanged under both
+    /// shifts iff `−Δ/4 ≤ e < Δ/4`. Honest LWE noise is a few `σ_eff`, far
+    /// inside that window (ADR-0064 gives the measured margin); a corrupted
+    /// response, or one decoded against a wrong hint, has a residual
+    /// uniform over `(−Δ/2, Δ/2]` and fails this per cell with probability
+    /// 1/2, so the odds that a whole queried row slips through fall as
+    /// `2^-row_width`.
+    ///
+    /// Not detectable here: a shift by an exact multiple of `Δ`, which adds
+    /// no noise. That residual is documented, not hidden (ADR-0064).
+    ///
+    /// The extra decodes are `O(C)` each because [`Self::build_query`]
+    /// precomputed `c = sᵀ·H`.
+    fn decode_within_margin(&self, j: usize, resp: &B::Response) -> Result<Vec<u32>, ClientError> {
+        let state = &self.states[j];
+        let cells = B::client_decode(state, resp);
+        let t = margin_offset(self.params.plaintext_bits);
+        for offset in [t, t.wrapping_neg()] {
+            let shifted = B::offset_response(resp, offset);
+            if B::client_decode(state, &shifted) != cells {
+                return Err(ClientError::NoiseMarginExceeded { segment: j });
+            }
+        }
+        Ok(cells)
+    }
+}
+
+/// The self-check's window half-width `Δ/4 = 2^(30 − pb)` (`Δ = 2^(32 − pb)`).
+/// `pb` is at most 14 for SimplePIR and 30 or less for any backend this
+/// client accepts; the saturating subtraction only keeps the function total.
+const fn margin_offset(plaintext_bits: u32) -> u32 {
+    1u32 << 30u32.saturating_sub(plaintext_bits)
+}
+
 /// Branchless `u64` equality mask: `0xFFFF_FFFF_FFFF_FFFF` if `a == b`,
 /// else `0`. Same trick `IkpirClient::decode` uses, so the scan stays
 /// side-channel hardened in exactly the same way.
@@ -478,7 +568,7 @@ const fn assert_send<T: Send>() {}
 mod tests {
     use super::*;
     use ikpir_common::backend::frodo::FrodoPirBackend;
-    use ikpir_common::backend::simple::{SimpleParams, SimplePirBackend};
+    use ikpir_common::backend::simple::{SimpleParams, SimplePirBackend, SimpleResponse};
     use ikpir_common::pir_params::{frodo_max_plaintext_bits, simple_max_plaintext_bits};
     use ikpir_common::{FrodoConfig, SimpleConfig};
     use risepir_proto::geometry::Geometry;
@@ -528,7 +618,7 @@ mod tests {
 
     /// Per-backend test setup: derived `plaintext_bits` (each backend's
     /// noise bound differs) and a small `lwe_dim` config for test speed.
-    trait BackendTestSetup: IncrementalPirBackend + ResponseRewind {
+    trait BackendTestSetup: IncrementalPirBackend + ResponseRewind + PrecomputingPirBackend {
         fn plaintext_bits(segment_rows: u32) -> u32;
         fn small_config() -> Self::Config;
     }
@@ -592,7 +682,8 @@ mod tests {
         RisePirServer::new(empty_store(geom), B::small_config(), value_codec(), 0)
     }
 
-    /// Test-only re-implementation of `finish`'s steps 2-5, with knobs to
+    /// Test-only re-implementation of `finish`'s steps 2-5 (without the
+    /// ADR-0064 noise-margin gate, which these controls do not exercise), with knobs to
     /// selectively skip step 4 (the ordering trap, test 2) or inject
     /// corruption into a decoded value cell (test 6). Mirrors `finish`'s
     /// JOINT fp + `key_tag` per-slot select (ADR-0009) using an ordinary
@@ -626,7 +717,8 @@ mod tests {
                 &ctx.queries[j],
                 &mut resp[j],
                 client.delta.segment(j),
-            );
+            )
+            .expect("test deltas are in range");
             let mut cells: Vec<u32> = B::client_decode(&client.states[j], &resp[j]);
 
             if apply_step4 {
@@ -1123,6 +1215,587 @@ mod tests {
             Lookup::DecodeFailed,
             "a corrupted value cell must be caught by the checksum, never returned as a number"
         );
+    }
+
+    // ── 6b. hostile delta coordinates ───────────────────────────────────
+
+    /// Bounds that admit any `(row, offset)`: lets a test put a hostile cell
+    /// into the accumulator the way a bug in `ingest_delta`'s own checks
+    /// would, to prove `finish` still refuses it.
+    fn unchecked_bounds() -> DeltaBounds {
+        DeltaBounds {
+            segment_size: u32::MAX,
+            row_width: u32::from(u16::MAX) + 1,
+            max_cells: usize::MAX,
+        }
+    }
+
+    /// Defence in depth: even if a hostile cell got past `ingest_delta`
+    /// (here it is injected past its checks), `finish` returns an error. Before
+    /// the rewind was bounds-checked each of these indexed out of range and
+    /// panicked (a wasm trap in the browser) and an `offset >= row_width`
+    /// silently rewound a neighbouring bucket's column.
+    #[test]
+    fn finish_rejects_out_of_range_delta_coordinates() {
+        let geom = geometry::<SimplePirBackend>();
+        let sizes = geom.sizes(risepir_proto::Backend::Simple, 0);
+        let mut srv: RisePirServer<Segmented2aryScheme, SimplePirBackend> =
+            server::<SimplePirBackend>(&geom);
+        srv.apply_block(&BlockUpdate {
+            block: 1,
+            changes: vec![(addr(1), 5u128)],
+            credits: vec![],
+        })
+        .unwrap();
+        let key = addr(1);
+
+        let cases: [(&str, u32, u16); 3] = [
+            ("row past n_rows", u32::MAX - 1, 0),
+            ("offset past row_width", 0, sizes.row_width as u16),
+            ("offset far past row_width", 0, u16::MAX),
+        ];
+        for (name, row, off) in cases {
+            let mut client: RisePirClient<SimplePirBackend> =
+                RisePirClient::from_setup(srv.setup(), value_codec());
+            let hostile = BlockDelta {
+                block: 2,
+                per_segment: vec![vec![(row, vec![(off, 1i64)])]; ARITY as usize],
+            };
+            client.delta.ingest(&hostile, &unchecked_bounds()).unwrap();
+            let (queries, ctx) = client.build_query(&key);
+            let (resp, _) = srv.answer(&queries).unwrap();
+            let err = client.finish(&key, &ctx, resp, 2).unwrap_err();
+            assert!(
+                matches!(err, ClientError::CellOutOfRange { .. }),
+                "{name}: got {err:?}"
+            );
+        }
+    }
+
+    // ── 6c. delta ingestion bounds (#59, ADR-0062) ──────────────────────
+
+    /// A fresh client over a one-block server, plus that deployment's
+    /// `(segment_size, row_width)` as the client derives them.
+    fn bounds_fixture() -> (RisePirClient<SimplePirBackend>, u32, u32) {
+        let geom = geometry::<SimplePirBackend>();
+        let sizes = geom.sizes(risepir_proto::Backend::Simple, 0);
+        let mut srv: RisePirServer<Segmented2aryScheme, SimplePirBackend> =
+            server::<SimplePirBackend>(&geom);
+        srv.apply_block(&BlockUpdate {
+            block: 1,
+            changes: vec![(addr(1), 5u128)],
+            credits: vec![],
+        })
+        .unwrap();
+        let client = RisePirClient::from_setup(srv.setup(), value_codec());
+        (client, sizes.segment_rows, sizes.row_width)
+    }
+
+    fn delta_at(block: u64, row: u32, off: u16) -> BlockDelta {
+        BlockDelta {
+            block,
+            per_segment: vec![vec![(row, vec![(off, 1i64)])]; ARITY as usize],
+        }
+    }
+
+    #[test]
+    fn ingest_delta_rejects_out_of_range_row() {
+        let (mut client, n_rows, _) = bounds_fixture();
+        for row in [n_rows, n_rows + 1, u32::MAX] {
+            let err = client.ingest_delta(&delta_at(2, row, 0)).unwrap_err();
+            assert!(
+                matches!(err, ClientError::DeltaRow { .. }),
+                "row {row}: {err:?}"
+            );
+        }
+        // The last in-range row is accepted, and nothing above changed state.
+        assert_eq!(client.delta_cells(), 0);
+        client.ingest_delta(&delta_at(2, n_rows - 1, 0)).unwrap();
+        assert_eq!(client.delta_cells(), ARITY as usize);
+    }
+
+    /// `off == row_width` used to be accepted and silently rewound the
+    /// neighbouring bucket's column: a wrong answer, not an error.
+    #[test]
+    fn ingest_delta_rejects_out_of_range_offset() {
+        let (mut client, _, row_width) = bounds_fixture();
+        for off in [row_width as u16, row_width as u16 + 1, u16::MAX] {
+            let err = client.ingest_delta(&delta_at(2, 0, off)).unwrap_err();
+            assert!(
+                matches!(err, ClientError::DeltaOffset { .. }),
+                "off {off}: {err:?}"
+            );
+        }
+        assert_eq!(client.delta_cells(), 0);
+        client
+            .ingest_delta(&delta_at(2, 0, row_width as u16 - 1))
+            .unwrap();
+    }
+
+    /// A bad cell anywhere in the delta leaves no trace of the good ones
+    /// before it, and the head does not move.
+    #[test]
+    fn ingest_delta_is_all_or_nothing() {
+        let (mut client, n_rows, row_width) = bounds_fixture();
+        client.ingest_delta(&delta_at(2, 3, 1)).unwrap();
+        let before = (client.delta_cells(), client.delta.head());
+
+        // Valid cells first, a bad one last (segment 1).
+        let mut bad = delta_at(3, 4, 2);
+        bad.per_segment[1].push((n_rows, vec![(0, 1)]));
+        assert!(matches!(
+            client.ingest_delta(&bad).unwrap_err(),
+            ClientError::DeltaRow { .. }
+        ));
+        assert_eq!((client.delta_cells(), client.delta.head()), before);
+
+        let mut bad = delta_at(3, 4, 2);
+        bad.per_segment[1][0].1.push((row_width as u16, 1));
+        assert!(matches!(
+            client.ingest_delta(&bad).unwrap_err(),
+            ClientError::DeltaOffset { .. }
+        ));
+        assert_eq!((client.delta_cells(), client.delta.head()), before);
+
+        // An i64 overflow midway: the first cell is new, the second overflows
+        // the existing (3, 1) cell.
+        client
+            .delta
+            .ingest(
+                &BlockDelta {
+                    block: 3,
+                    per_segment: vec![vec![(3, vec![(1, i64::MAX - 1)])]; ARITY as usize],
+                },
+                &unchecked_bounds(),
+            )
+            .unwrap();
+        let before = (client.delta_cells(), client.delta.head());
+        let overflow = BlockDelta {
+            block: 4,
+            per_segment: vec![
+                vec![
+                    (0, vec![(0, 7)]),   // new cell, applied first
+                    (3, vec![(1, 100)]), // overflows i64
+                ];
+                ARITY as usize
+            ],
+        };
+        assert_eq!(
+            client.ingest_delta(&overflow).unwrap_err(),
+            ClientError::DeltaOverflow
+        );
+        assert_eq!((client.delta_cells(), client.delta.head()), before);
+        // The surviving state is the pre-delta state, bit for bit.
+        assert_eq!(client.delta.segment(0).get(&(3, 1)), Some(&(i64::MAX)));
+        assert_eq!(client.delta.segment(0).get(&(0, 0)), None);
+    }
+
+    #[test]
+    fn ingest_delta_caps_cells() {
+        let (mut client, _, _) = bounds_fixture();
+        client.max_pending_cells = 5;
+        // Two cells per call across two segments: 4 cells, under the cap of 5.
+        client.ingest_delta(&delta_at(2, 0, 0)).unwrap();
+        client.ingest_delta(&delta_at(3, 1, 0)).unwrap();
+        assert_eq!(client.delta_cells(), 4);
+
+        // Two new cells would make 6 > 5: rejected and rolled back.
+        let err = client.ingest_delta(&delta_at(4, 2, 0)).unwrap_err();
+        assert_eq!(err, ClientError::DeltaCells { limit: 5 });
+        assert_eq!((client.delta_cells(), client.delta.head()), (4, 3));
+
+        // Updating existing cells does not grow the map, so it still works.
+        client.ingest_delta(&delta_at(4, 0, 0)).unwrap();
+        assert_eq!(client.delta_cells(), 4);
+
+        // A single delta listing more entries than the cap is refused whole.
+        let big = BlockDelta {
+            block: 5,
+            per_segment: vec![vec![(0, (0..6u16).map(|o| (o, 1i64)).collect())]; ARITY as usize],
+        };
+        assert_eq!(
+            client.ingest_delta(&big).unwrap_err(),
+            ClientError::DeltaCells { limit: 5 }
+        );
+        assert_eq!(client.delta.head(), 4);
+    }
+
+    // ── #60: the noise-margin self-check (ADR-0064) ─────────────────────
+
+    /// A server holding accounts `addr(base..base + accounts)` and a client
+    /// pinned at it. The balance of `addr(i)` is `1_000 + i`.
+    fn margin_fixture<B>(
+        base: u64,
+        accounts: u64,
+    ) -> (RisePirServer<Segmented2aryScheme, B>, RisePirClient<B>)
+    where
+        B: BackendTestSetup,
+        B::Query: Clone,
+    {
+        let geom = geometry::<B>();
+        let mut srv: RisePirServer<Segmented2aryScheme, B> = server::<B>(&geom);
+        srv.apply_block(&BlockUpdate {
+            block: 1,
+            changes: (base..base + accounts)
+                .map(|i| (addr(i), 1_000u128 + u128::from(i)))
+                .collect(),
+            credits: vec![],
+        })
+        .unwrap();
+        let client = RisePirClient::from_setup(srv.setup(), value_codec());
+        (srv, client)
+    }
+
+    /// `Δ = 2^(32 - pb)` for a fixture's client.
+    fn delta_q<B: IncrementalPirBackend>(client: &RisePirClient<B>) -> u32 {
+        1u32 << (32 - client.params.plaintext_bits)
+    }
+
+    /// Replace every word of every segment's response with itself plus a
+    /// pseudo-random full-range value: the rounding residual becomes
+    /// uniform, as for garbled or bit-flipped bytes.
+    fn garble(resp: &mut [SimpleResponse], rng: &mut Xorshift64) {
+        for r in resp {
+            for w in &mut r.a {
+                *w = w.wrapping_add(rng.next() as u32);
+            }
+        }
+    }
+
+    /// Before ADR-0064 this read `Ok(NotFound)` for an absent key (`0x0` in
+    /// complete mode) and `Ok(NotFound)` — or worse — for a present one.
+    #[test]
+    fn unstructured_corruption_is_an_error_not_not_found() {
+        let (srv, mut client) = margin_fixture::<SimplePirBackend>(0, 60);
+        let mut rng = Xorshift64(0x60_C0FF_EE60_C0FF);
+        for (name, key) in [("present", addr(7)), ("absent", addr(9_000_001))] {
+            let (queries, ctx) = client.build_query(&key);
+            let (mut resp, at_block) = srv.answer(&queries).unwrap();
+            garble(&mut resp, &mut rng);
+            let got = client.finish(&key, &ctx, resp, at_block);
+            assert!(
+                matches!(got, Err(ClientError::NoiseMarginExceeded { .. })),
+                "{name} key, garbled response: expected NoiseMarginExceeded, got {got:?}"
+            );
+        }
+        // Control: the same key, uncorrupted, still reads correctly.
+        let key = addr(7);
+        let (queries, ctx) = client.build_query(&key);
+        let (resp, at_block) = srv.answer(&queries).unwrap();
+        assert_eq!(
+            client.finish(&key, &ctx, resp, at_block).unwrap(),
+            Lookup::Found(1_007)
+        );
+    }
+
+    /// A response off by a *constant* `Δ/3` on every word still rounds to
+    /// the honest cells, but it is outside the `±Δ/4` window: refused.
+    /// Pins the window as a number, not just prose.
+    #[test]
+    fn a_residual_outside_the_window_is_refused_inside_it_is_not() {
+        let (srv, mut client) = margin_fixture::<SimplePirBackend>(0, 60);
+        let delta = delta_q(&client);
+        let key = addr(11);
+        for (shift, ok) in [
+            (delta / 8, true),
+            (delta / 4 - delta / 64, true),
+            (delta / 3, false),
+            (delta - delta / 3, false), // -Δ/3
+        ] {
+            let (queries, ctx) = client.build_query(&key);
+            let (mut resp, at_block) = srv.answer(&queries).unwrap();
+            for r in &mut resp {
+                for w in &mut r.a {
+                    *w = w.wrapping_add(shift);
+                }
+            }
+            let got = client.finish(&key, &ctx, resp, at_block);
+            if ok {
+                assert_eq!(got, Ok(Lookup::Found(1_011)), "shift {shift}");
+            } else {
+                assert!(
+                    matches!(got, Err(ClientError::NoiseMarginExceeded { .. })),
+                    "shift {shift}: {got:?}"
+                );
+            }
+        }
+    }
+
+    /// The statistical false-reject check: honest lookups, present and
+    /// absent, across several independent databases, never trip the gate.
+    fn honest_decodes_never_trip_the_margin_generic<B>()
+    where
+        B: BackendTestSetup,
+        B::Query: Clone,
+    {
+        let mut lookups = 0usize;
+        for seed in 0..5u64 {
+            let base = seed * 10_000;
+            let (srv, mut client) = margin_fixture::<B>(base, 120);
+            for i in 0..60u64 {
+                for (key, want) in [
+                    (addr(base + i), Lookup::Found(1_000 + u128::from(base + i))),
+                    (addr(base + 5_000_000 + i), Lookup::NotFound),
+                ] {
+                    let (queries, ctx) = client.build_query(&key);
+                    let (resp, at_block) = srv.answer(&queries).unwrap();
+                    assert_eq!(
+                        client.finish(&key, &ctx, resp, at_block),
+                        Ok(want),
+                        "seed {seed} key {i}: an honest lookup tripped the self-check"
+                    );
+                    lookups += 1;
+                }
+            }
+        }
+        assert!(lookups >= 500, "only {lookups} lookups");
+    }
+
+    #[test]
+    fn honest_decodes_never_trip_the_margin() {
+        honest_decodes_never_trip_the_margin_generic::<SimplePirBackend>();
+    }
+
+    #[test]
+    fn honest_decodes_never_trip_the_margin_frodo() {
+        honest_decodes_never_trip_the_margin_generic::<FrodoPirBackend>();
+    }
+
+    /// THE DOCUMENTED RESIDUAL (ADR-0064). A shift by an exact multiple of
+    /// `Δ` on the fingerprint cell of every slot (the layout is public, so
+    /// no knowledge of the queried row is needed) adds no noise at all: the
+    /// response is *exactly* the honest response of a database whose
+    /// fingerprints differ. Nothing can tell it from a genuinely absent key
+    /// without authenticating the database, so a PRESENT account reads
+    /// `NotFound` (`0x0` in complete mode). This test pins that the gate
+    /// does not (and cannot) catch it — a future change that makes it
+    /// "pass" for the wrong reason must be a deliberate one.
+    #[test]
+    fn aligned_shift_is_the_documented_residual() {
+        let (srv, mut client) = margin_fixture::<SimplePirBackend>(0, 60);
+        let delta = delta_q(&client);
+        let cps = client.params.cells_per_slot() as usize;
+        let row_width = client.params.bucket_size as usize * cps;
+        let key = addr(21);
+
+        let (queries, ctx) = client.build_query(&key);
+        let (resp, at_block) = srv.answer(&queries).unwrap();
+        assert_eq!(
+            client.finish(&key, &ctx, resp, at_block).unwrap(),
+            Lookup::Found(1_021),
+            "control"
+        );
+
+        let (queries, ctx) = client.build_query(&key);
+        let (mut resp, at_block) = srv.answer(&queries).unwrap();
+        for r in &mut resp {
+            // Every row-group, every slot: +Δ on the first (fingerprint) cell.
+            for slot_start in (0..r.a.len()).step_by(cps) {
+                debug_assert_eq!(slot_start % row_width % cps, 0);
+                r.a[slot_start] = r.a[slot_start].wrapping_add(delta);
+            }
+        }
+        assert_eq!(
+            client.finish(&key, &ctx, resp, at_block),
+            Ok(Lookup::NotFound),
+            "an aligned shift forces NotFound and is not detectable"
+        );
+    }
+
+    /// A client whose hint is wrong (a corrupted or poisoned cache, a
+    /// wrong-lineage bundle) decodes every response to a uniform residual:
+    /// an error, where it used to read `NotFound`.
+    #[test]
+    fn wrong_hint_is_an_error() {
+        let (srv, mut client) = margin_fixture::<SimplePirBackend>(0, 60);
+        let mut rng = Xorshift64(0x4155_AA55_0BAD_CAFE);
+        for state in &mut client.states {
+            for w in &mut state.hint.data {
+                *w = w.wrapping_add(rng.next() as u32);
+            }
+        }
+        for (name, key) in [("present", addr(3)), ("absent", addr(9_000_003))] {
+            let (queries, ctx) = client.build_query(&key);
+            let (resp, at_block) = srv.answer(&queries).unwrap();
+            let got = client.finish(&key, &ctx, resp, at_block);
+            assert!(
+                matches!(got, Err(ClientError::NoiseMarginExceeded { .. })),
+                "{name} key against a wrong hint: {got:?}"
+            );
+        }
+    }
+
+    /// Cost probe (not a gate): the decode-side cost of the self-check at the
+    /// DEPLOYED per-segment geometry (n = 1275, pb = 8, R = 54,384,
+    /// C = 54,296), built directly from the backend so no 12 GB database is
+    /// needed — decode timing does not depend on the data. Run with
+    /// `cargo test -p risepir-client --release --lib decode_cost_probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing probe: ~1 GB of RAM and tens of seconds"]
+    fn decode_cost_probe() {
+        use ikpir_common::backend::simple::{SimpleHint, SimpleServerParams};
+        use ikpir_common::PrecomputingPirBackend;
+        use std::time::Instant;
+
+        type B = SimplePirBackend;
+        let params = SimpleServerParams {
+            params: SimpleParams::new(1275, 8, SimpleParams::DEFAULT_SIGMA, [7u8; 16]),
+            n_rows: 54_384 * 617,
+            row_width: 88,
+            k: 617,
+            reshape_rows: 54_384,
+            reshape_row_width: 54_296,
+        };
+        let width = params.reshape_row_width as usize;
+        let mut rng = Xorshift64(0xDEC0_DE00);
+        let data: Vec<u32> = (0..1275 * width).map(|_| rng.next() as u32).collect();
+        let t = Instant::now();
+        let mut state = B::client_setup(&params, &SimpleHint { data });
+        eprintln!("client_setup (expand A)      {:>9.2?}", t.elapsed());
+        let resp = SimpleResponse {
+            a: (0..width).map(|_| rng.next() as u32).collect(),
+        };
+
+        // Today's finish: one decode, matvec inside.
+        B::client_query(&mut state, 12_345);
+        let t = Instant::now();
+        let _ = B::client_decode(&state, &resp);
+        let full = t.elapsed();
+        eprintln!("decode, no precompute        {full:>9.2?}   (today's finish)");
+
+        // Precompute path: c = sᵀH once, then each decode is O(C).
+        B::client_precompute_queries(&mut state, 1);
+        let t = Instant::now();
+        B::client_precompute_decodes(&mut state);
+        eprintln!("precompute c (in build_query){:>9.2?}", t.elapsed());
+        B::client_query(&mut state, 12_345);
+        B::client_precompute_decodes(&mut state);
+        let t = Instant::now();
+        let _ = B::client_decode(&state, &resp);
+        eprintln!("decode, c precomputed        {:>9.2?}", t.elapsed());
+
+        // The self-check as `finish` runs it: one decode plus two shifted ones.
+        let off = margin_offset(8);
+        let t = Instant::now();
+        let base = B::client_decode(&state, &resp);
+        for o in [off, off.wrapping_neg()] {
+            let _ = B::client_decode(&state, &B::offset_response(&resp, o)) == base;
+        }
+        eprintln!(
+            "3 decodes, c precomputed     {:>9.2?}   (finish with ADR-0064)",
+            t.elapsed()
+        );
+        eprintln!(
+            "3 decodes, no precompute     {:>9.2?}   (3 x today's)",
+            full * 3
+        );
+    }
+
+    /// Largest `|e| / Δ` over the queried slice of an honest response — the
+    /// rounding residual's worst cell — recovered through the public decode
+    /// only: the largest symmetric shift `t` that leaves every cell
+    /// unchanged is `Δ/2 − max|e|`.
+    fn max_residual_ratio<B: BackendTestSetup>(
+        client: &RisePirClient<B>,
+        j: usize,
+        resp: &B::Response,
+    ) -> f64 {
+        let state = &client.states[j];
+        let base = B::client_decode(state, resp);
+        let delta = 1u64 << (32 - client.params.plaintext_bits);
+        let survives = |t: u64| {
+            let t = t as u32;
+            [t, t.wrapping_neg()]
+                .into_iter()
+                .all(|o| B::client_decode(state, &B::offset_response(resp, o)) == base)
+        };
+        let (mut lo, mut hi) = (0u64, delta / 2);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if survives(mid) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        0.5 - lo as f64 / delta as f64
+    }
+
+    /// Margin probe (not a gate): how much of the `Δ/4` window honest noise
+    /// uses, at this crate's test geometry (real backend) and at the
+    /// deployed parameters (Monte Carlo of `e = Σ_R e_R · D[R, col]` — the
+    /// actual noise term — since a real 12 GB database is out of reach).
+    /// `cargo test -p risepir-client --release --lib noise_margin_probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement probe: tens of seconds in release"]
+    fn noise_margin_probe() {
+        // (a) Real backend at the test geometry.
+        let (srv, mut client) = margin_fixture::<SimplePirBackend>(0, 120);
+        let pb = client.params.plaintext_bits;
+        let (mut worst, mut sum, mut n) = (0f64, 0f64, 0usize);
+        for i in 0..400u64 {
+            let key = addr(if i % 2 == 0 { i } else { 5_000_000 + i });
+            let (queries, ctx) = client.build_query(&key);
+            let (resp, _) = srv.answer(&queries).unwrap();
+            for (j, r) in resp.iter().enumerate() {
+                let ratio = max_residual_ratio(&client, j, r);
+                worst = worst.max(ratio);
+                sum += ratio;
+                n += 1;
+            }
+            drop(ctx);
+        }
+        eprintln!(
+            "test geometry (pb={pb}, n_rows/seg={}, lwe=512): max|e|/Δ over {n} slices: \
+             worst {worst:.4}, mean-of-slice-max {:.4}  (window is 0.25)",
+            NUM_BUCKETS / ARITY,
+            sum / n as f64
+        );
+
+        // (b) Monte Carlo of the noise term at R = 54,384, pb = 8, an 88-cell
+        // slice. σ = 6.4 is the deployed point; σ = 17.4 is the TIGHTEST
+        // point `simple_max_plaintext_bits` can pick (Δ/2 = 8.1 · σ_worst,
+        // the bottom of its [8.1, 32) range), to show the window holds there.
+        const R: usize = 54_384;
+        const SLICE: usize = 88;
+        const TRIALS: usize = 400;
+        let p = 256u32;
+        let delta = f64::from(1u32 << 24);
+        let mut rng = Xorshift64(0xD1CE_0060_5EED);
+        let unit = |r: &mut Xorshift64| ((r.next() >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+        for (label, sigma) in [("deployed σ=6.4", 6.4f64), ("tightest σ=17.4", 17.4)] {
+            let (mut max_e, mut sq, mut cells, mut outside) = (0f64, 0f64, 0f64, 0usize);
+            for _ in 0..TRIALS {
+                let e: Vec<i64> = (0..R)
+                    .map(|_| {
+                        let (u1, u2) = (unit(&mut rng), unit(&mut rng));
+                        ((-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos() * sigma)
+                            .round() as i64
+                    })
+                    .collect();
+                for _ in 0..SLICE {
+                    let v: i64 = e
+                        .iter()
+                        .map(|&x| x * i64::from((rng.next() % u64::from(p)) as u32))
+                        .sum();
+                    let v = (v as f64).abs();
+                    max_e = max_e.max(v);
+                    sq += v * v;
+                    cells += 1.0;
+                    outside += usize::from(v >= delta / 4.0);
+                }
+            }
+            let sigma_typ = (sq / cells).sqrt();
+            let sigma_worst = sigma * (R as f64).sqrt() * f64::from(p - 1);
+            eprintln!(
+                "{label} (pb=8, R={R}): {cells} cells, sigma_eff(uniform D) = {sigma_typ:.0}, \
+                 sigma_eff(worst D) = {sigma_worst:.0}, max|e|/Δ = {:.4}, cells outside Δ/4: \
+                 {outside}; Δ/4 = {:.1} sigma_typ = {:.1} sigma_worst",
+                max_e / delta,
+                delta / 4.0 / sigma_typ,
+                delta / 4.0 / sigma_worst
+            );
+        }
     }
 
     // ── 7. send_sync ─────────────────────────────────────────────────────

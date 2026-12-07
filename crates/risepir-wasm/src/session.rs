@@ -53,14 +53,11 @@ pub fn parse_mode(mode_bytes: &[u8]) -> Result<bool, SessionError> {
 /// ADR-0009). Must match the server's, which `risepir-rpc` builds from the
 /// same three widths; they are protocol constants, not tunables a client
 /// gets to pick, and a mismatch would decode a valid balance into garbage.
-/// Kept here rather than imported so this crate does not depend on the
-/// binary crate.
+/// Taken from the client policy rather than repeated, so the codec the
+/// setup bundle's `value_bits` is checked against (ADR-0062) and the one
+/// that decodes the cells cannot drift apart.
 fn value_codec() -> ValueCodec {
-    ValueCodec {
-        key_tag_bits: 32,
-        balance_bits: 96,
-        checksum_bits: 16,
-    }
+    wire::ClientPolicy::deployed().value_codec
 }
 
 /// What a completed lookup resolved to. The distinction between [`Zero`]
@@ -105,6 +102,10 @@ pub enum SessionError {
     /// A second `build_query` before the first was finished. The backend
     /// keeps one in-flight slot per segment, so this would discard the
     /// first query's secret and decode the first lookup into garbage.
+    /// Deliberately not self-healing: a host whose lookup failed between
+    /// `build_query` and `finish` (a network error, a rejected answer, a
+    /// failed sync) must say so with [`Session::cancel_query`], or it
+    /// would wedge here for the life of the page.
     QueryAlreadyInFlight,
     /// `accept_answer`/`finish` with no query outstanding.
     NoQueryInFlight,
@@ -126,6 +127,14 @@ pub enum SessionError {
     Codec(CodecError),
     /// The rewind client rejected the operation.
     Client(ClientError),
+    /// A `/sync` body carried a delta for a block other than the one the host
+    /// asked for (ADR-0062, D1). Nothing was applied.
+    DeltaBlock {
+        /// The block the host requested (`to`).
+        expected: u64,
+        /// The block the delta carried.
+        found: u64,
+    },
     /// A `GET /quarantine` body the host supplied was malformed or over the
     /// cap (ADR-0056).
     Quarantine(QuarantineError),
@@ -165,6 +174,10 @@ impl core::fmt::Display for SessionError {
             Self::Wire(e) => write!(f, "wire: {e}"),
             Self::Codec(e) => write!(f, "delta codec: {e}"),
             Self::Client(e) => write!(f, "client: {e}"),
+            Self::DeltaBlock { expected, found } => write!(
+                f,
+                "sync returned a delta for block {found}, but block {expected} was requested"
+            ),
             Self::Quarantine(e) => write!(f, "quarantine list: {e}"),
             Self::QuarantineStale { advertised, held } => write!(
                 f,
@@ -231,6 +244,11 @@ pub struct Session {
     /// deliberately does not publish it.
     pending_head: u64,
     pinned_block: u64,
+    /// The one query built and not yet finished. Set by
+    /// [`Self::build_query`]; cleared by [`Self::finish`] (which consumes it
+    /// on success and on any failure that leaves it unusable) or by
+    /// [`Self::cancel_query`]. Nothing else clears it — a host-side failure
+    /// between the two calls leaves it set until the host cancels.
     in_flight: Option<InFlight>,
     /// The server's quarantine list (ADR-0056): empty until the host sets
     /// it from `GET /quarantine`, and replaced wholesale each time.
@@ -273,9 +291,16 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// [`SessionError::Wire`] as on [`Self::new`].
+    /// [`SessionError::Wire`] as on [`Self::new`] — including
+    /// [`wire::WireError::PolicyViolation`] when the bundle's LWE parameters
+    /// are weaker than the client's floor or its geometry is not the one
+    /// derived from its cuckoo parameters (ADR-0062). The check runs before any
+    /// hint is read.
     pub fn decode(setup_bytes: &[u8]) -> Result<SetupBundle<SimplePirBackend>, SessionError> {
-        Ok(wire::decode_setup(setup_bytes)?)
+        Ok(wire::decode_setup_checked(
+            setup_bytes,
+            &wire::ClientPolicy::deployed(),
+        )?)
     }
 
     /// Step two of [`Self::new`]: build the session from an
@@ -379,23 +404,66 @@ impl Session {
     /// Fold a `GET /sync` body (a coalesced `(from, to]` delta) into the
     /// client's rolling `ΔD`. Returns the new pending head.
     ///
+    /// Does **not** check the delta's block against the one the host asked
+    /// for; [`Self::ingest_to`] does, and is what the host should call. Kept
+    /// for a host that predates it.
+    ///
     /// # Errors
     ///
     /// [`SessionError::Codec`] if the bytes do not decode (every length is
     /// validated before allocation by `risepir_proto::codec`), or
     /// [`SessionError::Client`] if the delta does not extend the
-    /// accumulator strictly forward — a stale, duplicated, or
-    /// out-of-order delta is rejected rather than applied twice.
+    /// accumulator strictly forward (a stale, duplicated, or out-of-order
+    /// delta is rejected rather than applied twice), carries a row or offset
+    /// outside the segment geometry, or would take the pending delta past its
+    /// cell cap. A rejected delta changes nothing.
     pub fn ingest(&mut self, delta_bytes: &[u8]) -> Result<u64, SessionError> {
+        self.ingest_checked(delta_bytes, None)
+    }
+
+    /// [`Self::ingest`] for a body fetched with `GET /sync?...&to=<to>`: the
+    /// delta's block must equal `to` exactly, else
+    /// [`SessionError::DeltaBlock`] and nothing is applied. A hostile server
+    /// otherwise chooses the new head (a huge one makes every later sync
+    /// "non-contiguous"; ADR-0062, D1).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::ingest`], plus [`SessionError::DeltaBlock`].
+    pub fn ingest_to(&mut self, delta_bytes: &[u8], to: u64) -> Result<u64, SessionError> {
+        self.ingest_checked(delta_bytes, Some(to))
+    }
+
+    fn ingest_checked(
+        &mut self,
+        delta_bytes: &[u8],
+        expected_block: Option<u64>,
+    ) -> Result<u64, SessionError> {
         let delta = risepir_proto::codec::decode_block_delta(
             delta_bytes,
             self.plaintext_bits,
             self.arity as u32,
         )?;
+        if let Some(expected) = expected_block {
+            if delta.block != expected {
+                return Err(SessionError::DeltaBlock {
+                    expected,
+                    found: delta.block,
+                });
+            }
+        }
         let head = delta.block;
         self.client.ingest_delta(&delta)?;
         self.pending_head = head;
         Ok(head)
+    }
+
+    /// The exact byte length of a well-formed `POST /answer` response for
+    /// this session's geometry. The host caps the body it buffers at this
+    /// (ADR-0062, D5): [`wire::decode_response_bundle`] accepts no other
+    /// length.
+    pub fn answer_len(&self) -> usize {
+        wire::response_bundle_len(&self.reshape_row_width_per_seg)
     }
 
     /// Build the per-segment LWE query for a 20-byte address, returning
@@ -427,6 +495,23 @@ impl Session {
             answer: None,
         });
         Ok(body)
+    }
+
+    /// Abandon the in-flight query, if any, so the next
+    /// [`Self::build_query`] is accepted. Returns whether one existed.
+    ///
+    /// The host calls this when a lookup fails anywhere between
+    /// [`Self::build_query`] and [`Self::finish`] — the `POST /answer`
+    /// failed or timed out, the answer was rejected, a sync failed. Without
+    /// it the slot stays set and every later lookup is refused with
+    /// [`SessionError::QueryAlreadyInFlight`] until the page reloads.
+    ///
+    /// Idempotent, and safe to call when nothing is in flight. It drops the
+    /// query's secret and any accepted answer; the delta accumulator, the
+    /// quarantine list and the pinned hint are untouched, so no state that
+    /// could affect a later balance changes.
+    pub fn cancel_query(&mut self) -> bool {
+        self.in_flight.take().is_some()
     }
 
     /// Decode a `POST /answer` response body against this deployment's
@@ -461,7 +546,11 @@ impl Session {
     ///
     /// [`SessionError::NoQueryInFlight`] / [`SessionError::NoAnswer`] for
     /// out-of-order use, [`SessionError::SyncRequired`] as above, and
-    /// [`SessionError::Client`] if the rewind itself rejects the inputs.
+    /// [`SessionError::Client`] if the rewind itself rejects the inputs, or
+    /// the response fails the noise-margin self-check
+    /// ([`ClientError::NoiseMarginExceeded`], ADR-0064) — a corrupted or
+    /// tampered answer, or one decoded against a wrong hint. That is an
+    /// error, never an outcome: it must not read as [`Outcome::Zero`].
     pub fn finish(&mut self) -> Result<Outcome, SessionError> {
         let slot = self
             .in_flight

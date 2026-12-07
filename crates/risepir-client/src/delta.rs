@@ -102,6 +102,12 @@ impl PendingDelta {
     /// single-block [`BlockDelta`] or a caller-pre-coalesced span of
     /// several (`docs/plan.md` §3.4's `sync`).
     ///
+    /// All-or-nothing: every check that can fail runs before the first
+    /// write, and a failure while applying (an `i64` overflow, the cell cap)
+    /// undoes every write made so far, so an `Err` leaves the accumulator
+    /// and [`Self::head`] exactly as they were. A server can therefore never
+    /// leave a half-applied delta behind.
+    ///
     /// # Errors
     ///
     /// [`ClientError::NonContiguousDelta`] if `d.block <= self.head()` —
@@ -109,10 +115,18 @@ impl PendingDelta {
     /// can detect (see that variant's docs for the honest limits of the
     /// check). [`ClientError::SegmentCountMismatch`] if
     /// `d.per_segment.len()` disagrees with this accumulator's arity.
-    /// [`ClientError::DeltaOverflow`] on `i64` overflow while summing
-    /// (mirrors [`risepir_proto::CoalesceError::Overflow`]; not reachable
-    /// with real PIR cell deltas).
-    pub(crate) fn ingest(&mut self, d: &BlockDelta) -> Result<(), ClientError> {
+    /// [`ClientError::DeltaRow`] / [`ClientError::DeltaOffset`] for a
+    /// coordinate outside `bounds`. [`ClientError::DeltaCells`] if the delta
+    /// carries more cells than `bounds.max_cells`, or applying it would take
+    /// the accumulator past that. [`ClientError::DeltaOverflow`] on `i64`
+    /// overflow while summing (mirrors
+    /// [`risepir_proto::CoalesceError::Overflow`]; not reachable with real PIR
+    /// cell deltas).
+    pub(crate) fn ingest(
+        &mut self,
+        d: &BlockDelta,
+        bounds: &DeltaBounds,
+    ) -> Result<(), ClientError> {
         if d.block <= self.head {
             return Err(ClientError::NonContiguousDelta {
                 current_head: self.head,
@@ -126,23 +140,71 @@ impl PendingDelta {
             });
         }
 
-        for (seg, rows) in d.per_segment.iter().enumerate() {
+        // Validate the whole delta before touching the accumulator.
+        let mut entries = 0usize;
+        for (segment, rows) in d.per_segment.iter().enumerate() {
+            for (row, cells) in rows {
+                if *row >= bounds.segment_size {
+                    return Err(ClientError::DeltaRow {
+                        segment,
+                        row: *row,
+                        segment_size: bounds.segment_size,
+                    });
+                }
+                for (off, _) in cells {
+                    if u32::from(*off) >= bounds.row_width {
+                        return Err(ClientError::DeltaOffset {
+                            segment,
+                            row: *row,
+                            offset: *off,
+                            row_width: bounds.row_width,
+                        });
+                    }
+                }
+                entries = entries.saturating_add(cells.len());
+            }
+        }
+        // More entries than the cap can never be honest (a coalesced delta
+        // lists each distinct cell once) and would make the undo log below
+        // larger than the accumulator is allowed to be.
+        if entries > bounds.max_cells {
+            return Err(ClientError::DeltaCells {
+                limit: bounds.max_cells,
+            });
+        }
+
+        // Apply, recording the previous value of every key written so a
+        // failure can be undone. Bounded by `entries <= max_cells`.
+        let mut undo: Vec<(usize, (u32, u16), Option<i64>)> = Vec::with_capacity(entries);
+        let mut total = self.cells();
+        let mut failure = None;
+        'apply: for (seg, rows) in d.per_segment.iter().enumerate() {
             for (row, cells) in rows {
                 for (off, delta) in cells {
                     let key = (*row, *off);
                     match self.per_segment[seg].entry(key) {
                         Entry::Vacant(v) => {
                             if *delta != 0 {
+                                if total >= bounds.max_cells {
+                                    failure = Some(ClientError::DeltaCells {
+                                        limit: bounds.max_cells,
+                                    });
+                                    break 'apply;
+                                }
                                 v.insert(*delta);
+                                total += 1;
+                                undo.push((seg, key, None));
                             }
                         }
                         Entry::Occupied(mut o) => {
-                            let sum = o
-                                .get()
-                                .checked_add(*delta)
-                                .ok_or(ClientError::DeltaOverflow)?;
+                            let Some(sum) = o.get().checked_add(*delta) else {
+                                failure = Some(ClientError::DeltaOverflow);
+                                break 'apply;
+                            };
+                            undo.push((seg, key, Some(*o.get())));
                             if sum == 0 {
                                 o.remove();
+                                total -= 1;
                             } else {
                                 *o.get_mut() = sum;
                             }
@@ -151,7 +213,35 @@ impl PendingDelta {
                 }
             }
         }
+        if let Some(err) = failure {
+            for (seg, key, old) in undo.into_iter().rev() {
+                match old {
+                    Some(v) => {
+                        self.per_segment[seg].insert(key, v);
+                    }
+                    None => {
+                        self.per_segment[seg].remove(&key);
+                    }
+                }
+            }
+            return Err(err);
+        }
         self.head = d.block;
         Ok(())
     }
+}
+
+/// Geometry and size limits [`PendingDelta::ingest`] enforces, derived by the
+/// caller from its own [`segmented_cuckoo::CuckooParams`] (never from the
+/// delta).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeltaBounds {
+    /// Rows per segment: a delta row must be `<` this.
+    pub segment_size: u32,
+    /// Cells per row (`bucket_size * cells_per_slot`): a delta offset must be
+    /// `<` this. An offset at or past it would land in a neighbouring bucket's
+    /// column.
+    pub row_width: u32,
+    /// Most distinct pending cells the accumulator may hold.
+    pub max_cells: usize,
 }

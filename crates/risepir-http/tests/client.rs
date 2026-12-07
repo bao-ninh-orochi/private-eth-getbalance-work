@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use ikpir_common::backend::simple::SimpleParams;
 use ikpir_common::{SimpleConfig, SimplePirBackend};
 use risepir_client::{Lookup, RisePirClient};
 use risepir_feed::{Feed, MockConfig, MockFeed};
@@ -18,7 +19,9 @@ use segmented_cuckoo::{Segmented2aryCuckooKVStore, Segmented2aryScheme};
 const ARITY: u32 = 2;
 const BUCKET_SIZE: u32 = 4;
 const FINGERPRINT_BITS: u32 = 32;
-const LWE_DIM: u32 = 512;
+// The deployed dimension: `PirHttpClient::setup` refuses any bundle below the
+// client policy's LWE floor (ADR-0062), which is this default.
+const LWE_DIM: u32 = SimpleParams::DEFAULT_LWE_DIM;
 
 fn codec() -> ValueCodec {
     ValueCodec {
@@ -334,4 +337,123 @@ async fn halted_server_surfaces_as_a_status_error_carrying_the_body() {
     assert_halted("answer", pir.answer(&[], &epoch, &[], 0).await);
     // `/mode` stays up: it is a constant, not store state.
     assert!(pir.mode().await.expect("GET /mode while halted"));
+}
+
+/// ADR-0062: a server that supplies a bundle weaker than the client's LWE
+/// floor is refused by `PirHttpClient::setup`, and the refusal comes from the
+/// parameter header alone — the stub serves *only* that header (a truncated
+/// body), so an error naming the dimension, not the truncation, proves the
+/// policy ran before the hint was read.
+#[tokio::test]
+async fn setup_refuses_a_weak_bundle_before_reading_the_hint() {
+    use axum::routing::get;
+    use risepir_http::{wire, ClientError};
+
+    const WEAK_LWE_DIM: u32 = 512;
+    let geom = Geometry::for_accounts(
+        300,
+        ARITY,
+        BUCKET_SIZE,
+        FINGERPRINT_BITS,
+        &codec(),
+        Backend::Simple,
+    )
+    .expect("geometry");
+    let store = Segmented2aryCuckooKVStore::new(
+        geom.num_buckets,
+        geom.bucket_size,
+        geom.fingerprint_bits,
+        geom.value_bits,
+        geom.plaintext_bits,
+    )
+    .expect("store");
+    let server: RisePirServer<Segmented2aryScheme, SimplePirBackend> =
+        RisePirServer::new(store, SimpleConfig::with_lwe_dim(WEAK_LWE_DIM), codec(), 0);
+    let full = wire::encode_setup(&server.setup());
+    // magic + scheme + 5 u32 + block u64 = 33, then 52 bytes per segment.
+    let header_only = full[..33 + 52 * ARITY as usize].to_vec();
+
+    // Sanity: the same server is well-formed to the structural decoder.
+    assert!(wire::decode_setup(&full).is_ok());
+
+    let router = axum::Router::new().route(
+        "/setup",
+        get(move || {
+            let body = header_only.clone();
+            async move { body }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local_addr");
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("axum::serve");
+    });
+
+    let err = PirHttpClient::new(format!("http://{addr}"))
+        .setup()
+        .await
+        .map(|_| ())
+        .expect_err("a weak bundle must be refused");
+    match err {
+        ClientError::Wire(msg) => assert!(
+            msg.contains("LWE dimension 512") && msg.contains("client policy"),
+            "expected a policy refusal naming the dimension, got: {msg}"
+        ),
+        other => panic!("expected ClientError::Wire, got {other:?}"),
+    }
+}
+
+/// `/sync` must answer for the block that was asked for: a delta for another
+/// block would become the client's new head (a huge one would brick the
+/// session), so `PirHttpClient::sync` rejects it (ADR-0062, D1).
+#[tokio::test]
+async fn sync_rejects_delta_for_wrong_block() {
+    use axum::routing::get;
+    use risepir_http::ClientError;
+    use risepir_proto::{codec as delta_codec, BlockDelta};
+
+    const PB: u32 = 8;
+    // The stub ignores the query string and always serves a delta for block 9.
+    let delta = BlockDelta {
+        block: 9,
+        per_segment: vec![vec![(1, vec![(2, 3i64)])]; ARITY as usize],
+    };
+    let body = delta_codec::encode_block_delta(&delta, PB);
+    let router = axum::Router::new().route(
+        "/sync",
+        get(move || {
+            let body = body.clone();
+            async move { body }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local_addr");
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("axum::serve");
+    });
+    let client = PirHttpClient::new(format!("http://{addr}"));
+
+    for to in [5u64, 10, u64::MAX] {
+        let err = client
+            .sync(0, to, "0000000000000000", PB, ARITY)
+            .await
+            .map(|_| ())
+            .expect_err("a delta for the wrong block must be refused");
+        assert!(
+            matches!(&err, ClientError::Wire(m) if m.contains("block 9") && m.contains("was requested")),
+            "to={to}: {err:?}"
+        );
+    }
+
+    // Asked for exactly what it served, it is accepted.
+    let got = client
+        .sync(0, 9, "0000000000000000", PB, ARITY)
+        .await
+        .expect("sync")
+        .expect("200, not 409");
+    assert_eq!(got.block, 9);
 }

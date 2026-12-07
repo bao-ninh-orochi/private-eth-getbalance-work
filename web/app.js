@@ -168,7 +168,7 @@ async function boot() {
   // are the context an answer has to be read in, so they must never be
   // absent (or, worse, briefly blank) at the moment the query box appears.
   if (!session.complete) $("limit-partial").classList.remove("hidden");
-  await refreshState();
+  await pollHead();
   await loadSuggestions();
 
   $("boot").classList.add("hidden");
@@ -178,7 +178,7 @@ async function boot() {
   // to the ready arrangement (query+state left, wire right) — a class
   // toggle `style.css` reads, nothing about fetches or timing.
   $("grid-main").classList.remove("is-boot");
-  setInterval(refreshState, 12_000);
+  setInterval(pollHead, 12_000);
   $("address").focus();
 }
 
@@ -338,7 +338,18 @@ function setLivePill(state, text) {
   $("live-text").textContent = text;
 }
 
-async function refreshState() {
+/// What the last `GET /head` showed. `renderState` paints from this and
+/// never touches the network; only `pollHead` rewrites it.
+let lastProbe = { head: null, reachable: true, halted: null };
+
+/// The one place the page asks the server where it is: `GET /head`, then
+/// the liveness pill, then a repaint. Called at boot and by the 12 s timer
+/// and by nothing else. In particular a lookup never calls it, whatever the
+/// lookup's outcome (#63): an immediate `/head` after a successful answer and
+/// none after a failed one would let a server that corrupts chosen response
+/// regions read, from request timing alone, whether the client accepted the
+/// answer, which narrows the queried row.
+async function pollHead() {
   if (!session) return;
   let head = null;
   let reachable = true;
@@ -359,16 +370,31 @@ async function refreshState() {
       headWatch = { block: head, since: Date.now() };
     }
   }
+  lastProbe = { head, reachable, halted };
 
-  const stalledFor = (Date.now() - headWatch.since) / 1000;
-  // Mainnet blocks are ~12 s; finalization advances in epochs, so allow a
-  // generous margin before calling it stalled rather than crying wolf.
-  const stalled = reachable && stalledFor > 15 * 60;
-
+  const { stalled } = headStatus();
   if (halted) setLivePill("err", "server halted");
   else if (!reachable) setLivePill("err", "server unreachable");
   else if (stalled) setLivePill("warn", `stalled at block ${head.toLocaleString("en-US")}`);
   else setLivePill("ok", `following · block ${head.toLocaleString("en-US")}`);
+
+  renderState();
+}
+
+function headStatus() {
+  const stalledFor = (Date.now() - headWatch.since) / 1000;
+  // Mainnet blocks are ~12 s; finalization advances in epochs, so allow a
+  // generous margin before calling it stalled rather than crying wolf.
+  return { stalledFor, stalled: lastProbe.reachable && stalledFor > 15 * 60 };
+}
+
+/// Repaint the state panel from what the session and the last `pollHead`
+/// already hold. Local only — no request of any kind — so it is safe to call
+/// after every lookup outcome (#63).
+function renderState() {
+  if (!session) return;
+  const { head, reachable, halted } = lastProbe;
+  const { stalledFor, stalled } = headStatus();
 
   const rows = $("state-rows");
   rows.replaceChildren();
@@ -376,7 +402,7 @@ async function refreshState() {
     row(
       "Data set",
       session.complete
-        ? tagged(tag("complete", "tag-ok"), " — absence means exactly 0")
+        ? tagged(tag("complete", "tag-ok"), " — absence is reported as 0")
         : tagged(tag("partial", "tag-warn"), " — absence means unknown"),
     ),
     row(
@@ -433,7 +459,7 @@ async function loadSuggestions() {
   // mock was true, and had been wrong on the live set since 2026-07-26).
   $("suggestions-note").textContent = session.complete
     ? "Recently updated accounts this server tracks (public chain data) — or type any address; " +
-      "this set is complete, so anything absent is exactly 0."
+      "this set is complete, so an absent address is reported as 0."
     : "Accounts this server has seen change recently (public chain data). It cannot tell which of " +
       "these — if any — you go on to query.";
 
@@ -624,11 +650,35 @@ async function lookup(event) {
             "refuses to guess rather than return a possibly-wrong balance.",
         ),
       ]);
+    } else if (e instanceof PirError && /noise-margin/.test(e.message)) {
+      // The answer failed the client's own self-check (ADR-0064): corrupted,
+      // tampered with, or decoded against a hint that does not match. Same
+      // rule as below -- no "try again" in the copy (#63).
+      showResult([
+        errorBlock(
+          "Could not complete the lookup. ",
+          "The answer failed the client's integrity self-check (possibly corrupted or tampered " +
+            "with, or decoded against a hint that does not match), so no balance is shown." +
+            // The saved hint was dropped (ADR-0065); only a reload fetches a fresh one.
+            (e.hintEvicted
+              ? " The hint saved in this browser was removed, so reload the page to download a fresh one."
+              : ""),
+        ),
+      ]);
     } else if (e instanceof PirError) {
+      // Integrity-type failures (a rejected or corrupted answer) land here.
+      // The copy never suggests retrying them: a user who re-queries only on
+      // failure tells a corrupting server which responses it corrupted (#63).
       showResult([errorBlock("Could not complete the lookup. ", e.message)]);
     } else {
       showResult([errorBlock("Unexpected failure. ", String(e.message ?? e))]);
     }
+    // The same local-only repaint the success path ends with (#63): a failed
+    // lookup must not differ on the wire from a successful one, and neither
+    // asks the server anything here. No automatic retry, either — a retry
+    // would be a second query whose existence depends on the outcome.
+    renderBlockStrip();
+    renderState();
     return;
   } finally {
     // Re-enabled on *every* exit, not once per outcome. The two
@@ -705,7 +755,7 @@ async function lookup(event) {
       asof.textContent =
         `As of finalized block ${result.atBlock.toLocaleString("en-US")}` +
         (result.status === STATUS.ZERO
-          ? " — this account is absent from the complete nonzero-balance set, which is exactly a zero balance."
+          ? " — reported absent from the complete nonzero-balance set; this report is unauthenticated (see the threat model)."
           : ".");
 
       const badge = document.createElement("span");
@@ -755,7 +805,9 @@ async function lookup(event) {
   showResult(nodes);
   updateWirePanel(elapsed, result.atBlock, result.serverComputeNs);
   renderBlockStrip();
-  refreshState();
+  // Local repaint only (#63): no `/head` here, so the traffic after `/answer`
+  // is the same for every outcome, whichever branch of the switch ran.
+  renderState();
 }
 
 // ── "Patched in place": blocks folded in since the hint was pinned ────

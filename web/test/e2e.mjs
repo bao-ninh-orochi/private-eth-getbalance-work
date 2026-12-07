@@ -41,6 +41,7 @@ import {
   assessCapacity,
   CAPACITY_VERDICT,
   HINT_SOURCE,
+  MAX_SYNC_BODY_BYTES,
 } from "../pir.js";
 
 const base = process.argv[2] ?? "http://127.0.0.1:8645";
@@ -489,6 +490,70 @@ check(
   );
 }
 
+// ── 8b. a failure AFTER the query was built does not wedge the session ──
+//
+// Section 8 stalls every request, so the lookup dies in `/head`, before the
+// module is ever asked to build a query. The nastier case is a failure after
+// `risepir_query`: the module then holds one in-flight query, and until the
+// host cancels it every later lookup is refused ("already in flight") for the
+// life of the page -- so the UI's "Retry" button could never work (#81).
+// Here `/head` and `/sync` pass through and only `POST /answer` fails: once by
+// stalling until the client's own timeout, once with a 500.
+{
+  const realFetch = globalThis.fetch;
+  const stallMs = 1200;
+  const isAnswer = (input) => String(input?.url ?? input).includes("/answer");
+
+  const failing = async (label, stub, expectTimeout) => {
+    session.stallTimeoutMs = stallMs;
+    globalThis.fetch = (input, init) => (isAnswer(input) ? stub(init) : realFetch(input, init));
+    let err = null;
+    try {
+      await session.getBalance(target);
+    } catch (e) {
+      err = e;
+    } finally {
+      globalThis.fetch = realFetch;
+      session.stallTimeoutMs = STALL_TIMEOUT_MS;
+    }
+    check(
+      `${label}: the lookup rejects`,
+      err instanceof PirError && (!expectTimeout || err instanceof TimeoutError),
+      `got ${err?.constructor?.name ?? String(err)}: ${err?.message ?? ""}`,
+    );
+    check(
+      `${label}: ...and the failure is the /answer one, not a wedge from an earlier failure`,
+      err !== null && !/already in flight/.test(err.message),
+      err?.message ?? "",
+    );
+    const retry = await session.getBalance(target).catch((e) => e);
+    check(
+      `${label}: a retry succeeds without a reload`,
+      !(retry instanceof Error) && retry.status === result.status && retry.balanceWei === result.balanceWei,
+      retry instanceof Error ? retry.message : `status ${retry.status} vs ${result.status}`,
+    );
+  };
+
+  await failing(
+    "a /answer that stalls",
+    (init) =>
+      new Promise((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) return;
+        if (signal.aborted) reject(new Error("aborted"));
+        signal.addEventListener("abort", () => reject(new Error("aborted")));
+      }),
+    true,
+  );
+  await failing("a /answer that returns 500", () => Promise.resolve(new Response("boom", { status: 500 })), false);
+
+  check(
+    "...and neither failure re-fetched the hint",
+    session.traffic.setupBytes === setupBytesAtBoot,
+    `${session.traffic.setupBytes} vs ${setupBytesAtBoot}`,
+  );
+}
+
 // ── 9. a stalled /setup resumes with Range + If-Range (ADR-0038) ───────
 //
 // Before this landed, any stall during the hint download — mid-transfer
@@ -709,6 +774,322 @@ check(
       );
     }
   }
+
+  // ── 9b. a 206 that does not continue the bytes already held is refused (#81) ──
+  //
+  // The positive test above shows an honest 206 is accepted. The danger is the
+  // other direction: the resume used to splice whatever a 206 carried at the
+  // offset already held, never reading `Content-Range`, so a hostile or buggy
+  // server (or middlebox) could hand over bytes from somewhere else, or a 206
+  // nobody asked for, and the page would boot from the splice. Each variant
+  // below must end in a `PirError` naming the 206, never a session and never a
+  // stall; the next attempt restarts at byte 0 because nothing is cached.
+  const len = fullSetupBytes.length;
+  const tailFrom = (first, last = len - 1) => fullSetupBytes.subarray(first, last + 1);
+  const variants = [
+    {
+      name: "a wrong first byte (the range starts one byte late)",
+      response: () => ({
+        body: tailFrom(truncateAt + 1),
+        headers: { "content-range": `bytes ${truncateAt + 1}-${len - 1}/${len}` },
+      }),
+    },
+    {
+      name: "a wrong instance length",
+      response: () => ({
+        body: tailFrom(truncateAt),
+        headers: { "content-range": `bytes ${truncateAt}-${len - 1}/${len + 7}` },
+      }),
+    },
+    {
+      name: "a range that stops short of the end",
+      response: () => ({
+        body: tailFrom(truncateAt, len - 2),
+        headers: { "content-range": `bytes ${truncateAt}-${len - 2}/${len}` },
+      }),
+    },
+    {
+      name: "a Content-Length that disagrees with the range",
+      response: () => ({
+        body: tailFrom(truncateAt),
+        headers: {
+          "content-range": `bytes ${truncateAt}-${len - 1}/${len}`,
+          "content-length": String(len - truncateAt - 1),
+        },
+      }),
+    },
+    {
+      name: "no Content-Range at all",
+      response: () => ({ body: tailFrom(truncateAt), headers: {} }),
+    },
+    {
+      name: "an unparseable Content-Range",
+      response: () => ({ body: tailFrom(truncateAt), headers: { "content-range": `bytes ${truncateAt}-${len - 1}/*` } }),
+    },
+    {
+      name: "a different ETag than the one the bytes were downloaded against",
+      response: () => ({
+        body: tailFrom(truncateAt),
+        headers: { "content-range": `bytes ${truncateAt}-${len - 1}/${len}`, etag: `${etagValue}-other` },
+      }),
+    },
+  ];
+
+  async function bootAgainst(stub) {
+    let err = null;
+    const out = await Promise.race([
+      connect(base, { wasmBytes, fetchImpl: stub, stallTimeoutMs: 1200, onProgress: () => {} }).catch((e) => {
+        err = e;
+        return null;
+      }),
+      new Promise((resolve) => setTimeout(() => resolve("hung"), 12_000)),
+    ]);
+    return { out, err };
+  }
+
+  for (const v of variants) {
+    let first = true;
+    const stub = async (input, init) => {
+      const url = String(input);
+      if (!url.includes("/setup")) return fetch(url, init);
+      if (first) {
+        first = false;
+        return new Response(truncatedThenHangStream(init.signal), {
+          status: 200,
+          headers: { "content-length": String(len), "x-risepir-mode": modeHeaderValue, etag: etagValue },
+        });
+      }
+      const { body, headers } = v.response();
+      return new Response(body, {
+        status: 206,
+        headers: { "x-risepir-mode": modeHeaderValue, etag: etagValue, ...headers },
+      });
+    };
+    const { out, err } = await bootAgainst(stub);
+    check(
+      `a 206 with ${v.name} is refused with a PirError, never a boot`,
+      out === null && err instanceof PirError && !(err instanceof TimeoutError) && /GET \/setup: 206/.test(err.message),
+      out === "hung" ? "hung" : `${err?.constructor?.name}: ${err?.message}`,
+    );
+  }
+
+  {
+    // A 206 for a request that carried no Range: nothing was held, so there is
+    // nothing for it to continue.
+    const stub = async (input, init) => {
+      const url = String(input);
+      if (!url.includes("/setup")) return fetch(url, init);
+      return new Response(fullSetupBytes, {
+        status: 206,
+        headers: {
+          "content-range": `bytes 0-${len - 1}/${len}`,
+          "content-length": String(len),
+          "x-risepir-mode": modeHeaderValue,
+          etag: etagValue,
+        },
+      });
+    };
+    const { out, err } = await bootAgainst(stub);
+    check(
+      "a 206 answering a request that sent no Range is refused with a PirError, never a boot",
+      out === null && err instanceof PirError && /GET \/setup: 206/.test(err.message),
+      out === "hung" ? "hung" : `${err?.constructor?.name}: ${err?.message}`,
+    );
+  }
+}
+
+// ── 10. an absurd /setup Content-Length is refused before any allocation ──
+//
+// ADR-0062: the declared length goes straight to `risepir_in_reserve`, so a
+// hostile server could make the page allocate gigabytes (or trap) before one
+// byte of the bundle — let alone its parameters — has been checked. The stub
+// declares 3 GiB and hands over a body whose stream must never be locked by a
+// reader (a `pull` count is no evidence: streams pre-fill their queue).
+{
+  let setupResponse = null;
+  const hostileFetch = async (input, init) => {
+    const url = String(input);
+    if (!url.includes("/setup")) return fetch(url, init);
+    if ((init?.method ?? "GET") === "HEAD") {
+      return new Response(null, { status: 200, headers: { "content-length": String(3 * 1024 ** 3) } });
+    }
+    setupResponse = new Response(new ReadableStream({}), {
+      status: 200,
+      headers: { "content-length": String(3 * 1024 ** 3), "x-risepir-mode": "1", etag: '"setup-0000000000000000-1"' },
+    });
+    return setupResponse;
+  };
+  let err = null;
+  try {
+    await connect(base, { wasmBytes, fetchImpl: hostileFetch, onProgress: () => {} });
+  } catch (e) {
+    err = e;
+  }
+  check(
+    "a /setup declaring 3 GiB is refused with a PirError naming the ceiling",
+    err instanceof PirError && /ceiling/.test(err.message),
+    `${err?.constructor?.name}: ${err?.message}`,
+  );
+  check(
+    "...without ever opening a reader on its body",
+    setupResponse !== null && setupResponse.body.locked === false && setupResponse.bodyUsed === false,
+  );
+}
+
+// ── 11. delta and transport bounds (#59, ADR-0062) ────────────────────
+//
+// A hostile `/sync` or `/answer` must produce a PirError, never an
+// out-of-memory crash, a wasm trap, or a session left on a head the server
+// chose. Each stub below replaces only the endpoint under test; the rest of
+// the conversation goes to the real server, and after every failure the same
+// session must still answer a real lookup (the in-flight query is cancelled,
+// #81, and nothing was half-applied).
+{
+  const realFetch = globalThis.fetch;
+  const u64le = (n) => {
+    const b = new Uint8Array(8);
+    new DataView(b.buffer).setBigUint64(0, BigInt(n), true);
+    return b;
+  };
+  const uvarint = (n) => {
+    const out = [];
+    let v = BigInt(n);
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n));
+      v >>= 7n;
+    }
+    out.push(Number(v));
+    return out;
+  };
+  /// A wire delta ("RPD1" | block | arity | per segment rows) with `rows` =
+  /// [[rowGap, [[offGap, zigzagDelta], ...]], ...] repeated for every segment.
+  const deltaBody = (block, rows) => {
+    const out = [0x52, 0x50, 0x44, 0x31, ...u64le(block), session.arity];
+    for (let seg = 0; seg < session.arity; seg++) {
+      out.push(...uvarint(rows.length));
+      for (const [rowGap, cells] of rows) {
+        out.push(...uvarint(rowGap), ...uvarint(cells.length));
+        for (const [offGap, zz] of cells) out.push(...uvarint(offGap), ...uvarint(zz));
+      }
+    }
+    return new Uint8Array(out);
+  };
+  /// Make the next `getBalance` sync: `/head` says the server is one block
+  /// ahead, and `/sync` is whatever the test supplies.
+  const stub = (syncResponse, answerResponse = null) => {
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("/head") && !answerResponse) {
+        return new Response(u64le(session.pendingHead + 1n), { status: 200 });
+      }
+      if (url.includes("/sync") && syncResponse) return syncResponse(url);
+      if (url.includes("/answer") && answerResponse) return answerResponse(url);
+      return realFetch(input, init);
+    };
+  };
+  const attempt = async () => {
+    try {
+      await session.getBalance(target);
+      return null;
+    } catch (e) {
+      return e;
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  };
+  const isCapError = (e) => e instanceof PirError && !(e instanceof TimeoutError) && /cap/.test(e.message);
+
+  // Bodies over the cap, with no Content-Length (a running count must catch
+  // it) and with a declared one (refused before a byte is read).
+  const savedLimit = session.bodyLimits.sync;
+  session.bodyLimits.sync = 4096;
+  {
+    const head0 = session.pendingHead;
+    let chunksRead = 0;
+    stub(
+      () =>
+        new Response(
+          new ReadableStream({
+            pull(c) {
+              chunksRead += 1;
+              if (chunksRead > 1000) c.close();
+              else c.enqueue(new Uint8Array(1024));
+            },
+          }),
+          { status: 200 },
+        ),
+    );
+    const e = await attempt();
+    check("an oversize /sync body (no Content-Length) is a PirError, not an OOM", isCapError(e), `${e?.constructor?.name}: ${e?.message}`);
+    check("...and the stream was cut at the cap, not drained", chunksRead < 100, `${chunksRead} chunks pulled`);
+    check("...and the pending head did not move", session.pendingHead === head0);
+
+    let touched = false;
+    stub(() => {
+      const body = new ReadableStream({});
+      const r = new Response(body, { status: 200, headers: { "content-length": String(10 * 1024 ** 3) } });
+      touched = () => body.locked;
+      return r;
+    });
+    const e2 = await attempt();
+    check("a /sync declaring 10 GiB is refused on its Content-Length", isCapError(e2), `${e2?.constructor?.name}: ${e2?.message}`);
+    check("...without a reader ever reading it", typeof touched === "function" && touched() === false);
+  }
+  session.bodyLimits.sync = savedLimit;
+
+  // The real cap is the derived one, not the test's.
+  check("the production /sync cap is the derived 78.7 MB, far below the former 1 GiB", MAX_SYNC_BODY_BYTES === 78_647_296);
+
+  // /answer: capped at the module's own exact response length.
+  {
+    const cap = Number(session.exports.risepir_answer_len());
+    check("the module reports an exact /answer length for this geometry", cap > 13 && cap < 64 * 1024 * 1024, `${cap}`);
+    stub(null, () => new Response(new Uint8Array(cap + 1), { status: 200 }));
+    const e = await attempt();
+    check("an /answer one byte over its derived length is a PirError", isCapError(e), `${e?.constructor?.name}: ${e?.message}`);
+
+    stub(null, () => new Response(new ReadableStream({}), { status: 200, headers: { "content-length": String(8 * 1024 ** 3) } }));
+    const e2 = await attempt();
+    check("an /answer declaring 8 GiB is refused on its Content-Length", isCapError(e2), `${e2?.constructor?.name}: ${e2?.message}`);
+  }
+
+  // D1: a delta for a block other than the one asked for.
+  for (const [name, block] of [["a different block", session.pendingHead + 5n], ["u64::MAX", 2n ** 64n - 1n]]) {
+    const head0 = session.pendingHead;
+    stub(() => new Response(deltaBody(block, []), { status: 200 }));
+    const e = await attempt();
+    check(
+      `a /sync delta for ${name} is refused and the head does not move`,
+      e instanceof PirError && /requested/.test(e.message) && session.pendingHead === head0,
+      `${e?.constructor?.name}: ${e?.message}; head ${head0} -> ${session.pendingHead}`,
+    );
+  }
+
+  // D2/D3: a delta for the right block whose row or offset is outside the
+  // geometry. An error through the wasm path (no trap), nothing applied.
+  {
+    const cells0 = session.deltaCells;
+    const head0 = session.pendingHead;
+    const rowOut = (to) => deltaBody(to, [[0xffff_ffff, [[0, 2]]]]); // row 2^32-1
+    const offOut = (to) => deltaBody(to, [[0, [[0xffff, 2]]]]); // offset 65535
+    for (const [name, make] of [["row", rowOut], ["offset", offOut]]) {
+      stub((url) => new Response(make(BigInt(/to=(\d+)/.exec(url)[1])), { status: 200 }));
+      const e = await attempt();
+      check(
+        `an out-of-range delta ${name} is a PirError (no trap), and nothing is applied`,
+        e instanceof PirError && /outside/.test(e.message) && session.pendingHead === head0 && session.deltaCells === cells0,
+        `${e?.constructor?.name}: ${e?.message}`,
+      );
+    }
+  }
+
+  // After all of that the session still answers.
+  const again = await session.getBalance(target);
+  check(
+    "the same session still answers a real lookup after every rejected response",
+    again.status === result.status && again.balanceWei === result.balanceWei,
+    `status ${again.status}/${String(again.balanceWei)} vs ${result.status}/${String(result.balanceWei)}`,
+  );
 }
 
 console.log(

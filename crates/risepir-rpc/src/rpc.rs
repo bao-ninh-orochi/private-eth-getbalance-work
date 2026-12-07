@@ -120,6 +120,14 @@ impl From<RpcError> for JsonRpcError {
                 -32000,
                 "value decode failed (checksum mismatch); refusing to return a possibly-corrupted balance",
             ),
+            // ADR-0064: the response failed the noise-margin self-check —
+            // corrupted, tampered, or decoded against a wrong hint. Never a
+            // result: before the check this read as a silent `0x0`.
+            RpcError::IntegrityFailed => Self::new(
+                -32000,
+                "response failed the integrity self-check (possible corruption or tampering); \
+                 refusing to answer. If this persists, restart the client to fetch a fresh hint.",
+            ),
             RpcError::Stalled => Self::new(
                 -32000,
                 "client fell out of the server's retained delta window; an automatic re-bootstrap \

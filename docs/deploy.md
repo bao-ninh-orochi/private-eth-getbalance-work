@@ -449,6 +449,17 @@ actually applied aborts the restart rather than serve a state that cannot be
 trusted, and the error names `--no-journal-restore` as the way to start from
 the base save alone instead (ADR-0037).
 
+**Do not lower the LWE dimension (ADR-0062).** `--lwe-dim` (default 1275) and the
+error width are the privacy parameters of every query, and every client — the
+Rust front end and the browser — now refuses a `/setup` bundle whose LWE
+dimension is below **1275** or whose `sigma` is below **6.4**, or whose geometry
+is not the one derived from its own cuckoo parameters, with a policy error
+rather than a degraded service. A server run with `--lwe-dim` below 1275 is
+therefore refused by every client; raising it (up to 4096, within the
+2 GiB hint-plus-`A` footprint ceiling) is accepted. The floor lives in the
+client code (`risepir-http`'s `ClientPolicy`), not in a setting, so lowering it is
+a code change and an ADR, never an operator flag.
+
 ### 2.3 Hardware / cost
 
 **These numbers were revised upward on 2026-07-26**, when the gate query was

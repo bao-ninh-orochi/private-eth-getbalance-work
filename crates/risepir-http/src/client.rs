@@ -34,7 +34,7 @@ use risepir_proto::{codec, AddressHash, BlockDelta, QUARANTINE_CAP};
 use risepir_server::SetupBundle;
 
 use crate::measure::{NetCall, NetSink, NetStats};
-use crate::wire::{self, WireError};
+use crate::wire::{self, ClientPolicy, WireError};
 
 // ─── transport guardrails ────────────────────────────────────────────────
 //
@@ -62,18 +62,22 @@ const READ_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `/head` (8 bytes) and `/mode` (1 byte).
 const MAX_TINY_BODY_BYTES: usize = 64;
-/// `/answer`: a response bundle is `arity × reshape_row_width × 4` bytes
-/// plus framing — well under a MB at every measured geometry.
-const MAX_ANSWER_BODY_BYTES: usize = 64 << 20; // 64 MiB
-/// `/sync`: a coalesced delta over the server's whole retention window is
-/// a few MB at mainnet change rates (deltas telescope, ADR-0005).
-const MAX_SYNC_BODY_BYTES: usize = 1 << 30; // 1 GiB
-/// `/setup`: the one legitimately huge response — the full per-segment
-/// hint set computes to 553.82 MB at the complete mainnet set's deployed
-/// `(arity 2, bucket_size 4)` geometry (ADR-0034; was 830.73 MB at the
-/// `(arity 3, bucket_size 4)` geometry measured 2026-07-26, `docs/numbers.md`
-/// §4c), so the cap only excludes the absurd.
-const MAX_SETUP_BODY_BYTES: usize = 8 << 30; // 8 GiB
+// `/answer`: a response bundle has an exact, computable length once the
+// bundle's geometry is known (`wire::response_bundle_len`), so its cap is that
+// length, per call, not a constant.
+/// `/sync`: [`risepir_proto::MAX_SYNC_BODY_BYTES`], derived from the pending
+/// delta's own cell cap (`risepir_proto::MAX_PENDING_DELTA_CELLS`, ADR-0062):
+/// a body that could not decode to a delta the client would accept is never
+/// buffered. Replaces the former 1 GiB (about 13x too generous).
+const MAX_SYNC_BODY_BYTES: usize = risepir_proto::MAX_SYNC_BODY_BYTES;
+// `/setup`: the one legitimately huge response — the full per-segment hint
+// set computes to 553.82 MB at the complete mainnet set's deployed
+// `(arity 2, bucket_size 4)` geometry (ADR-0034; was 830.73 MB at the
+// `(arity 3, bucket_size 4)` geometry measured 2026-07-26, `docs/numbers.md`
+// §4c). Its cap is the client policy's own resource ceiling (the hints are at
+// most the whole hint-plus-`A` footprint the policy allows, ADR-0062), not a
+// separate constant: `setup_body_cap` below, so the stream is cut at the
+// largest body the policy could ever accept.
 /// `/recent`: `count:u32-le ‖ count × 20 bytes`, capped server-side at
 /// `node::RECENT_CAPACITY` (128) — a few KiB even with generous slack.
 const MAX_RECENT_BODY_BYTES: usize = 1 << 16; // 64 KiB
@@ -95,6 +99,11 @@ const HDR_ANSWER_COMPUTE_NS: &str = "x-risepir-answer-compute-ns";
 /// in the whole `/answer` handler (lock acquisition, wire decode, the
 /// answer, wire encode). Same optionality as [`HDR_ANSWER_COMPUTE_NS`].
 const HDR_ANSWER_HANDLER_NS: &str = "x-risepir-answer-handler-ns";
+
+/// `/setup` body cap for `policy`, as a `usize` (saturating on a 32-bit host).
+fn setup_body_cap(policy: &ClientPolicy) -> usize {
+    usize::try_from(policy.max_setup_body_bytes()).unwrap_or(usize::MAX)
+}
 
 /// Errors from every [`PirHttpClient`] call.
 ///
@@ -214,6 +223,10 @@ pub struct PirHttpClient {
     /// The server's quarantine list as of the last response that carried
     /// `x-risepir-quarantine` (ADR-0056). See [`Self::is_quarantined`].
     quarantine: Mutex<QuarantineCache>,
+    /// What this client accepts in a `/setup` bundle (ADR-0062). Always
+    /// [`ClientPolicy::deployed`] unless a test deliberately widens it with
+    /// [`Self::with_policy`].
+    policy: ClientPolicy,
 }
 
 /// The cached quarantine list and the count it corresponds to.
@@ -273,6 +286,7 @@ impl PirHttpClient {
             http,
             sink: None,
             quarantine: Mutex::new(QuarantineCache::default()),
+            policy: ClientPolicy::deployed(),
         }
     }
 
@@ -383,6 +397,22 @@ impl PirHttpClient {
         self
     }
 
+    /// Replace the [`ClientPolicy`] applied to `/setup` (default:
+    /// [`ClientPolicy::deployed`]).
+    ///
+    /// **For tests only.** No binary calls this and nothing — no flag, feature
+    /// or environment variable — reaches it: weakening what a production
+    /// client accepts means editing code and amending ADR-0062. It exists
+    /// because a few tests must cross the client with a deliberately
+    /// non-deployed geometry (8-bit fingerprints, so that an identity alias is
+    /// found by a few thousand hashes instead of the 2^44.5 the deployed 32+32
+    /// bits cost — ADR-0056), which the deployed policy rightly refuses.
+    #[must_use]
+    pub fn with_policy(mut self, policy: ClientPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
     /// The base URL this client talks to, with any trailing slash
     /// already stripped.
     pub fn base(&self) -> &str {
@@ -482,8 +512,10 @@ impl PirHttpClient {
     /// # Errors
     ///
     /// [`ClientError::Network`] / [`ClientError::Status`] (any status
-    /// other than `200`) / [`ClientError::Wire`] (a malformed body — see
-    /// [`wire::decode_setup`]).
+    /// other than `200`) / [`ClientError::Wire`] (a malformed body, or one
+    /// the client policy refuses — a weak LWE parameter set or a geometry
+    /// inconsistent with the cuckoo parameters; see
+    /// [`wire::decode_setup_checked`] and ADR-0062).
     pub async fn setup(&self) -> Result<SetupBundle<SimplePirBackend>, ClientError> {
         Ok(self.setup_with_mode().await?.0)
     }
@@ -514,7 +546,7 @@ impl PirHttpClient {
                 NetCall::Setup,
                 self.http.get(format!("{}/setup", self.base)),
                 0,
-                MAX_SETUP_BODY_BYTES,
+                setup_body_cap(&self.policy),
                 false,
             )
             .await?;
@@ -534,7 +566,9 @@ impl PirHttpClient {
         };
         self.observe_quarantine(&m.headers).await?;
         let bytes = m.body.unwrap_or_default();
-        let bundle = self.timed_decode(NetCall::Setup, || wire::decode_setup(&bytes))?;
+        let bundle = self.timed_decode(NetCall::Setup, || {
+            wire::decode_setup_checked(&bytes, &self.policy)
+        })?;
         Ok((bundle, mode))
     }
 
@@ -678,6 +712,15 @@ impl PirHttpClient {
         let delta = self.timed_decode(NetCall::Sync, || {
             codec::decode_block_delta(&bytes, plaintext_bits, arity)
         })?;
+        // The delta must be the one asked for. A different block would be
+        // ingested as the new head (or, if huge, brick the session), so it is
+        // rejected here, never clamped (ADR-0062, D1).
+        if delta.block != to {
+            return Err(ClientError::Wire(format!(
+                "/sync (from {from}) returned a delta for block {}, but block {to} was requested",
+                delta.block
+            )));
+        }
         Ok(Some(delta))
     }
 
@@ -712,6 +755,7 @@ impl PirHttpClient {
     ) -> Result<(Vec<SimpleResponse>, u64), ClientError> {
         let body = wire::encode_query_bundle(queries);
         let request_bytes = body.len() as u64;
+        let answer_cap = wire::response_bundle_len(reshape_row_width_per_seg);
         let m = self
             .send_measured(
                 NetCall::Answer,
@@ -719,7 +763,7 @@ impl PirHttpClient {
                     .post(format!("{}/answer?epoch={epoch}", self.base))
                     .body(body),
                 request_bytes,
-                MAX_ANSWER_BODY_BYTES,
+                answer_cap,
                 false,
             )
             .await?;

@@ -129,9 +129,10 @@
 //! A failed `/head`, a `409` from `/sync`, or a provider timeout is
 //! recorded and the run continues — a measurement campaign that aborts
 //! on the first blip measures nothing. The one exception is a **decode
-//! failure of a PIR answer** ([`RpcError::DecodeFailed`], or any
-//! [`RpcError::Client`] rewind rejection): that is a real defect, not a
-//! blip, and the run stops loudly rather than averaging over it.
+//! failure of a PIR answer** ([`RpcError::DecodeFailed`],
+//! [`RpcError::IntegrityFailed`], or any [`RpcError::Client`] rewind
+//! rejection): that is a real defect, not a blip, and the run stops loudly
+//! rather than averaging over it.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -785,6 +786,7 @@ const fn rpc_error_class(e: &RpcError) -> &'static str {
         RpcError::Pir(_) => "Pir",
         RpcError::Client(_) => "Client",
         RpcError::DecodeFailed => "DecodeFailed",
+        RpcError::IntegrityFailed => "IntegrityFailed",
         RpcError::NotInTrackedSet => "NotInTrackedSet",
         RpcError::Stalled => "Stalled",
         RpcError::Quarantined => "Quarantined",
@@ -808,7 +810,10 @@ const fn feed_error_class(e: &FeedError) -> &'static str {
 /// cannot decode — the one failure a measurement run must not continue
 /// through.
 const fn is_pir_decode_failure(e: &RpcError) -> bool {
-    matches!(e, RpcError::DecodeFailed | RpcError::Client(_))
+    matches!(
+        e,
+        RpcError::DecodeFailed | RpcError::IntegrityFailed | RpcError::Client(_)
+    )
 }
 
 // ─── address selection ──────────────────────────────────────────────────
@@ -2043,6 +2048,7 @@ ingest_us,cells_in_block,delta_cells_total,fetch_wire_us,blocks_in_fetch";
         // sets — no formatted message, no server body, ever.
         for e in [
             RpcError::DecodeFailed,
+            RpcError::IntegrityFailed,
             RpcError::NotInTrackedSet,
             RpcError::Stalled,
             RpcError::Quarantined,

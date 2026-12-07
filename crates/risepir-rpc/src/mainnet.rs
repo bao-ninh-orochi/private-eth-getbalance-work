@@ -3659,6 +3659,17 @@ mod tests {
     //! `cargo test`.
     use super::*;
 
+    /// The client policy checks a setup bundle's `value_bits` against its own
+    /// codec (ADR-0062). The deployed server codec must be that same codec,
+    /// or every honest bundle would be refused.
+    #[test]
+    fn value_codec_is_the_client_policys_codec() {
+        assert_eq!(
+            value_codec(),
+            risepir_http::wire::ClientPolicy::deployed().value_codec
+        );
+    }
+
     // ── classify_checkpoint ──────────────────────────────────────────────
 
     /// The failure mode this whole change exists to catch: every attempted

@@ -59,10 +59,17 @@ timeout and a small concurrency cap on `/setup` bound the trivial cases;
 production-grade rate limiting, per-IP quotas, and a CDN for `/setup` (it is
 immutable per epoch pin) are documented follow-ups, not present.
 
-The same discipline runs in the *other* direction: the client transport
-(`risepir-http/src/client.rs`) caps every response body per endpoint before
-buffering and bounds connect/stall time, so a hostile or wedged **server**
-cannot OOM or hang a front end. The state-file loader applies it to disk
+The same discipline runs in the *other* direction: the Rust client transport
+(`risepir-http/src/client.rs`) and the browser client (`web/pir.js`) cap every
+response body per endpoint before buffering (a declared `Content-Length` over
+the cap is refused unread, and a running byte count cuts the stream) and bound
+connect/stall time, so a hostile or wedged **server** cannot OOM or hang a
+front end, through `/setup` or through `/sync`/`/answer` (the setup bundle's
+own dimensions are checked against the client policy before any is used to
+size an allocation, a delta is checked against the geometry and a cell cap
+before any of it is applied, and the caps are derived, not guessed; limits in
+ADR-0062). The
+state-file loader applies it to disk
 input too (`setup_len` bounded by the file's own size before allocation,
 `RPST2` whole-file checksum) — "validate every length before allocating"
 holds on every input path, not just the listener.
@@ -71,7 +78,8 @@ holds on every input path, not just the listener.
 
 ### 4.1 Honest-but-curious (assumed)
 
-**Guaranteed:** the operator does not learn which account a query targets.
+**Guaranteed, against an operator that runs the protocol as written:** the
+operator does not learn which account a query targets.
 The query is an LWE encryption of a unit selector; distinguishing targets
 reduces to decision-LWE at the deployed parameters. This holds
 per-query with no bound on query count, and the single-server setting means
@@ -83,6 +91,10 @@ names the blocks the client lacks, dating its bootstrap). None of this names
 the account, but see §5 for what correlation can do with it.
 
 ### 4.2 Malicious (NOT defended — the honest gap)
+
+Two things a dishonest operator can do are documented: serve a wrong balance
+(below), and probe which account is queried by corrupting parts of a response
+and watching for a reaction (§4.3). Neither is defended.
 
 **A dishonest operator can serve a wrong balance that passes every client
 check.** The client's `key_tag` and checksum (ADR-0009) are recomputed over
@@ -103,13 +115,51 @@ serving different histories to different clients), full verifiable PIR
 (VeriSimplePIR-style — a research effort, and none of the weaker rungs stop
 *targeted* lying to one user; anything describing them must say so).
 
+**An active operator choosing weak LWE parameters is closed (ADR-0062).**
+The privacy of a query rests on two numbers the server supplies in `/setup`: the
+LWE dimension `n` and the error width `sigma`. With a near-zero `sigma` or a
+small `n` the operator (or an on-path party) can solve for the client's secret
+and read which account was queried, while every balance still decodes correctly
+and nothing looks wrong. Every client now refuses a bundle below a compile-time
+**floor** (`n >= 1275`, `sigma >= 6.4`, the deployed parameter set, and
+ceilings `n <= 4096`, `sigma <= 64`), checks every segment, and recomputes the
+geometry from the cuckoo parameters instead of trusting the server's copy, all
+before any hint is read. The floor is code, not configuration: there is no flag
+or setting that weakens it, so a downgrade needs a client release and an ADR.
+`epoch` deliberately does **not** cover the parameters: it identifies a hint
+lineage for `/sync` and `/answer`, and widening it would invalidate every cached
+bundle for no gain over the floor. Two limits: the floor equals the deployed
+parameters and its bit-security has not been re-estimated in this change (an
+operator/author follow-up, ADR-0062), and `q = 2^32` is fixed in the pinned
+primitive, not carried on the wire, so it is not a runtime check.
+
 **Without TLS this assumption silently widens.** Plain HTTP means anyone
 on-path can *be* the operator (swap `/setup`, serve their own answers).
-An active MITM tampering with individual response bytes is caught by the
-checksum with overwhelming probability (it cannot steer LWE-decoded cells
-without the client's secret), but wholesale session replacement is
-indistinguishable from a different operator. TLS is therefore a hard
-prerequisite for any deployment where "the operator" is meant to name a
+An active MITM tampering with a response falls into one of three classes
+(ADR-0064), only the first of which the client can detect:
+
+1. *Unstructured corruption* (bit flips, garbling, a wrong or poisoned hint, a
+   wrong-lineage response) leaves a rounding residual that is uniform instead
+   of small LWE noise. The client's noise-margin self-check turns it into an
+   error (`NoiseMarginExceeded`, JSON-RPC `-32000`): a corrupted queried row of
+   88 cells slips through with probability `2^-88`, a single cell with 1/2.
+   (The checksum alone did not do this: in complete mode a corrupted
+   fingerprint or `key_tag` cell makes the scan miss, which reads as `0x0`.)
+2. *Structured shifts*, by an exact multiple of the plaintext scale, add no noise
+   and are indistinguishable from a database with different contents. The
+   layout is public, so an on-path party or the operator can add one on the
+   fingerprint cell of every slot with no knowledge of the queried row and
+   force a present account to read as absent: `0x0` in complete mode,
+   probability 1. Forging a different non-zero balance additionally has to pass
+   the 16-bit checksum (about `2^-16` per attempt). **Undefended** against the
+   operator by design (above), and against an on-path attacker until TLS (below).
+   The web UI therefore says a complete-mode zero is *reported* absent and
+   unauthenticated. The checksum is not widened or keyed (ADR-0064): that only
+   helps against the on-path forger of a non-zero balance, which TLS closes.
+3. *Wholesale session replacement* is indistinguishable from a different
+   operator.
+
+TLS is therefore a hard prerequisite for any deployment where "the operator" is meant to name a
 specific party — until then, trust extends to the network path.
 
 **As of 2026-07-26 the public deployment has TLS** (Caddy + Let's Encrypt in
@@ -215,6 +265,55 @@ project that documents its trust this carefully should not have to be told
 about its own beacon by an auditor.
 
 None of this reaches `demo.`, which is unproxied end to end.
+
+### 4.3 Active malicious operator and privacy (NOT defended)
+
+**Privacy holds against an honest-but-curious operator only (§4.1).** LWE hides
+the query from a server that answers it as written. It does not hide the query
+from a server that answers it *wrongly on purpose and watches what happens
+next*. This is the selective-failure (reaction) attack that authenticated PIR
+exists to prevent.
+
+**The attack.** The operator corrupts a chosen region of the response (a set of
+rows or cells) and observes anything that reveals whether the client accepted
+the answer: a retry of the same address, a follow-up request that exists only
+on one outcome, a different timing, or a consumer that re-queries after an
+error. If the queried row lies in the corrupted region the answer fails the
+client's checks (the checksum and `key_tag` of ADR-0009, the noise margin of
+ADR-0064); if it lies outside, the answer is accepted. One lookup therefore leaks one bit
+about the queried bucket, and repeating the lookup with different regions
+narrows it. The server needs no break of LWE and learns nothing from the
+query ciphertext itself.
+
+**What the code now does about it (ADR-0063).**
+- The browser client sends the same requests after `POST /answer` whatever the
+  outcome (found, zero, untracked, quarantined, decode failure, or any thrown
+  error): none, until the 12 s liveness timer fires. Before this, a lookup that
+  completed ended with an immediate `GET /head` and a failed one did not, so a
+  server watching one client could read acceptance from request timing. A
+  lookup never retries itself, and integrity-error copy does not tell the user
+  to retry. "Retry the lookup" is shown only for a timeout, which the server
+  could cause at will whatever row was queried, so it carries no information
+  about the row.
+- The native client (`risepir-rpc`) already issues no request that depends on
+  the decode outcome. Its only branch on the wire, re-bootstrapping after a
+  `Stalled` or `409`, is triggered by the server's own response.
+
+**What it cannot do.** The client cannot remove reactions that happen outside
+it. A person who presses the button again after an error, or a wallet or script
+that retries `eth_getBalance` when the JSON-RPC call returns an error (several
+common libraries do) but not when it returns a result, re-queries the same
+address in one outcome and not the other, and the operator sees that as a
+second query. A short negative cache in `PrivateEth` that absorbs such retries
+was considered and not built (ADR-0063); a deployment whose users or
+consumers retry on error should treat this attack as open.
+
+**The fix is cryptographic.** An answer the client can verify before it reacts
+(authenticated or verifiable PIR, the last rung in §4.2) turns a corrupted
+region into a rejection the server could have produced for any queried row, so
+accept versus reject carries no information about the row. The weaker rungs
+(a signed digest, public anchoring) do not help here: they make tampering
+attributable or consistent across clients, not blind to the queried row.
 
 ## 5. Adversary: a network / traffic observer
 
@@ -463,6 +562,7 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | risk | status |
 |---|---|
 | Operator forges a balance | **undefended** (§4.2) — trust assumption, stated |
+| Active operator narrows the queried account by corrupting chosen response regions and watching for a reaction | **undefended** (§4.3, ADR-0063) — the browser sends no outcome-dependent request after `/answer`; user and JSON-RPC consumer retries are outside the client's control; real fix is verifiable PIR |
 | On-path attacker replaces the session | closed for the public deployment by TLS (§4.2); still open for any plaintext-HTTP or SSH-tunnel-less use |
 | DNS/CA holder serves a modified client under the deployment's name | **undefended, narrowed** (§4.2) — inherent: DNS control implies certificate control. Since 2026-08-17 the chain is a registered domain on a 2FA'd, transfer-locked registrar account rather than a free subdomain and its bearer token, with DNSSEC on the zone and CAA narrowing the issuer set from ~50 CAs to five (not one — the DNS provider injects records for its own CAs; §4.2). The `demo.` record stays **unproxied** so no TLS-terminating CDN rejoins the chain |
 | Apex-page host (`risepir.org`, Cloudflare Pages) sends a reader to the wrong demo, or shows false screenshots | **undefended** (§4.2, ADR-0043) — but it delivers no client and holds no key, and a wrong destination is visible in the address bar where a tampered wasm client is visible to nobody. Adds no party: Cloudflare is already this zone's registrar and DNS, so the same account could already repoint `demo.` |
@@ -474,11 +574,13 @@ the address and undoes the system. It is an operator audit tool, full stop.
 | The reference is behind, or its block fetches fail | the cross-check is dark for that checkpoint — logged, `degraded=reference_behind` / `crosscheck_dark` on `/healthz`, never a halt (§6, ADR-0060) |
 | Feed + reconcile providers collude | undetected (§6) |
 | Volumetric DoS | partially mitigated (§3) |
-| Hostile server OOMs/hangs a client | bounded: per-endpoint body caps + stall timeouts (§3) |
+| Hostile server OOMs/hangs/panics a client | **Closed for `/setup`, `/sync` and `/answer`, on the Rust and browser clients** (ADR-0062). `/setup`: body capped at the policy's resource ceiling (2 GiB + 4 KiB) and every dimension checked against the geometry derived from the cuckoo parameters. `/sync`: the delta's block must equal the requested `to`; every row must be `< segment_size` and every offset `< row_width` (an offset at the row width used to rewind a neighbouring bucket's column silently); the pending delta holds at most 9,830,400 cells, beyond which the host re-bootstraps; the whole delta is validated first, so a rejected one changes nothing; the body is capped at 78.7 MB. `/answer`: capped at its exact derived length. `/head`, `/mode`, `/recent`, `/quarantine`: 64 B, 64 B, 64 KiB, `4 + 32 * 1024` B. In the browser a cap hit is a `PirError`, never an out-of-memory crash. **Not closed:** a server can still make a client re-bootstrap (a 409, or a delta that would pass the cap) and can still stall or refuse, which is availability, not safety |
 | Disk corruption of the state file silently loads | detected at load: `RPST2` whole-file checksum |
 | Cuckoo false positive answers garbage for an absent account | ~2⁻⁶⁰ (ADR-0009), bounded by conformance sampling |
 | Adversary grinds colliding account keys to stop following (#54) | the cheap `Shadowed` pair (~2^28.5) is harmless (ADR-0055); an identity-collision pair (~2^44.5) or `TableFull` (≥2^49) is quarantined and following continues (ADR-0056, §7); past 1024 keys following stops (`QuarantineFull`, fail-closed, loud) |
 | Two attacker-chosen alias keys split across blocks read each other's balance | **undefended, narrowed** (§7, ADR-0056) — detecting it needs a map of every key; only the two colliding attacker keys are affected; a victim collision is 2^89 |
 | An old client ignores `x-risepir-quarantine` | unsafe only for a quarantined (attacker-created) key — ship the new wasm promptly (§7) |
-| LWE noise corrupts an SCF fingerprint cell → silent `0x0` | inherent to the filter layer, documented (ADR-0009 residual) |
+| LWE noise, a corrupted response, or a wrong hint corrupts an SCF fingerprint cell → silent `0x0` | **detected unless the shift is a multiple of Δ** (§4.2, ADR-0064): the noise-margin self-check makes it an error; the aligned case is the row below |
+| A structured response shift (a multiple of Δ on the fingerprint cells) forces `0x0` in complete mode | **undefended** (§4.2, ADR-0064) — adds no noise, so it cannot be told from an absent key without verifiable PIR; needs no knowledge of the queried row; forging a non-zero balance also needs the 16-bit checksum (`2^-16` per attempt). The operator can always do it; an on-path attacker only without TLS. The UI says the zero is server-reported and unauthenticated |
+| A corrupted, spliced or planted hint persists in the browser's IndexedDB cache across reloads, or a `206` resume splices foreign bytes | **Closed for accidental corruption and for a persisted bad entry, not for a hostile server** (ADR-0065, #81): every cached chunk is SHA-256-checked before use (`schema: 2`), a failed check, a rejected `risepir_init`, an epoch mismatch or a `206` that does not match `Content-Range`/`ETag` evicts the entry and re-downloads, and a lookup that fails the noise-margin self-check (ADR-0064) evicts a cached or resumed hint. The digests are stored beside the chunks, so they do not authenticate the hint: a poisoned hint that someone with write access to the browser's storage (an extension, DevTools) or the server at download time makes self-consistent is stopped only by the margin gate, up to the Δ-aligned residual above. A server-published digest (Tier 2) would add protection against a persisted entry after the server turns honest, not against a hostile server or an on-path attacker without TLS; it is deferred |
 | Side channels in client decode | best-effort branchless scan upstream; a constant-time audit is out of scope (upstream SECURITY.md) |

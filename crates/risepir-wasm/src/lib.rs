@@ -40,10 +40,15 @@
 //!
 //! risepir_set_mode(len)       ingest GET /mode's body (exactly one byte)
 //! risepir_init(len)           ingest GET /setup's body; builds the client
-//! risepir_ingest(len)         ingest a GET /sync body   -> new pending head
+//! risepir_ingest_to(len, to)  ingest a GET /sync body fetched with `to=`;
+//!                             the delta's block must equal `to` -> new head
+//! risepir_ingest(len)         the same without the `to` check (legacy hosts)
+//! risepir_answer_len()        exact length of a valid /answer body; cap reads at it
 //! risepir_query(len)          20-byte address in        -> OUT = /answer body
 //! risepir_answer(len)         POST /answer's body in    -> block answered at
 //! risepir_finish()            -> status; OUT = 16-byte LE u128 balance
+//! risepir_cancel()            abandon the in-flight query (call on ANY
+//!                             failure between query and finish)
 //!
 //! risepir_quarantine_set(len)       ingest GET /quarantine's body   -> keys held
 //! risepir_quarantine_count()        keys held

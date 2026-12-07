@@ -5,7 +5,8 @@
 //!
 //! # Privacy stance — stated precisely, because one call is an exception
 //!
-//! **The PIR server never learns the address.** The probe drives the
+//! **The PIR server is never sent the address** (and an honest-but-curious one
+//! does not learn it; threat model §4.3). The probe drives the
 //! *same* [`PrivateEth::get_balance`] path as [`crate::front`], so what
 //! crosses the network to `--pir-url` is precisely the LWE query bundle
 //! the privacy claim covers, and nothing else.

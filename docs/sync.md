@@ -71,13 +71,19 @@ against `rpc`, drop in `exex` if a node exists.
 
 ## Never returning a wrong answer
 
-- **Continuous reconciliation.** Every K blocks, sample R tracked accounts and assert
-  `store[addr] == eth_getBalance(addr, our_head)` against the reference RPC. Any
-  mismatch (confirmed by one re-check) ⇒ the feed drifted ⇒ stop serving
-  (`503`, ADR-0054), re-bootstrap. Hard-refresh the ~32k
+- **Continuous reconciliation (a probabilistic audit, not a proof).** On average every
+  K blocks (a per-block random trial, so the feed cannot predict which blocks are
+  checked, ADR-0059), sample R of that block's touched accounts, assert
+  `store[addr] == eth_getBalance(addr, our_head)` against the reference RPC, and
+  cross-check the block itself (hash, transactions, withdrawals, senders) against the
+  reference (ADR-0060). Any mismatch (confirmed by one re-check) ⇒ the feed drifted ⇒
+  stop serving (`503`, ADR-0054), re-bootstrap. A systematic error is likely to be
+  found; one targeted lie on a single account usually is not (threat model §6). Hard-refresh the ~32k
   withdrawal addresses on a slow cadence (they are most exposed to accumulated error).
-- **Stall handling.** RPC hiccup or chain stall ⇒ keep serving the last good block,
-  **labelled with its number**, report stalled, never guess a newer state.
+- **Stall handling.** RPC hiccup or chain stall ⇒ keep serving the last applied block,
+  **labelled with its number**, report stalled, never guess a newer state. (This is a
+  stall, not an integrity stop: after a reconcile mismatch the server stops answering,
+  above.)
 - **Catch-up after downtime.** On restart, replay `last_applied+1 .. finalized` in
   order — each block is one epoch. Clients past the delta-ring window (300 blocks ≈
   1 hr) are told to resync from a fresh setup bundle, never served a wrong answer.

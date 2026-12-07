@@ -4299,7 +4299,7 @@ from either side.
 
 **Status:** implemented for #57.
 
-### ADR-0053 — A supervised follow loop and a tri-state /healthz **[NEW]** **[AMENDED IN PART by ADR-0054 — an integrity stop no longer leaves the service answering: the data routes return `503`, saves stop, and a persisted marker refuses a restart on the suspect state; the follow-loop funnel, `StopKind`, the heartbeat and the tri-state `/healthz` are unchanged]**
+### ADR-0053 — A supervised follow loop and a tri-state /healthz **[NEW]** **[AMENDED IN PART by ADR-0072 — "the external probe and alerting are operator steps" no longer means the repo ships nothing: a probe script, a timer and an `OnFailure=` hook are in `ops/`, and the operator supplies only the alert command; the verdict itself is unchanged]** **[AMENDED IN PART by ADR-0054 — an integrity stop no longer leaves the service answering: the data routes return `503`, saves stop, and a persisted marker refuses a restart on the suspect state; the follow-loop funnel, `StopKind`, the heartbeat and the tri-state `/healthz` are unchanged]**
 
 **Context:** issue #70. `GET /healthz` returned `200` whatever the follow loop was doing. The loop itself was a detached `tokio::spawn` whose `JoinHandle` was dropped, and five `return` sites ended it silently (a prefetch block-number mismatch, two verified reads, a failed `apply_block`, a reconcile halt). Only the last one set any flag. A panic ended following with nothing recorded at all. The live log also held 295 `CRITICAL` lines, nearly all the benign reconcile dark/deferred streak of a catch-up, so a real `CRITICAL` was easy to miss.
 
@@ -4863,3 +4863,92 @@ So the lookup does the same single matvec as before and the gate costs about 40 
 **Operator.** None required to deploy (no key configured means no change). To turn it on: generate the key, `state-sign` once with the server stopped, add `--state-key-file` (or `LoadCredential=`), start. Take `.bin`, `.mac`, `.journal` and `.quarantine` together when copying, and run `state-verify` on the destination.
 
 **Status:** implemented for #78 part C.
+
+### ADR-0070 — Builds are --locked; only merged, signature-checked commits of main are deployed **[NEW]**
+
+**Context:** issue #65. The first public deployment was built from an unmerged personal-fork branch, so nothing reviewed or CI-gated stood between a commit and the origin; no build used `--locked`, so a re-resolve could pull code the lockfile did not pin; and the cryptographic core (IKPIR) is a git dependency in one personal account, pinned by tag.
+
+**Chosen.**
+1. **`--locked` on every CI and deploy build.** Every `cargo build`, `run`, `test`, `clippy`, `doc` and `check` in `.github/workflows/` and in the build recipes of the docs carries `--locked`, so a stale or incomplete `Cargo.lock` is an error, not a silent re-resolve, and the dependency graph that was tested is the one that ships. `cargo fuzz run` has no such flag, so the nightly job first runs `cargo +nightly metadata --locked --manifest-path fuzz/Cargo.toml`, and PR CI already runs `cargo check --locked` on the fuzz workspace (#78). The developers' own gate commands in `CLAUDE.md` and `CONTRIBUTING.md` carry it too; a developer deliberately changing a dependency drops it for that one command. The inner `cargo build` that `xtask web` spawns is left alone: the outer `cargo run --locked -p xtask` has already checked the one workspace lock it shares.
+2. **Deploy only merged commits of `main`, verified on the host.** `docs/deploy.md` §3.8 replaces `git pull` with a detached checkout of a chosen commit, `git merge-base --is-ancestor HEAD origin/main`, `git verify-commit HEAD`, then `--locked` builds, and records the deployed SHA and the `sha256` of `Cargo.lock`, the server binary and `web/client.wasm` in the deploy notes; the served `/client.wasm` is checkable against that hash. The rule is stated as: never deploy a feature or fork branch.
+3. **IKPIR custody is an operator item, not a repo change.** A tag ruleset on `bao-ninh-orochi/IKPIR` (exact `gh api` command in §3.8, not run from here), with the single-account risk written down. `Cargo.lock` pins the commit and `deny.toml` `[sources]` already refuses any other git source.
+
+**Rejected.**
+- **`--locked` on xtask's inner wasm build.** No benefit; same lock, already checked by the outer invocation, and it would be a Rust change.
+- **Vendoring IKPIR.** Stronger, but a large change to the supply chain for a risk `--locked`, the lock's pinned commit and the tag ruleset already cover.
+
+**Operator.** Create the tag ruleset on IKPIR, set up signature verification on each build host, and from the next deploy on follow §3.8 and record the three hashes. No wire, store or state format moves.
+
+**Status:** implemented for #65 (repo side); the IKPIR ruleset and the host setup are operator steps.
+
+### ADR-0071 — The server runs as a dedicated non-login user with read-only code and a strict systemd sandbox **[NEW]**
+
+**Context:** issue #67. The live server ran as `ubuntu`, a login user with passwordless sudo, which also owned the binary, the `web/` assets it serves, `~/.ssh/authorized_keys` and the shell start-up files, under a unit with only `NoNewPrivileges` and `PrivateTmp` (`systemd-analyze security`: 8.7 EXPOSED). Any bug that gave code execution or an arbitrary file write inside `risepir-rpc` therefore needed no second vulnerability to rewrite the client every visitor runs, persist across logins and reach root at the operator's next `sudo`. The repo unit was better (dedicated user, `ProtectSystem=strict`) but was not what ran, kept the binary and the checkout under the service's home, and still granted `ReadWritePaths=` on that whole home.
+
+**Chosen.**
+1. **A dedicated system user `risepir`**: no login shell (`/usr/sbin/nologin`), no home, no sudo, in no sudoers group, owning nothing but its state.
+2. **Code and client are root-owned and read-only to the service**: the binary at `/opt/risepir/bin/risepir-rpc` (0755) and the served client at `/opt/risepir/web/` (0644), installed by the operator after the build (ADR-0070). `ProtectSystem=strict` and `ReadOnlyPaths=/opt/risepir` make that a kernel-enforced read-only mount for the service, and `ProtectHome=yes` hides `/home`, so the build directory and every login file are out of reach.
+3. **Exactly one writable path, `StateDirectory=risepir`** (`/var/lib/risepir`, 0700, `UMask=0077`). The path inventory was re-derived from the code, not the unit: the server creates and renames siblings of `--state` (`.tmp`, `.journal`, `.journal.tmp`, `.lock`, `.audit`, `.audit.tmp`, `.halted`, `.halted.tmp`, `.quarantine`, `.quarantine.tmp`, `.mac`, `.mac.tmp`), so the directory, not the file, is the unit; `--web` is read once at startup into memory; the only other optional output is `--block-metrics-csv`, documented to live inside the state directory. No `ReadWritePaths=` is granted. The optional state key (ADR-0069) arrives by `LoadCredential=` as a private 0400 tmpfs file, so the service needs no read access to `/etc/risepir`.
+4. **The sandbox directives**: `NoNewPrivileges`, an empty `CapabilityBoundingSet` and `AmbientCapabilities`, `RestrictSUIDSGID`, `LockPersonality`, `RemoveIPC`, `PrivateTmp`, `PrivateDevices`, `ProtectProc=invisible` with `ProcSubset=pid` (the only `/proc` read is `/proc/self/status`), `ProtectKernelTunables/Modules/Logs`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces`, `RestrictRealtime`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `MemoryDenyWriteExecute=yes` (the process has no JIT and no `unsafe` memory tricks; the wasm client is served, never run, here), `SystemCallArchitectures=native` and `SystemCallFilter=@system-service` with `~@privileged @resources`, returning `EPERM` rather than a kill. `LimitNOFILE=65536`.
+5. **Supervision is unchanged where it was already right**: `KillSignal=SIGINT`, `KillMode=mixed`, `TimeoutStopSec=900` (the graceful save path), `Restart=on-failure`, and `RestartPreventExitStatus=78` so an integrity-halted server (ADR-0054, exit 78) stays `failed` instead of being restarted, together with the live unit's start limit (`StartLimitBurst=3` per `StartLimitIntervalSec=3600`).
+6. **A side-by-side smoke test and a one-file-copy rollback** in `docs/deploy.md` ("Hardened systemd install"): the hardened unit runs first against a throwaway state directory on other ports, next to the live server, before the state moves.
+
+**Rejected.**
+- **`DynamicUser=yes`.** It would remove the `useradd`, but state ownership would then change with the allocated uid, which complicates backups and the migration; a static `risepir` uid matches the repo unit's existing intent.
+- **Keeping the binary and `web/` in the service's home or the checkout.** `ProtectHome=yes` is the point; the build user owns the checkout, the service only the installed copy.
+- **`ReadWritePaths=` for the old home or for `/opt`.** The writable set is the state directory and nothing else.
+- **`PrivateNetwork=` or `IPAddressDeny=`.** The server must reach its feed and reconcile providers and serve its listeners; a destination allowlist would be a separate, brittle operator item.
+- **Making the in-memory assets tamper-proof.** A process that already executes attacker code can change what it serves until the next restart; the hardening removes the persistent and escalating consequences, not that one. That residual is recorded in the threat model, not claimed away.
+
+**Consequences.** `systemd-analyze` is Linux-only and was not run in the repo's CI or on the development host: the unit was reviewed by hand against `systemd.exec(5)` and `systemd.service(5)`, and the first operator step is `systemd-analyze verify` followed by the smoke test and `systemd-analyze security` (target below 4.0; recorded in the deploy notes, not asserted here). `@privileged` and `@resources` are the riskiest filter lines; the smoke test exists to catch a surprise, and `AF_NETLINK` / `ProcSubset=pid` are the documented first things to relax. Wire format, state format and the Rust code are unchanged; no re-bootstrap. The service user cannot write `~/server-complete.log`: logs go to the journal and the `logrotate` stanza is obsolete under the unit.
+
+**Operator.** Follow the migration runbook in `docs/deploy.md` on the live host: create the user, install the code root-owned, merge the live flags (`--prefetch`, `--answer-timing-header`, ...) into the unit, run the smoke test, cut over, verify, record the `systemd-analyze security` score. Remove the old build directory and start scripts after a soak week.
+
+**Status:** implemented for #67 (repo side: unit and docs); the host migration and the measured score are operator steps.
+
+### ADR-0072 — Out-of-process health probe and failure hook with operator-supplied alert command **[NEW]**
+
+**Context:** issue #70, ops half. ADR-0053 made `/healthz` honest (`503` for a halted, dead or stalled follow loop) and left "poll it and alert" as an operator step, so nothing polled it. A halt, a start-limit crash loop (`StartLimitBurst=3` in an hour leaves the unit `failed` and silent) and a dead process were all visible only to someone who happened to look. A server that is down cannot report itself, so no in-process change can close the last two.
+
+**Chosen.**
+1. **A probe script, `ops/healthcheck/risepir-healthcheck.sh`** (POSIX `sh`, shellcheck-clean), run every minute by `risepir-healthcheck.timer` (`OnBootSec=120`, `OnUnitActiveSec=60`) as a sandboxed one-shot `DynamicUser` service. It reads `http://127.0.0.1:8645/healthz` (port overridable) and alerts on any non-`200 ok ...` (a `503`, an unexpected body, no answer) and, for a `200`, on an integrity-relevant `degraded=` reason (`quarantine`, `reference_behind`, `crosscheck_dark`, `journal_broken`). Catch-up reasons (`reconcile_catchup`, `reconcile_dark`) never alert. It exits nonzero on an unhealthy verdict.
+2. **The alert is an operator-supplied shell command**, `ALERT_CMD`, from `EnvironmentFile=-/etc/risepir/alert.env` (root, 0600). The repo ships the mechanism and documented ntfy and Slack examples, never a webhook or token. The text is passed as `"$1"`, in `$ALERT_MESSAGE` and on stdin; only the first line and the `degraded=` line of the body are ever logged or sent (the halt reason names accounts and values).
+3. **Rate limits by stamp files** in the check unit's `StateDirectory=`: a failing verdict repeats at most hourly and a degraded reason daily, but a reason the previous alert did not carry alerts at once, and a healthy answer clears the "down" stamp so the next outage is immediate. A long catch-up or a flapping signal cannot flood a channel.
+4. **A failure hook, `risepir-alert@.service`**, wired as `OnFailure=risepir-alert@%n.service` in `risepir.service`. It runs the same script with `--notify`, so one alert command serves both. It fires when the unit enters `failed`: start limit hit, or exit 78 (halted marker, ADR-0054, `RestartPreventExitStatus=78`). A crash that is restarted does not reach it; the timer's probe covers that as "unreachable".
+5. **Operator items stay operator items** (documented in `docs/deploy.md`, "Monitoring and alerting"): an external uptime monitor on `https://demo.risepir.org/healthz` (status code, not body; `/metrics` is not public), a CloudWatch EC2 status-check alarm, an AWS Budget alarm, and the `/metrics` alert rules (`risepir_healthy`, `risepir_block_lag`, `risepir_integrity_halted`, `risepir_journal_broken`, `risepir_quarantined_keys`, `risepir_overload_refusals_total`, `risepir_setup_live_generations`) if a Prometheus is ever attached.
+
+**Rejected.**
+- **An in-process notifier** (the server posting to a webhook). It dies with the process, and it would put a secret and an outbound destination into the one process the sandbox (ADR-0071) is trying to keep narrow.
+- **Embedding a default webhook, or a secrets file in the repo.** A webhook URL is a bearer secret and would sit in git history for good.
+- **`curl -f` in the probe.** It discards the body of a `503`, which carries the verdict; the script checks the status code itself.
+- **`Persistent=true` on the timer.** It applies only to `OnCalendar=` timers; a missed minute needs no catch-up.
+- **Alerting on every probe failure.** Every minute for a halted server buries the channel; the stamps trade a slower repeat for a readable one.
+- **A Prometheus or Alertmanager install.** One small VM does not need a second service to monitor it; the rules are documented for when one is attached.
+
+**Consequences.** No Rust, wire or state change. The probe and the hook are unverified under `systemd` in this repo (`systemd-analyze` is Linux-only, as for ADR-0071): the script was exercised against the mock server and canned `503`/`200` bodies, the units reviewed by hand against `systemd.exec(5)`, `systemd.timer(5)` and `systemd.unit(5)`, and the first operator step is `systemd-analyze verify` and a `--notify` test. The probe pages on a planned restart unless the timer is stopped first (documented). The probe and the external monitor are independent on purpose; neither replaces the other.
+
+**Operator.** Install the script, units and `alert.env` as in `docs/deploy.md`; re-merge the `OnFailure=` line when copying the unit over the live one; create the uptime monitor, the CloudWatch alarm and the Budget alarm.
+
+**Status:** implemented for #70 (repo side: script, units, docs); the host install and the external alarms are operator steps.
+
+### ADR-0073 — Dependabot and a scheduled advisory check surface dependency risk between PRs **[NEW]**
+
+**Context:** issue #79. `cargo deny` ran only on push and PR, so a new RustSec advisory against a locked dependency stayed invisible until the next PR touched CI, and nothing proposed dependency updates at all. `main` has no server-side protection (a private personal repository needs GitHub Pro for both branch protection and rulesets), `SECURITY.md` named a reporting channel that does not exist on a private repository, and it still called the deployment plaintext HTTP.
+
+**Chosen.**
+1. **`.github/dependabot.yml`**: weekly `cargo` updates for the root workspace (at most 3 open PRs) and for `fuzz/`, which has its own workspace and `Cargo.lock` (1), and weekly `github-actions` updates (2). Patch and minor bumps are grouped into one PR per ecosystem; majors stay separate. Commit prefixes `deps` and `ci` match the repo's conventional-commit style. No auto-merge: a bump is a PR that gets the same gates as any change. The SHA-pinned actions keep their pins; Dependabot rewrites the SHA and the `# vX.Y.Z` comment together.
+2. **A scheduled `advisories` job in `nightly.yml`**: `cargo deny --locked check advisories`, the same SHA-pinned `taiki-e/install-action` as the CI deny job, judging the lockfile as committed (#65). It carries the nightly's existing `if:` so it runs where the schedule runs (ADR-0051).
+3. **`SECURITY.md`** states HTTPS (HSTS, ADR-0066) instead of plaintext HTTP and names email as the one working private channel; private vulnerability reporting is described as available only once the repository is public and the feature is on. The wider overstated-claims pass is #80.
+4. **`docs/deploy.md` §3.9** records the operator steps that cannot live in the repo: the exact branch-protection command with the four required check names, re-enabling Actions, Dependabot alerts and security updates, secret scanning, and private vulnerability reporting.
+
+**Rejected.**
+- **Auto-merging Dependabot PRs.** With Actions off there is no CI on them, and even with it a dependency bump deserves a read of its diff.
+- **Letting Dependabot propose the IKPIR git dependency or the Rust toolchain.** The IKPIR tag is a deliberate pin (ADR-0045) and the toolchain pin is toolchain-sensitive; both stay manual changes.
+- **A `pull_request`-only advisory check.** It is what already existed, and it is silent exactly when nobody is changing dependencies.
+- **Inventing a security mailbox.** The maintainer address already in `SECURITY.md` is kept.
+
+**Consequences.** No Rust, wire or state change. Nothing here is enforced until the operator steps run: branch protection needs GitHub Pro, and the nightly advisory job needs Actions enabled. Dependabot's runner uses its own Rust version, not the 1.96.0 pin, so a crate requiring a newer one shows up as a failed PR rather than a silent break. The Dependabot-minutes behaviour under a billing lock is unverified.
+
+**Operator.** The steps in `docs/deploy.md` §3.9; confirm the first Dependabot run.
+
+**Status:** implemented for #79 (repo side: config, workflow job, SECURITY.md, runbook); the GitHub-side settings are operator steps.

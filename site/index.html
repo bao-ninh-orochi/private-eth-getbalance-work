@@ -7,7 +7,7 @@
 <meta name="description" content="A keyword-PIR server that answers Ethereum eth_getBalance queries against the complete 204,714,034-account mainnet set without learning which account was asked.">
 
 <meta property="og:title" content="RisePIR — Private eth_getBalance for Ethereum mainnet">
-<meta property="og:description" content="LWE keyword-PIR over a d-ary Segmented Cuckoo Filter. The server computes over the entire mainnet balance set to answer one query, and never learns which account was asked.">
+<meta property="og:description" content="LWE keyword-PIR over a d-ary Segmented Cuckoo Filter. The server computes over the entire mainnet balance set to answer one query, and is not told which account was asked.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://risepir.org/">
 <meta property="og:image" content="https://risepir.org/assets/social-card.png">
@@ -74,7 +74,7 @@
       <div class="hero-copy">
         <div class="eyebrow">Private eth_getBalance · Ethereum mainnet · CANS 2026</div>
         <h1>The chain is public. Only your RPC query needs hiding.</h1>
-        <p class="lead"><strong class="project-name">Private <span class="proj-mono">eth_getBalance</span></strong> looks up any Ethereum balance without the server learning which address you asked about. Built on RisePIR, a new incremental keyword PIR scheme. It serves over 200 million mainnet accounts, answers in under a second, and meets NIST Category 1 security.</p>
+        <p class="lead"><strong class="project-name">Private <span class="proj-mono">eth_getBalance</span></strong> looks up any Ethereum balance without the server being told which address you asked about; that holds for a server that answers honestly, as the trust section below spells out. Built on RisePIR, a new incremental keyword PIR scheme. It serves over 200 million mainnet accounts, answers in under a second, and meets NIST Category 1 security.</p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="#demo">Try the live demo →</a>
           <a class="btn btn-secondary" href="#paper">Read the paper</a>
@@ -207,7 +207,7 @@
         <div class="diagram-box">
           <img class="db-icon" src="./assets/illustrations/icon-server.svg" width="40" height="40" alt="">
           <h4>PIR server</h4>
-          <p>Computes over the entire database · sees ciphertext only.</p>
+          <p>Computes over the entire database · sees the encrypted query, your IP address and timing.</p>
         </div>
         <div class="diagram-arrows">
           <div class="arrow-label">← finalized blocks</div>
@@ -244,21 +244,21 @@
           <img class="corner" src="./assets/brand/illustration-ori-paper.svg" width="40" height="40" alt="">
           <img class="step-icon" src="./assets/illustrations/icon-check.svg" width="48" height="48" alt="">
           <h3>Never a wrong answer</h3>
-          <p>An error is acceptable. A silently wrong balance is not. Every failure path refuses rather than guesses.</p>
+          <p>An error is acceptable. A silently wrong balance is not. A failure the client can detect refuses rather than guesses; a dishonest operator that forges a balance is not detectable (see the trust section).</p>
         </div>
 
         <div class="bento-tile">
           <img class="corner" src="./assets/brand/illustration-ori-paper.svg" width="40" height="40" alt="">
           <img class="step-icon" src="./assets/illustrations/icon-shield.svg" width="48" height="48" alt="">
-          <h3>The address never leaves your browser</h3>
-          <p>The client is WebAssembly running on your machine. The address is not hashed, not truncated, not encrypted for the server — it is not sent.</p>
+          <h3>The address is never sent in the clear</h3>
+          <p>The client is WebAssembly running on your machine. The address is not sent, hashed or truncated: the server receives only an encrypted query, which hides it from a server that answers honestly.</p>
         </div>
 
         <div class="bento-tile">
           <img class="corner" src="./assets/brand/illustration-ori-paper.svg" width="40" height="40" alt="">
           <img class="step-icon" src="./assets/illustrations/icon-clock.svg" width="48" height="48" alt="">
           <h3>Finalized, never reorged</h3>
-          <p>Answers are as of the latest finalized block, about 13&nbsp;minutes behind the head, so an answer cannot be quietly invalidated.</p>
+          <p>Answers are as of the latest finalized block, about 13&nbsp;minutes behind the head, so the block an answer is read at will not be reverted.</p>
         </div>
 
         <div class="bento-tile">
@@ -326,7 +326,7 @@
         <figure class="capture capture-mobile">
           <img src="./assets/demo-result-390.webp" width="640" height="1327" loading="lazy"
             alt="Screenshot of demo.risepir.org at a mobile viewport width: a completed private balance lookup of the Ethereum beacon deposit contract, and the receipt's &quot;Addresses transmitted: none&quot; row.">
-          <figcaption>Captured from demo.risepir.org on 2026-09-24 (UTC): a private lookup of the beacon deposit contract, as of finalized block 26,049,113. The receipt shows no address was transmitted.</figcaption>
+          <figcaption>Captured from demo.risepir.org on 2026-09-24 (UTC): a private lookup of the beacon deposit contract, as of finalized block 26,049,113. The receipt shows no plaintext address was sent.</figcaption>
         </figure>
       </div>
 
@@ -351,7 +351,7 @@
       <div class="section-num">06 · Trust</div>
       <div class="section-head">
         <h2>What this does not protect</h2>
-        <p class="lede">The guarantee is specific: the operator cannot learn which account you asked about. Everything it does not cover is stated here, up front — not in fine print.</p>
+        <p class="lede">The guarantee is specific: an honest-but-curious operator cannot learn which account you asked about. Everything it does not cover is stated here, up front — not in fine print.</p>
       </div>
 
       <div class="trust-grid">
@@ -386,7 +386,7 @@
         </div>
       </div>
 
-      <div class="trust-note">The operator is assumed honest-but-curious: it follows the protocol and cannot learn your address, but a dishonest operator could serve a wrong balance — see the <a href="https://github.com/orochi-network/private-eth-getbalance/blob/main/docs/threat-model.md">threat model</a>.</div>
+      <div class="trust-note">The operator is assumed honest-but-curious: it follows the protocol and cannot learn your address. A dishonest operator could serve a wrong balance, or corrupt answers and watch how a client reacts to learn something about which account was asked. This is a research prototype, not an audited product — see the <a href="https://github.com/orochi-network/private-eth-getbalance/blob/main/docs/threat-model.md">threat model</a>.</div>
     </div>
   </section>
 

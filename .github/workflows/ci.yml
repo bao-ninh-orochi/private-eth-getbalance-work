@@ -79,11 +79,11 @@ jobs:
       - name: rustfmt (check only)
         run: cargo fmt --all -- --check
       - name: clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: rustdoc (deny warnings)
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
       - name: fuzz targets still build
         # PR CI never compiled `fuzz/` (only the nightly job did, and it is
         # not a merge gate), so an API change under a target broke the
@@ -101,7 +101,7 @@ jobs:
         # not a runtime hope).
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo check -p risepir-wasm --target wasm32-unknown-unknown
+          cargo check --locked -p risepir-wasm --target wasm32-unknown-unknown
 
   conformance:
     name: conformance (byte-exact vs ground truth)
@@ -110,7 +110,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-      - run: cargo run -p xtask --release -- conformance
+      - run: cargo run --locked -p xtask --release -- conformance
 
   browser:
     name: browser (wasm client + headless Chromium)
@@ -152,9 +152,9 @@ jobs:
       - name: rustup target add wasm32-unknown-unknown
         run: rustup target add wasm32-unknown-unknown
       - name: build the browser client's wasm (xtask web)
-        run: cargo run -p xtask --release -- web
+        run: cargo run --locked -p xtask --release -- web
       - name: build risepir-rpc
-        run: cargo build --release -p risepir-rpc
+        run: cargo build --locked --release -p risepir-rpc
       - name: start the mock server (network-free; no live feed needed)
         run: |
           ./target/release/risepir-rpc mock --web web > server.log 2>&1 &

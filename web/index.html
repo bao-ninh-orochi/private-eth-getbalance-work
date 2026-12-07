@@ -56,11 +56,13 @@
         <div class="frame">
           <div class="frame-inner">
             <p class="eyebrow">Private information retrieval</p>
-            <h1>The server answers. It never learns the address you queried.</h1>
+            <h1>The server answers without being told which address you queried.</h1>
             <p class="lede">
               Type any Ethereum address. Your browser encrypts the lookup, the server computes
               over every account it holds, and only your browser can read the answer. The address
-              you type never leaves this page — in any form.
+              you type is never sent in the clear, hashed or truncated; the server receives only
+              the encrypted query. That hides it from a server that answers honestly — see 04 below
+              for what it does not cover.
             </p>
 
             <div class="flow" role="img" aria-label="How a lookup works: encrypted here, computed blind on the server, decoded only here">
@@ -117,8 +119,8 @@
 
                 <p class="fine">
                   <code>risepir-rpc client --pir-url …</code> runs the identical rewind client outside
-                  the browser, on the machine you run it from — the address still never leaves that
-                  machine, which is the whole point; it just does not have to hold the hint in a browser
+                  the browser, on the machine you run it from — the address is still never sent in the
+                  clear, which is the whole point; it just does not have to hold the hint in a browser
                   tab to do it.
                 </p>
 
@@ -262,21 +264,21 @@
               <!-- What actually crossed (or will cross) the wire. -->
               <section id="wire" class="card card-receipt">
                 <h2 class="panel-title"><span class="panel-n">02</span> <span id="wire-heading">What the server will see</span></h2>
-                <p id="wire-sub" class="panel-sub">Only ciphertext crosses the wire — this fills in after your first lookup.</p>
+                <p id="wire-sub" class="panel-sub">Your query crosses the wire only as ciphertext — this fills in after your first lookup.</p>
                 <div id="wire-rows" class="receipt">
                   <div class="skeleton-row"><span class="sk-bar w1"></span><span class="sk-bar w2"></span></div>
                   <div class="skeleton-row"><span class="sk-bar w1"></span><span class="sk-bar w2"></span></div>
                   <div class="skeleton-row"><span class="sk-bar w1"></span><span class="sk-bar w2"></span></div>
                   <div class="rrow is-hero is-dim">
-                    <span class="rk">Addresses transmitted</span><span class="leader"></span>
-                    <span class="rv"><span class="tag tag-ok">none</span><span class="note"> — not hashed, not truncated, not encrypted-for-them</span></span>
+                    <span class="rk">Plaintext addresses sent</span><span class="leader"></span>
+                    <span class="rv"><span class="tag tag-ok">none</span><span class="note"> — not hashed, not truncated; the address exists only inside the encrypted query</span></span>
                   </div>
                 </div>
                 <p class="fine" id="wire-fine">
                   When you look up an address, the server computes over every account it holds and
                   returns a response only this page can decrypt. It sees ciphertext, byte counts, and
                   timing — and, like any web server, the IP address it speaks to (see 04 below). The
-                  address you type never appears in this list, in any form.
+                  address you type never appears in this list, in the clear or hashed.
                 </p>
               </section>
             </div>
@@ -305,6 +307,13 @@
                     page chooses what the client is. For a stronger guarantee, run the client yourself:
                     <code>risepir-rpc client --pir-url …</code> puts the same rewind client on your own
                     machine, and the wasm here is built from that same Rust.
+                  </p>
+                  <p>
+                    The same goes for the server: privacy holds against one that answers as written but
+                    may look at everything it sees. A server that tampers with answers can serve a wrong
+                    balance that this page cannot detect, and one that corrupts parts of an answer and
+                    watches what happens next can learn something about which account you asked about.
+                    See the <a href="https://github.com/orochi-network/private-eth-getbalance/blob/main/docs/threat-model.md">threat model</a> (§4.2–4.3).
                   </p>
                 </div>
                 <div class="protect-card">
@@ -341,8 +350,8 @@
                   <h3>Freshness</h3>
                   <p>
                     Answers are as of the latest <em>finalized</em> block, roughly 13 minutes behind what a
-                    block explorer shows. That is deliberate: finalized blocks do not reorganise, so an answer
-                    cannot be quietly invalidated. A balance that changed in the last few minutes will not
+                    block explorer shows. That is deliberate: finalized blocks do not reorganise, so the block an
+                    answer is read at will not be reverted. A balance that changed in the last few minutes will not
                     appear yet.
                   </p>
                 </div>

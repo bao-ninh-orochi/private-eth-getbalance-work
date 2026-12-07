@@ -13,13 +13,13 @@ size. See [`docs/plan.md`](docs/plan.md) §7.
 ## Status: runs against real mainnet
 
 ```bash
-cargo build --release -p risepir-rpc
+cargo build --locked --release -p risepir-rpc
 ./target/release/risepir-rpc mainnet --partial     # zero-prerequisite live demo
 ./target/release/risepir-rpc mock                  # synthetic demo, no network
 
 # ...or in a browser (ADR-0019): the same client, compiled to wasm, in the page
 rustup target add wasm32-unknown-unknown
-cargo run -p xtask --release -- web                # builds web/client.wasm
+cargo run --locked -p xtask --release -- web                # builds web/client.wasm
 ./target/release/risepir-rpc mainnet --partial --partial-capacity 1000000 --web web
 open http://127.0.0.1:8645/
 
@@ -37,15 +37,18 @@ block withdrawals), answers `eth_getBalance` privately on `:8545`
 accounts against an independent provider every few blocks, and persists/reloads
 its full PIR state. A third subcommand, `client --pir-url http://<server>:8645`,
 runs the JSON-RPC front end + rewind client on *your* machine against a remote
-PIR server (`--bind 0.0.0.0`) — the queried address never leaves your machine.
+PIR server (`--bind 0.0.0.0`) — the queried address is never sent to the server
+in the clear; only an LWE-encrypted query leaves your machine.
 A fourth, `probe`, runs one long-lived session of that same client as a
 **measurement campaign**: per-query latency split into build / wire / the
 server's own reported answer time / decode's four rewind steps / an explicit
 residual (the budget closes by construction, never by distributing a
 remainder), bytes each way, per-block delta cost, hint size, and client RSS —
 with every decoded balance checked byte-exactly against an independent
-provider at the *same explicit block height*. The PIR server still never learns
-the address, and it never reaches a CSV, a log line, or an error message; the
+provider at the *same explicit block height*. An honest-but-curious PIR server
+does not learn the address (a server that tampers with answers is not covered,
+[`docs/threat-model.md`](docs/threat-model.md) §4.3), and the address never
+reaches a CSV, a log line, or an error message; the
 one exception is the correctness check itself, which necessarily asks that
 independent provider about the same address in plaintext (after the trial's
 clock has stopped) — `--no-confirm` turns it off.
@@ -55,24 +58,27 @@ persisted, incrementally patched hints still equal a byte-for-byte
 reproduction from the persisted seed and the store's own cells
 ([`docs/adr/README.md`](docs/adr/README.md) ADR-0048).
 A **browser front end** (`--web web`) runs that same rewind client as
-WebAssembly *in the page*, so the address never leaves the browser either: a
+WebAssembly *in the page*, so the address is not sent in the clear from the
+browser either: a
 real mainnet balance was fetched this way and confirmed byte-exact against an
 independent provider ([`docs/deploy.md`](docs/deploy.md) §1.5, §5.1). What it
-does not protect — you trust whoever serves you the page, and the network still
-sees who is asking — is stated on the page itself, and argued in ADR-0019.
+does not protect — you trust whoever serves you the page, the server is
+assumed to answer honestly, and the network still sees who is asking — is stated on the page itself, and argued in ADR-0019.
 Recorded live evidence — 8/8 private queries byte-exact
 against publicnode on real blocks — in [`docs/deploy.md`](docs/deploy.md) §5,
 which is also the complete runbook (including the BigQuery snapshot export that
 upgrades `--partial` to the complete ≈204.7 M-account set (2026-09-03)).
 
-Eight crates, **513 tests** (as of 2026-09-03), plus two heavier gates: `cargo run -p xtask
+Eight crates, **513 tests** (as of 2026-09-03), plus two heavier gates: `cargo run --locked -p xtask
 --release -- conformance` (≥1200 addrs × 120 blocks, byte-identical, all account
-categories) and the live test `cargo test -p risepir-feed --release --
+categories) and the live test `cargo test --locked -p risepir-feed --release --
 --ignored` (trace-derived balances vs an independent provider on a real
-finalized block). CI enforces clippy + tests on every push, conformance on
-PRs, and runs the live gate plus coverage-guided fuzzing of every
-attacker-facing decoder ([`fuzz/`](fuzz/)) nightly, scheduled on the
-maintainer's fork rather than on this repo (ADR-0051).
+finalized block). The CI workflows run clippy + tests on every push and
+conformance on PRs, and the nightly runs the live gate plus coverage-guided
+fuzzing of every attacker-facing decoder ([`fuzz/`](fuzz/)), scheduled on the
+maintainer's fork rather than on this repo (ADR-0051). GitHub Actions is
+currently disabled on this repo (the minutes quota), so today the same gates
+run locally before each merge ([`docs/deploy.md`](docs/deploy.md) §3.9).
 
 | crate | role |
 |---|---|

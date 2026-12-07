@@ -793,8 +793,8 @@ async function lookup(event) {
       nodes.push(
         errorBlock(
           "The answer did not decode cleanly. ",
-          "The value's checksum failed, so the balance cells came back corrupted. Reporting the " +
-            "number anyway is the one thing this system will not do.",
+          "The value's checksum did not match, so the balance cells came back corrupted. This page " +
+            "shows no number rather than one it knows is damaged.",
         ),
       );
       break;
@@ -897,7 +897,7 @@ function updateWirePanel(elapsedMs, atBlock, serverComputeNs = null) {
     "The server computed over every account it holds and returned a response only this page " +
     "can decrypt. It saw ciphertext, byte counts, and timing — and, like any web server, " +
     "the IP address it spoke to (see 04 below). The address you typed is not in the list " +
-    "above, in any form.";
+    "above, in the clear or hashed.";
 
   const rows = $("wire-rows");
   rows.replaceChildren();
@@ -913,8 +913,8 @@ function updateWirePanel(elapsedMs, atBlock, serverComputeNs = null) {
     row("Received", `${t.responseBytes.toLocaleString()} bytes, answered at block ${atBlock.toLocaleString("en-US")}`),
     row("Public delta pulled", `${t.deltaBytes.toLocaleString()} bytes (identical for every client)`),
     row(
-      "Addresses transmitted",
-      tagged(tag("none", "tag-ok"), " — not hashed, not truncated, not encrypted-for-them"),
+      "Plaintext addresses sent",
+      tagged(tag("none", "tag-ok"), " — not hashed, not truncated; the address exists only inside the encrypted query"),
       "hero",
     ),
     row(

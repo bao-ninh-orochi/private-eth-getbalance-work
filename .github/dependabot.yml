@@ -1,0 +1,54 @@
+# Dependabot version updates (ADR-0073, #79). Grouped and capped so a quiet
+# week is at most one PR per ecosystem; there is NO auto-merge. A bump is a
+# reviewed PR like any other: local gates plus `cargo deny check` before it
+# is self-merged (PGR-004/005).
+#
+# Not covered, deliberately:
+#   * the IKPIR git dependency (tag-pinned, ADR-0045): moving it is a
+#     deliberate manual change, not a bot proposal;
+#   * the toolchain pin in rust-toolchain.toml: numbers are toolchain-
+#     sensitive, so it is bumped by hand in its own commit.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      rust-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "deps"
+
+  # fuzz/ is a standalone workspace with its own Cargo.lock (ADR-0021); the
+  # root entry does not see it.
+  - package-ecosystem: cargo
+    directory: "/fuzz"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 1
+    groups:
+      fuzz-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "deps"
+
+  # Workflow actions are pinned by commit SHA with a `# vX.Y.Z` comment;
+  # Dependabot rewrites both together.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 2
+    groups:
+      actions-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "ci"

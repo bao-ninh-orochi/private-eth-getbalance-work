@@ -275,7 +275,7 @@ async fn run_client(cfg: FrontConfig) {
     );
     println!();
     println!(
-        "The queried address NEVER leaves this machine — the server sees only LWE query vectors."
+        "The queried address is never sent to the server in the clear — it sees only LWE query vectors."
     );
     println!();
     println!(
@@ -310,8 +310,8 @@ async fn run_probe(cfg: ProbeConfig) {
         cfg.batches, cfg.batch_size, cfg.batch_interval_secs, cfg.trial_gap_ms, cfg.follow_secs
     );
     println!();
-    println!("The PIR server NEVER learns the queried address: it sees only LWE query vectors,");
-    println!("exactly as in `client` mode.");
+    println!("The PIR server is never sent the queried address: it sees only LWE query vectors,");
+    println!("exactly as in `client` mode (hiding it holds against an honest-but-curious server).");
     if cfg.no_confirm {
         println!("--no-confirm is set, so the address reaches no network peer at all in any form.");
     } else {
@@ -978,12 +978,12 @@ fn print_usage() {
         "client runs the JSON-RPC front end + rewind client on THIS machine against a remote"
     );
     eprintln!(
-        "PIR server (started with --bind 0.0.0.0) — the queried address never leaves this machine."
+        "PIR server (started with --bind 0.0.0.0) — the queried address is never sent in the clear."
     );
     eprintln!(
         "--web <dir> serves the browser front end (ADR-0019) on the PIR port: the same rewind"
     );
-    eprintln!("client, compiled to wasm and running in the page, so the address never leaves the browser.");
+    eprintln!("client, compiled to wasm and running in the page, so the address is not sent in the clear.");
     eprintln!("Build its wasm first: cargo run -p xtask --release -- web");
     eprintln!(
         "--block-metrics-csv <path> (mainnet, off by default) appends one row per applied block"

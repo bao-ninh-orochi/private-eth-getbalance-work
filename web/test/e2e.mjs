@@ -2,8 +2,8 @@
 // module, driven by the *real* web/pir.js, against a *real* running
 // `risepir-rpc` server over HTTP.
 //
-//     cargo run -p xtask --release -- web           # build web/client.wasm
-//     cargo build --release -p risepir-rpc
+//     cargo run --locked -p xtask --release -- web           # build web/client.wasm
+//     cargo build --locked --release -p risepir-rpc
 //     ./target/release/risepir-rpc mock --web web &
 //     node web/test/e2e.mjs http://127.0.0.1:8645
 //

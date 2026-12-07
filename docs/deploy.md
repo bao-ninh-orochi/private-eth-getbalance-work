@@ -21,7 +21,7 @@ recorded evidence).
 │  └── follow loop       ──────► feed RPC (dRPC, keyless):  traces + blocks         │
 │                        ──────► confirm RPC (publicnode, keyless): reconciliation  │
 └───────────────────────────────────────────────────────────────────────────────────┘
-   wallet / cast ──► :8545      (the server never learns which account you query)
+   wallet / cast ──► :8545      (an honest-but-curious server does not learn which account you query)
 ```
 
 - **Feed** (default `https://eth.drpc.org`, keyless, free): serves
@@ -48,7 +48,7 @@ moment on.
 ```bash
 git clone https://github.com/orochi-network/private-eth-getbalance.git
 cd private-eth-getbalance
-cargo build --release -p risepir-rpc
+cargo build --locked --release -p risepir-rpc
 
 ./target/release/risepir-rpc mainnet --partial
 ```
@@ -57,11 +57,11 @@ cargo build --release -p risepir-rpc
 correct for a fixed-microarchitecture machine (a laptop, a C3D). **On a GCP
 E2 instance** — the live deployment's `e2-highmem-8` since 2026-09-24, §5.13
 — build with `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C
-target-cpu=x86-64-v3" cargo build --release -p risepir-rpc` instead: E2 can
+target-cpu=x86-64-v3" cargo build --locked --release -p risepir-rpc` instead: E2 can
 land on a different CPU generation at every restart, and a `native` build
 can `SIGILL` the moment it does. Use the target-scoped variable, not plain
 `RUSTFLAGS` — the latter also overrides the `wasm32` target's own
-rustflags and breaks the wasm build if you later run `cargo run -p xtask
+rustflags and breaks the wasm build if you later run `cargo run --locked -p xtask
 --release -- web` the same way (§5.13).
 
 Wait for the first finalization burst (up to ~7 min; bursts of ~32 blocks arrive
@@ -87,11 +87,14 @@ cast balance <that-address> --rpc-url http://127.0.0.1:8545
 The same rewind client, compiled to WebAssembly and running **in the page**, so a
 visitor with a browser gets the same privacy property the CLI client has: the
 address is hashed, turned into an LWE query, and rewound locally — the server
-sees ciphertext of a fixed size and never learns which account was asked about.
+sees ciphertext of a fixed size and, if it answers as written (honest-but-curious),
+does not learn which account was asked about. A server that deliberately corrupts
+answers and watches the reaction is not covered (threat model §4.3), nor is a
+page served by a party you do not trust (the code-delivery caveat below, ADR-0019).
 
 ```bash
 rustup target add wasm32-unknown-unknown      # once
-cargo run -p xtask --release -- web           # builds web/client.wasm (~157 KB)
+cargo run --locked -p xtask --release -- web           # builds web/client.wasm (~157 KB)
 
 # mock: complete synthetic set, every address answers, no network
 ./target/release/risepir-rpc mock --web web
@@ -187,7 +190,7 @@ valid against either deployment. Neither needs npm.
   changes nothing until it is restarted — deliberate (the bytes served cannot
   change under a live deployment, and a missing file is a startup error rather
   than a 404 a visitor discovers), but it will catch you while iterating.
-- **`web/client.wasm` is a build artifact**, not checked in. `cargo run -p xtask
+- **`web/client.wasm` is a build artifact**, not checked in. `cargo run --locked -p xtask
   --release -- web` after every pull that touches the client crates.
 - **No caching of the hint between visits** — deliberate (ADR-0019): a cached
   hint is only sound while the server still retains the deltas from its pinned
@@ -586,8 +589,10 @@ different machines, different owners possible:
 └─────────────────────────────────────────┘        └─────────────────────────────────┘
 ```
 
-The queried address **never leaves the laptop in any form** — the wire carries LWE
-query vectors, responses, and the (public, identical-for-everyone) delta stream.
+The queried address is **never sent in the clear, hashed or truncated** — the wire
+carries LWE query vectors (which encode it under a key only the laptop holds),
+responses, and the (public, identical-for-everyone) delta stream. That hides it
+from an honest-but-curious server only (threat model §4.1, §4.3).
 The client learns whether the server is complete or partial from `GET /mode` (its
 `NotFound` policy is fetched, never guessed) and downloads the setup bundle once
 (~100 MB per 1 M accounts; a few GB at the complete set — the inherent
@@ -610,7 +615,7 @@ file's bit-identical `A`/hints).
    (zero flags needed — the default loopback bind then just works).
 3. **Build on the box** (cross-compiling from macOS to Linux is avoidable
    friction): install rustup + git, clone over HTTPS, and `cargo build
-   --release -p risepir-rpc` — both this repo and the pinned IKPIR dep are
+   --locked --release -p risepir-rpc` — both this repo and the pinned IKPIR dep are
    public now, so the box needs no GitHub credentials. On a 2 GB instance add
    swap first (`fallocate -l 4G /swapfile …`) or build once on a larger spot
    box and copy the binary (same arch).
@@ -620,9 +625,11 @@ file's bit-identical `A`/hints).
    `./risepir-rpc client --pir-url http://<server-ip>:8645` and point
    `cast`/MetaMask at `http://127.0.0.1:8545`.
 5. **Caveats to accept knowingly** (PoC): the PIR transport is plain HTTP —
-   contents are protected by the crypto, but transport metadata (your IP, query
-   *timing*) is visible on the wire; front it with a TLS proxy (caddy) if that
-   matters. One `answer` round trip costs ~queries+responses of a few hundred
+   the query's *content* is protected by the crypto, but transport metadata (your
+   IP, query *timing*) is visible on the wire, and an on-path attacker can *be*
+   the operator: swap `/setup` and serve answers of their own, including wrong
+   balances the client cannot detect (threat model §4.2). Front it with a TLS
+   proxy (caddy) for anything beyond a local test. One `answer` round trip costs ~queries+responses of a few hundred
    KB at large scale (`docs/numbers.md` §4), so latency is network-dominated.
 
 **Verified 2026-07-19** (two processes on this machine, same topology as above):
@@ -723,10 +730,10 @@ gcloud compute firewall-rules create risepir-pir \
 **On the VM** — identical to §3.5's build-on-box recipe: `sudo apt-get update &&
 sudo apt-get install -y build-essential git curl pkg-config tmux`, install
 rustup, clone over HTTPS (no GitHub credentials needed — both this repo and
-the pinned IKPIR dep are public), `cargo build --release -p risepir-rpc`, run
+the pinned IKPIR dep are public), `cargo build --locked --release -p risepir-rpc`, run
 in `tmux` with `--state`. **On a GCP E2 instance, build with
 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=x86-64-v3"
-cargo build --release -p risepir-rpc` instead of plain `RUSTFLAGS`** — E2
+cargo build --locked --release -p risepir-rpc` instead of plain `RUSTFLAGS`** — E2
 can land on a different CPU generation at every restart, and a plain
 `native` build can `SIGILL` the moment it does; the target-scoped form
 also avoids breaking a later wasm build (§5.13; the live deployment has
@@ -761,10 +768,11 @@ complete-set deployment would lose its fast restart).
 **Supervision (preferred over tmux):** [`ops/systemd/risepir.service`](../ops/systemd/risepir.service)
 runs the same command under systemd — survives reboots, restarts on failure,
 and encodes the graceful stop above as `KillSignal=SIGINT` +
-`TimeoutStopSec=300`, so `systemctl stop risepir` *is* the
+`TimeoutStopSec=900`, so `systemctl stop risepir` *is* the
 wait-for-`state saved; exiting` recipe with no wrapper shell to mis-signal.
-Edit the `User=`/path lines to the VM login, `cp` to `/etc/systemd/system/`,
-`systemctl enable --now risepir`; logs via `journalctl -u risepir -f`. The
+The unit runs as a dedicated non-login user with read-only code and a strict
+sandbox (ADR-0071); install it as in "Hardened systemd install" below, not by
+editing a login name into it. Logs via `journalctl -u risepir -f`. The
 tmux recipe stays valid for throwaway runs; anything that should outlive a
 reboot belongs under the unit. A health probe is served at
 `GET /healthz` on `:8645`: `200` with first line `ok <head-block>` when
@@ -777,12 +785,197 @@ would otherwise loop a state load (about 77 minutes on the deployed host) for
 a failure the restart cannot fix, and would burn the start limit; staying up
 keeps `GET /healthz` and `GET /metrics` readable. So "the unit is `active`"
 no longer means "following": point the external probe at `GET /healthz` and
-alert on a non-`200` (or on the host being unreachable). An *integrity* stop
+alert on a non-`200` (or on the host being unreachable); the repo ships that
+probe, a timer and an `OnFailure=` hook ("Monitoring and alerting" below,
+ADR-0072). An *integrity* stop
 goes further (ADR-0054): the process stays up but answers `503` on the data
 routes, writes no more state, and leaves a `<state>.halted` marker that makes
 the next start refuse with **exit status 78** — which the unit lists under
 `RestartPreventExitStatus=78`, so systemd does not spin on it (§4 has the
 recovery).
+
+### Hardened systemd install (ADR-0071, #67)
+
+The server used to run as the sudo-capable login user, owning the binary, the
+`web/` assets it serves and its own `~/.ssh` and shell files, under a unit with
+two sandbox directives (`systemd-analyze security`: **8.7 EXPOSED**). Any bug
+that gave code execution or an arbitrary file write inside `risepir-rpc` then
+reached the served client (rewrite it and every visitor runs the attacker's
+page), persistence (`authorized_keys`, `.bashrc`) and root at the operator's
+next `sudo`. The shipped unit now runs as a dedicated `risepir` account with no
+login shell, no home and no sudo, and lets it write exactly one directory.
+
+**Layout.**
+
+| path | owner, mode | what | service can |
+|---|---|---|---|
+| `/opt/risepir/bin/risepir-rpc` | `root:root` 0755 | the binary | read, execute |
+| `/opt/risepir/web/**` | `root:root` 0644 (dirs 0755) | the served client: the 11 files of `risepir-http/src/web.rs` plus `fonts/*.woff2` | read |
+| `/var/lib/risepir/` | `risepir:risepir` 0700 (`StateDirectory=risepir`) | the state file and every sibling the server writes next to `--state` | read and write |
+| `/etc/risepir/state.key` | `root:root` 0400 | the optional state key (ADR-0069), handed over by `LoadCredential=` | nothing directly |
+
+Everything else is read-only or invisible to the process: `ProtectSystem=strict`
+makes the whole file system read-only except the state directory, `ProtectHome=yes`
+hides `/home` and `/root`, `PrivateTmp`/`PrivateDevices` give it its own `/tmp`
+and a minimal `/dev`.
+
+**What the server writes (the sandbox allows exactly this).** All of it is next
+to `--state` (here `/var/lib/risepir/risepir-state.bin`), and each name replaces
+the `.bin` extension, so for the live file name they are `risepir-state.tmp`,
+`.journal`, `.journal.tmp`, `.lock`, `.audit`, `.audit.tmp`, `.halted`,
+`.halted.tmp`, `.quarantine`, `.quarantine.tmp`, `.mac` and `.mac.tmp`, plus the
+state file itself. Files are created and renamed in that directory (atomic
+tmp+rename, then an `fsync` of the directory), which is why the *directory*, not
+one file, is the writable unit. The one optional output besides these is
+`--block-metrics-csv <path>` (off by default): put it inside `/var/lib/risepir`.
+`--web <dir>` is read once at startup into memory from a fixed list of files;
+nothing under `/opt/risepir` is ever written. A re-bootstrap (`--snapshot`,
+`--hard-refresh`) and the offline tools (`state-sign`, `state-verify`,
+`time-setup`, `probe`) are operator runs, not part of the service: run them as
+the operator or as root, and `chown -R risepir:risepir /var/lib/risepir` after
+any that wrote there.
+
+**What the sandbox does not do.** The process still holds its assets in memory
+once started, so an attacker already executing inside it can alter what *that
+process* serves until the next restart; read-only assets stop the persistent
+version (a rewritten file that every later start and every `Restart=` would
+serve) and the escalation through the login files. Outbound network is not
+restricted (the server must reach its providers). Hardening shrinks the blast
+radius; it does not make the client delivery tamper-proof (TLS and the
+DNS/CA row in `docs/threat-model.md` §8 are what protect that).
+
+**Fresh install (a new host).**
+
+```bash
+# as the normal operator user, build from a verified main commit (§3.8), then:
+sudo useradd --system --user-group --no-create-home \
+     --home-dir /var/lib/risepir --shell /usr/sbin/nologin risepir
+sudo install -d -m 0755 /opt/risepir/bin /opt/risepir/web/fonts
+sudo install -m 0755 target/release/risepir-rpc /opt/risepir/bin/
+sudo install -m 0644 web/index.html web/app.js web/pir.js web/style.css web/client.wasm \
+     web/status.html web/status.css web/status.js /opt/risepir/web/
+sudo install -m 0644 web/fonts/*.woff2 /opt/risepir/web/fonts/
+sudo cp ops/systemd/risepir.service /etc/systemd/system/risepir.service
+# edit ExecStart's flags if needed, then:
+systemd-analyze verify /etc/systemd/system/risepir.service
+sudo systemctl daemon-reload && sudo systemctl enable --now risepir
+```
+
+Check the asset list against `risepir-http/src/web.rs` (`WebAssets::load`) for the
+commit you built; a file the server expects and cannot read is a startup error,
+not a silent omission. `StateDirectory=` creates `/var/lib/risepir` itself.
+
+**Migrating the live host (operator runbook; the live unit is the sudo-capable
+`ubuntu` one).** Do it in this order. Nothing before step 4 touches the running
+service; a sandbox mistake shows up as `EPERM` or a restart loop, never as state
+damage (saves are atomic tmp+rename).
+
+```bash
+# 0. Pre-flight, no downtime. Copy the live flags and any ExecStartPre guards:
+systemctl cat risepir
+sudo useradd --system --user-group --no-create-home \
+     --home-dir /var/lib/risepir --shell /usr/sbin/nologin risepir
+getent passwd risepir          # shell /usr/sbin/nologin
+sudo -l -U risepir             # "User risepir is not allowed to run sudo"
+
+# 1. Install the code, root-owned, from a verified main commit (§3.8):
+sudo install -d -m 0755 /opt/risepir/bin /opt/risepir/web/fonts
+sudo install -m 0755 target/release/risepir-rpc /opt/risepir/bin/
+sudo install -m 0644 web/index.html web/app.js web/pir.js web/style.css web/client.wasm \
+     web/status.html web/status.css web/status.js /opt/risepir/web/
+sudo install -m 0644 web/fonts/*.woff2 /opt/risepir/web/fonts/
+sha256sum /opt/risepir/bin/risepir-rpc /opt/risepir/web/client.wasm   # record in the deploy notes
+
+# 2. Put the new unit in a scratch location and merge the live flags into it
+#    (only the three paths change: binary, --state, --web):
+cp ops/systemd/risepir.service /tmp/risepir.service
+$EDITOR /tmp/risepir.service
+systemd-analyze verify /tmp/risepir.service
+```
+
+*Step 3, the side-by-side smoke test (still no downtime).* It runs a small
+partial-mode copy of the new unit on other ports and another state directory,
+next to the live server, so the sandbox is exercised against the real network
+and file system before the cutover:
+
+```bash
+sudo sed -e 's#^Description=.*#Description=RisePIR sandbox smoke test#' \
+     -e 's#^StateDirectory=risepir$#StateDirectory=risepir-test#' \
+     -e 's#^WorkingDirectory=.*#WorkingDirectory=/var/lib/risepir-test#' \
+     -e 's#^ExecStart=.*#ExecStart=/opt/risepir/bin/risepir-rpc mainnet --partial --partial-capacity 10000 --state /var/lib/risepir-test/s.bin --web /opt/risepir/web --pir-port 18645 --rpc-port 18545#' \
+     /tmp/risepir.service | sudo tee /etc/systemd/system/risepir-test.service >/dev/null
+sudo systemctl daemon-reload && sudo systemctl start risepir-test
+curl -fsS http://127.0.0.1:18645/healthz   # "ok <head>": provider HTTPS and DNS work under the filter
+sudo systemctl stop risepir-test           # the graceful path: save, journal, lock, rename in the state dir
+sudo ls -l /var/lib/risepir-test           # s.bin, s.journal, s.lock ... all owned by risepir
+journalctl -u risepir-test | grep -i -E 'denied|permission|syscall|SIGSYS|not permitted'   # expect nothing
+sudo systemctl disable --now risepir-test; sudo rm -r /var/lib/risepir-test /etc/systemd/system/risepir-test.service
+sudo systemctl daemon-reload
+```
+
+If the smoke test fails, the log names the denial; fix the unit (the likeliest
+edits are `AF_NETLINK` in `RestrictAddressFamilies=`, or dropping `ProcSubset=pid`)
+and repeat. Do not go on to step 4 with a failing smoke test.
+
+*Step 4, cutover (the only downtime is the state load: about 190 s on a warm
+volume, up to ~77 min the first time a volume restored from a snapshot is read).*
+
+```bash
+sudo systemctl stop risepir                 # waits for "state saved; exiting"
+sudo cp /etc/systemd/system/risepir.service /root/risepir.service.pre-hardening   # rollback copy
+sudo install -d -o risepir -g risepir -m 0700 /var/lib/risepir
+findmnt -T /home/ubuntu -o TARGET; findmnt -T /var/lib/risepir -o TARGET   # same file system => mv is an instant rename
+# the state file and every sidecar that exists (note: the sidecars REPLACE the .bin extension):
+for x in bin journal quarantine mac audit halted; do
+  f=/home/ubuntu/risepir-state.$x; [ -e "$f" ] && sudo mv -v "$f" /var/lib/risepir/
+done
+sudo rm -f /home/ubuntu/risepir-state.tmp /home/ubuntu/risepir-state.lock   # never carry a .tmp or .lock
+sudo chown -R risepir:risepir /var/lib/risepir
+sudo chmod 0700 /var/lib/risepir; sudo chmod 0600 /var/lib/risepir/*
+sudo cp /tmp/risepir.service /etc/systemd/system/risepir.service
+sudo systemd-analyze verify /etc/systemd/system/risepir.service
+sudo systemctl daemon-reload && sudo systemctl start risepir
+journalctl -u risepir -f                    # "state loaded in ..." then block following
+```
+
+If the old `<state>.halted` marker is among the files, the server refuses to
+start with exit 78 and stays down (`RestartPreventExitStatus=78`); that is the
+documented behaviour (§4), not a migration fault. If the live unit passes
+`--state-key-file`, uncomment the `LoadCredential=` line and the flag in the new unit
+(step 2) before this step.
+
+*Step 5, verify.*
+
+```bash
+ps -o user=,comm= -C risepir-rpc                      # risepir risepir-rpc
+grep -E 'CapEff|NoNewPrivs|Seccomp:' /proc/$(pgrep -x risepir-rpc)/status   # CapEff 0, NoNewPrivs 1, Seccomp 2
+systemd-analyze security risepir.service              # record the score; target below 4.0 (was 8.7)
+sudo -u risepir touch /opt/risepir/web/x              # must FAIL: read-only to the service
+sudo -u risepir sh -c 'cat /home/ubuntu/.ssh/authorized_keys'   # must FAIL
+sudo -l -U risepir                                    # not allowed to run sudo
+curl -fsS https://demo.risepir.org/healthz            # ok <head>
+```
+
+then run the usual live check (the byte-exact comparison script) and record the
+score and the SHA-256 values from step 1 in the deploy notes.
+
+*Rollback (a file copy).* `sudo systemctl stop risepir`, copy
+`/root/risepir.service.pre-hardening` back to `/etc/systemd/system/risepir.service`,
+move the state and its sidecars back to the old directory, `chown ubuntu:ubuntu` them,
+`sudo systemctl daemon-reload && sudo systemctl start risepir`. The old build
+directory and the old start scripts stay in place for a soak week; remove them
+(and `/etc/logrotate.d/risepir`, if it was installed) only afterwards. The
+`ubuntu` account keeps its own sudo: that is the operator account; the finding
+is about the *service* identity.
+
+**The first operator step is `systemd-analyze verify`.** `systemd-analyze` is
+Linux-only, and the unit was checked here by hand against `systemd.exec(5)` and
+`systemd.service(5)`, not by running it; the verify and the smoke test above are
+what proves it on the host. Once installed, logs are in the journal: the file
+log, `~/server-complete.log`, and its `logrotate` stanza are obsolete.
+
+After the move, the backup and transfer commands below act on
+`/var/lib/risepir/` (read it as root, or `sudo -u risepir`) instead of `~`.
 
 **State-file backup & restore (drill it once before trusting it):** the
 state file is atomic-by-rename and, as of `RPST2`, carries a whole-file
@@ -822,6 +1015,114 @@ the backup or re-runs the snapshot bootstrap. Legacy `RPST1` and `RPST2`
 files are **refused** by name (the primitive's item hash changed, so their
 cells no longer describe a filter this binary can read): move the file aside
 and re-bootstrap, do not restore them from backup.
+
+### Monitoring and alerting (ADR-0072, #70)
+
+`GET /healthz` answers `503` when something is wrong (ADR-0053), but nothing
+used to *ask* it, and a service that is down answers nothing at all. Three
+independent watchers close that, none of them inside the process:
+
+1. **A probe on the host** (`ops/healthcheck/`, a `systemd` timer): asks `/healthz`
+   every minute and runs your alert command on a bad verdict or no answer.
+2. **A failure hook** (`OnFailure=` on `risepir.service`): fires once when the unit
+   enters the `failed` state, which is where `StartLimitBurst=3` in an hour and exit
+   status 78 (a `.halted` marker refuses the start, ADR-0054) both end.
+3. **Checks from outside the host** (the operator items below): the probe on the
+   host dies with the host.
+
+**Install (as root; after the hardened install above).**
+
+```bash
+install -d -m 0755 /usr/local/lib/risepir
+install -m 0755 ops/healthcheck/risepir-healthcheck.sh /usr/local/lib/risepir/
+cp ops/systemd/risepir-healthcheck.service ops/systemd/risepir-healthcheck.timer \
+   'ops/systemd/risepir-alert@.service' /etc/systemd/system/
+# the alert command: root-owned, mode 0600, never committed (it holds the webhook secret)
+install -d -m 0755 /etc/risepir
+install -m 0600 /dev/null /etc/risepir/alert.env
+$EDITOR /etc/risepir/alert.env                 # see the examples below
+systemd-analyze verify /etc/systemd/system/risepir-healthcheck.service \
+                       /etc/systemd/system/risepir-alert@.service
+cp ops/systemd/risepir.service /etc/systemd/system/risepir.service   # re-merge your live ExecStart flags first
+systemctl daemon-reload
+systemctl enable --now risepir-healthcheck.timer
+systemctl start risepir-healthcheck.service && journalctl -u risepir-healthcheck -n 3   # "ok <head> degraded=..."
+```
+
+`alert.env` is read by `systemd` as root and handed to the sandboxed probe, so the
+probe's user never needs read access to `/etc/risepir`. It sets `ALERT_CMD`, a shell
+command run as `sh -c "$ALERT_CMD" risepir-alert "<text>"`: the text is `"$1"`, also
+in `$ALERT_MESSAGE` and on stdin. Keep `"$1"` quoted. Single quotes keep `$1` literal
+in an `EnvironmentFile`:
+
+```bash
+# ntfy (a topic name is the secret; use a long random one, or a token header)
+ALERT_CMD='curl -fsS --max-time 15 -d "$1" https://ntfy.sh/risepir-REPLACE-ME'
+# Slack incoming webhook
+ALERT_CMD='curl -fsS --max-time 15 -H "Content-Type: application/json" --data-binary "{\"text\":\"$1\"}" https://hooks.slack.com/services/REPLACE/ME/NOW'
+# optional overrides
+#RISEPIR_HEALTH_PORT=8645
+#DOWN_REPEAT_MINUTES=60
+#DEGRADED_REPEAT_MINUTES=1440
+```
+
+(The Slack form puts `$1` inside JSON: a `"` or `\` in the text would break the
+body. The text is the first line of `/healthz` and a fixed sentence, so it carries
+neither; use `jq -n --arg t "$1" '{text:$t}' | curl --data-binary @- ...` if `jq` is
+installed and you want to be robust.) Check it end to end without breaking anything:
+`/usr/local/lib/risepir/risepir-healthcheck.sh --notify "test alert"` run as root with
+`set -a; . /etc/risepir/alert.env; set +a` first.
+
+**What each verdict means and what the probe does.**
+
+| `/healthz` | meaning | alert |
+|---|---|---|
+| `200`, `ok <head>`, `degraded=none` | healthy | none; clears the "down" stamp, so the next outage alerts at once |
+| `200` with `degraded=` naming `quarantine`, `reference_behind`, `crosscheck_dark` or `journal_broken` | following and answering, but an integrity-relevant signal is on (an unplaceable key, a lagging or silent reference, a journal that stopped recording) | `healthy but degraded=...`, **at most once per `DEGRADED_REPEAT_MINUTES` (24 h)**, sooner only if a reason the last alert did not carry appears |
+| `200` with `degraded=reconcile_catchup` / `reconcile_dark` / `reconcile_not_configured` | catch-up lag, a provider outage, or reconcile switched off | none: a long catch-up must not page (read the line in the journal) |
+| `503`, `unhealthy <reasons> <head>` | an integrity halt, a stopped, dead or stalled follow loop, or a request timeout (§4 lists every reason) | `/healthz 503: <first line>`, at most once per `DOWN_REPEAT_MINUTES` (60 min) per distinct reason set; the probe exits nonzero |
+| no answer, or any other status or body | the process is down, still loading state (up to ~77 min after a snapshot restore), or something else holds the port | `/healthz unreachable` / `/healthz <code>: ...`, same rate limit |
+| unit `risepir.service` `failed` | start limit hit, or exit 78 (halted marker) | `unit risepir.service entered the failed state ...`, once, from the hook |
+
+Only the first line and the `degraded=` line of the body are ever logged or sent;
+the halt reason, which names accounts and values, stays in `/healthz` itself.
+A crash that `Restart=on-failure` recovers never reaches `failed`, so the hook is
+silent for it; the probe is what notices the minute of silence. During planned work
+(graceful stop, state load, re-bootstrap) run `systemctl stop risepir-healthcheck.timer`
+first and `systemctl start` it afterwards, or the first minute of silence pages.
+`systemctl is-failed risepir-healthcheck.service` is `failed` exactly while the last
+probe was unhealthy.
+
+**`/metrics` rules, if a Prometheus is ever attached** (`/metrics` is operator-only:
+Caddy answers it `404`, so scrape `127.0.0.1:8645` from the host or over a tunnel;
+there is none today and nothing here needs one):
+
+| series | alert when |
+|---|---|
+| `risepir_healthy` | `== 0` for 2 min (the same verdict as the probe) |
+| `risepir_block_lag` | high for a long time and not shortly after a start, e.g. `> 600` for 30 min (`/healthz` is deliberately not lag-based) |
+| `risepir_integrity_halted` | `== 1` (any halt; the data routes answer `503`) |
+| `risepir_journal_broken` | `== 1` for 10 min |
+| `risepir_quarantined_keys` | `> 0`, and any increase (a capacity or attack signal, ADR-0056) |
+| `risepir_overload_refusals_total` | `rate(...[5m]) > 0` for 15 min (admission control is refusing real clients, ADR-0068) |
+| `risepir_setup_live_generations` | at its bound for 15 min (`/setup` is saturated) |
+
+**Operator items that cannot live in this repo.**
+
+- **An external uptime monitor** on `https://demo.risepir.org/healthz` (any free
+  service, from outside AWS). Alert on the **status code** (`200`), not the body.
+  `/healthz` is public through Caddy; `/metrics` and `/status*` are not
+  (`404`), so a monitor cannot scrape the rest. This is the only check that sees a
+  dead host, a dead Caddy, an expired certificate and DNS.
+- **A CloudWatch alarm on the EC2 status checks** (`StatusCheckFailed` for the
+  instance, with an auto-recover or SNS action). The host's own probe cannot report
+  a host that is gone; a spot instance reclaim shows up here and at the uptime monitor.
+- **An AWS Budget alarm** (monthly cost, with a forecast threshold and an SNS or
+  email action). The deployment is cheap only while the instance is stopped when idle
+  (§3.7); a forgotten large instance is the expensive failure that no health check sees.
+- **Creating `/etc/risepir/alert.env`** and testing it (`--notify`, above), and
+  reconciling the live unit's `StartLimit*` and `OnFailure=` with the repo unit when
+  re-merging the live `ExecStart` flags.
 
 ### Authenticating the persisted state (optional, ADR-0069)
 
@@ -1031,6 +1332,8 @@ Three things about this are load-bearing:
   versus eleven). Threat model §4.2 carries the full accounting.
 - **DNSSEC is on** at the zone, published to the `.org` registry by Cloudflare
   as both registrar and DNS.
+- **Mail records** (SPF, DMARC and a null MX that make the domain hard-fail all
+  mail) are an operator step, §3.10 (#82).
 
 The static address costs **~$3.60/mo**, billed at the in-use rate even while
 the VM is stopped (GCP counts an address attached to a stopped instance as in
@@ -1078,7 +1381,8 @@ that go with it (none of them can be done from the repo):
 `caddy version` on the host first; the repo does not record what is installed.
 If it is older, upgrade (`sudo apt-get install --only-upgrade caddy`), which
 also picks up security fixes; the current stable release is 2.11.9 and the
-shipped file was validated with it. A one-line `request_body max_size 2MB` is
+shipped file was validated with it. The install
+method, the build check and the other host-baseline items are in §3.10. A one-line `request_body max_size 2MB` is
 silently accepted by the adapter *without* setting any limit, which is why the
 file uses the block form; check the adapted JSON (`caddy adapt`) if you edit it.
 
@@ -1308,6 +1612,541 @@ domain changed is *who* that is: a Cloudflare account with 2FA and a registrar
 lock, rather than a free-subdomain provider and a bearer token with neither,
 plus DNSSEC and CAA that a free subdomain could not carry. See threat model
 §4.2 and §8.
+
+## 3.8 Deploying a build: merged, signature-checked, `--locked` (ADR-0070, #65)
+
+**The rule: deploy only a commit that is on `main` of this repo — never a
+feature branch and never a fork branch.** A commit on `main` has been through a
+pull request and the CI gates (`clippy + tests`, conformance, browser, cargo-deny,
+PGR-004/ADR-0021); a commit on a personal branch has not, and nothing else
+stands between it and the public origin. (The first public deployment ran
+`71019b9` from an unmerged fork branch; it reached `main` afterwards through a
+sync PR, which is a review after the fact. #65.)
+
+Every production build is `--locked`: it builds exactly the dependency graph
+`Cargo.lock` records, including the commit of `bao-ninh-orochi/IKPIR` the lock
+pins, and fails instead of re-resolving if the lock is stale. Never run a deploy
+build without it.
+
+**Recipe** (on the build host, in the checkout; `<sha>` is a commit you chose
+from the merged history, normally the tip of `origin/main`):
+
+```bash
+git fetch origin
+git switch --detach <sha>                      # a detached HEAD: no branch to drift
+git merge-base --is-ancestor HEAD origin/main \
+  && echo "on main" || { echo "NOT on main: do not deploy"; exit 1; }
+git verify-commit HEAD || { echo "signature not verified: do not deploy"; exit 1; }
+cargo build --locked --release -p risepir-rpc
+cargo run --locked -p xtask --release -- web
+# the deploy record (paste into the deploy notes, see below):
+git rev-parse HEAD
+sha256sum Cargo.lock web/client.wasm target/release/risepir-rpc
+```
+
+The same recipe with the E2 flag from §1 (`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS`)
+on a GCP E2 host. On macOS use `shasum -a 256` for `sha256sum`. Never `git pull`
+on a deploy host: it merges whatever branch happens to be checked out.
+
+**The signature check has to be set up once per host.** `git verify-commit`
+exits non-zero for a commit whose key it does not know, so an unset-up host
+fails closed, which is the intent. Commits on `main` are squash-merged by
+GitHub's web interface and carry GitHub's web-flow GPG signature (git reports
+key `B5690EEEBB952194` at the time of writing). To make them verifiable:
+
+```bash
+curl -fsSL https://github.com/web-flow.gpg | gpg --import
+gpg --fingerprint B5690EEEBB952194     # compare with GitHub's published web-flow key
+```
+
+Commits signed over SSH (a maintainer's own) verify through an allowed-signers
+file instead: `git config gpg.ssh.allowedSignersFile ~/.ssh/allowed_signers`,
+with one line per maintainer, `<email> namespaces="git" <ssh-public-key>`.
+Fetch each public key from a channel you already trust (the maintainer in
+person, or `https://github.com/<login>.keys` for an account you have verified),
+not from the repository being deployed. If the host cannot be set up this way,
+run `git verify-commit <sha>` on a machine that can and record the result in the
+deploy notes; do not skip the step.
+
+**Deploy notes.** Record, per deployment: the date, the deployed commit SHA, the
+`sha256` of `Cargo.lock` (it moves with every dependency-advisory refresh, #64,
+and a running server only picks one up after a rebuild), the `sha256` of
+`target/release/risepir-rpc`, and the `sha256` of `web/client.wasm`. The last one
+is the browser-side code every visitor runs (#27/#28); anyone can check that the
+origin serves the build you recorded:
+
+```bash
+curl -fsS https://<origin>/client.wasm | sha256sum    # must equal the recorded web/client.wasm hash
+```
+
+**Operator checklist: items that cannot be done from this repo (#65).**
+
+- [ ] Protect `bao-ninh-orochi/IKPIR`'s release tags with a ruleset, so a tag
+  such as `v0.2.0-perf` cannot be moved or deleted. Run once as the repo owner
+  (IKPIR is public, so a free ruleset is available):
+
+  ```bash
+  gh api -X POST repos/bao-ninh-orochi/IKPIR/rulesets --input - <<'JSON'
+  {"name":"protect-release-tags","target":"tag","enforcement":"active",
+   "conditions":{"ref_name":{"include":["refs/tags/v*"],"exclude":[]}},
+   "rules":[{"type":"deletion"},{"type":"non_fast_forward"},{"type":"update"}]}
+  JSON
+  gh api repos/bao-ninh-orochi/IKPIR/rulesets --jq '.[].name'    # verify
+  ```
+
+  Optionally the same for the `perf/optimized` branch: `"target":"branch"`,
+  `"include":["refs/heads/perf/optimized"]`, rules `deletion` and `non_fast_forward`.
+- [ ] Know what you depend on. IKPIR, the cryptographic core, is a git
+  dependency in a **single personal account** (`Cargo.toml` pins the tag
+  `v0.2.0-perf`; `Cargo.lock` pins the exact commit). That is a custody risk: a
+  compromised account could publish a new commit and move the tag. `--locked`
+  means this repo's builds are unaffected until someone changes `Cargo.lock` in
+  a reviewed PR, and `deny.toml` `[sources]` already refuses any other git
+  source; the tag ruleset above and two-factor authentication on the account are
+  the remaining controls. Vendoring the dependency is the stronger option and is
+  not done.
+- [ ] If the host has a provisioning script of its own (none lives in this
+  repo), its `cargo build` / `cargo run` lines get `--locked` and its deploy step
+  follows the recipe above.
+- [ ] Set up commit-signature verification on each build host, as above.
+
+## 3.9 Repository protections (operator steps, ADR-0073, #79)
+
+None of these is a file in the repo; each is a setting on GitHub. State as of
+the day #79 was fixed: `bao-ninh-orochi/private-ETH-getBalance` is a **private
+personal** repository on the free plan, and GitHub Actions is **disabled** on it
+(the minutes quota). Until the steps below are done, the control is the
+convention: no direct pushes to `main`, no merge on red or pending checks, every
+change through a PR.
+
+- **Branch protection.** On a private personal repo this needs GitHub Pro; on
+  the free plan both classic rules and rulesets return HTTP 403. Once on Pro,
+  run it once, with the four required checks named exactly as the `name:` values
+  in `.github/workflows/ci.yml`:
+
+  ```sh
+  cat > protection.json <<'JSON'
+  {
+    "required_status_checks": {
+      "strict": true,
+      "contexts": [
+        "clippy + tests",
+        "conformance (byte-exact vs ground truth)",
+        "browser (wasm client + headless Chromium)",
+        "cargo-deny (advisories, licenses, sources)"
+      ]
+    },
+    "enforce_admins": false,
+    "required_pull_request_reviews": null,
+    "restrictions": null,
+    "allow_force_pushes": false,
+    "allow_deletions": false
+  }
+  JSON
+  gh api -X PUT repos/bao-ninh-orochi/private-ETH-getBalance/branches/main/protection \
+    --input protection.json
+  ```
+
+  `required_pull_request_reviews` is `null` because the owner self-merges;
+  `enforce_admins: false` leaves the owner able to merge a PR whose checks
+  are green and to recover from a broken `main`. The checks only exist as
+  contexts once the workflow has run, so re-enable Actions first. The public
+  upstream copy is a separate repository and needs the same rule.
+- **Re-enable Actions** when the quota resets: `gh workflow enable CI` and
+  `gh workflow enable nightly` (add `-R <owner>/<repo>` outside the checkout).
+  Until then the gates run locally (`CLAUDE.md`, "Build & test") and every merge is
+  preceded by `cargo deny check`.
+- **Dependabot alerts and security updates** need no Actions and no file; turn
+  them on:
+
+  ```sh
+  gh api -X PUT repos/bao-ninh-orochi/private-ETH-getBalance/vulnerability-alerts
+  gh api -X PUT repos/bao-ninh-orochi/private-ETH-getBalance/automated-security-fixes
+  ```
+- **Dependabot version updates** are configured by `.github/dependabot.yml`
+  (weekly, grouped, no auto-merge). They run on GitHub's own infrastructure,
+  and GitHub's documentation says that does not count against included Actions
+  minutes and is not stopped by disabling Actions on the repository. That is
+  **unverified under a billing lock**: after the file lands, confirm that the
+  first run appears under Insights, Dependency graph, Dependabot. While Actions
+  is off, the PRs Dependabot opens get no CI, so each one needs the local gates
+  and `cargo deny check` before it is merged.
+- **Secret scanning and push protection:** enable both in Settings, Code
+  security where the plan offers them (free for public repositories; a private
+  repository needs GitHub Secret Protection).
+- **Private vulnerability reporting** is unavailable on a private repository.
+  When the repository (or the public upstream copy where reports should land)
+  is public, enable it:
+  `gh api -X PUT repos/<owner>/<repo>/private-vulnerability-reporting`, then
+  update `SECURITY.md`.
+- **Advisories between PRs:** `nightly.yml` runs `cargo deny --locked check
+  advisories` every night once Actions is on. Until then, run it by hand
+  weekly.
+
+## 3.10 Host and account baseline (operator steps, #68 #72 #76 #82)
+
+Nothing in this section is a file in the repo or a code change: each item is a
+setting on the workstation, the AWS account, the host, or the Cloudflare zone.
+Every block is marked with where it runs. **OPERATOR** means a human runs it
+there; no one else (no agent, no CI) has run any of it, and each block ends
+with a one-line `# verify` you can paste to confirm the result. Region is
+`us-east-1` throughout. The `Host pegb-aws` name is the operator's own
+`~/.ssh/config` alias for the demo host; substitute yours.
+
+State of the audit (2026-11): the live host is a spot instance in `us-east-1`
+behind an Elastic IP, serving `demo.risepir.org` (§3.7). The items below are
+what the audit found open on it.
+
+### #68: no SSH agent forwarding to the demo host
+
+The demo host needs no credentials of its own. It builds from public
+repositories over HTTPS (§3.5 step 3) and takes its code through the verified
+deploy recipe (§3.8, ADR-0070: a read-only HTTPS fetch of a merged,
+signature-checked commit). So there is nothing for an agent to do on it, and a
+forwarded agent is pure exposure: while you are connected, anyone with root on
+the host can use the socket to sign as every key in your agent, including the
+key that has write access to your GitHub account and the repositories that
+protect the release tags (agent hijack, the 2019 matrix.org incident pattern).
+A compromise of the public host would become a compromise of your GitHub
+account.
+
+**OPERATOR, on the workstation.** In `~/.ssh/config`, the host block must come
+*before* any `Host *` block (OpenSSH uses the first value it finds), and no
+`Host *` block may set `ForwardAgent yes`:
+
+```
+Host pegb-aws
+    HostName demo.risepir.org
+    User ubuntu
+    IdentityFile ~/.ssh/<host-only-key>
+    IdentitiesOnly yes
+    ForwardAgent no
+```
+
+```bash
+# OPERATOR (workstation)
+ssh -G pegb-aws | grep -i '^forwardagent'          # verify: prints "forwardagent no"
+ssh pegb-aws 'echo "agent socket: ${SSH_AUTH_SOCK:-none}"'   # verify: prints "agent socket: none"
+```
+
+If you need to reach the host through another machine, use `ProxyJump`, never
+agent forwarding. If a key must live on the host (it should not), make it a
+**read-only deploy key scoped to one repository**, never an account key:
+
+```bash
+# OPERATOR (host): generate a key that exists only here
+ssh-keygen -t ed25519 -N '' -C 'risepir-host-readonly' -f ~/.ssh/deploy_readonly
+# OPERATOR (workstation, after copying the .pub over): read-only is the default
+gh repo deploy-key add ./deploy_readonly.pub -R bao-ninh-orochi/private-ETH-getBalance -t risepir-host-readonly
+gh repo deploy-key list -R bao-ninh-orochi/private-ETH-getBalance   # verify: read-only (not "allow write") entry present
+```
+
+Review what is registered on the account, and make your GitHub key ask before
+each use:
+
+```bash
+# OPERATOR (workstation)
+gh api user/keys --jq '.[]|[.id,.title,.created_at]'     # verify: every row is a key you recognise
+ssh-add -c ~/.ssh/<github-key>                            # verify: ssh-add -l shows it; each use now prompts
+```
+
+If the host was ever treated as possibly compromised while a forwarded agent
+was connected, rotate the GitHub key (add the new one, then delete the old with
+`gh api -X DELETE user/keys/<id>`).
+
+- [ ] `ForwardAgent no` for the demo host; `ssh -G` verified
+- [ ] GitHub account keys reviewed; confirm-on-use enabled for the GitHub key
+
+### #72: cloud hygiene
+
+**1. Delete open and unused security groups.** `launch-wizard-1` allows
+`tcp/22` from `0.0.0.0/0`. It is not attached today, but it invites an attach by
+accident. A stale `/32` group lingers too.
+
+```bash
+# OPERATOR (AWS): find any group that opens 22 to the world
+aws ec2 describe-security-groups --region us-east-1 \
+  --query "SecurityGroups[?IpPermissions[?FromPort==\`22\` && contains(IpRanges[].CidrIp,'0.0.0.0/0')]].[GroupId,GroupName]" --output text
+# list every group, and the groups actually in use, to spot the stale /32 one
+aws ec2 describe-security-groups --region us-east-1 --query 'SecurityGroups[].[GroupId,GroupName]' --output text
+aws ec2 describe-network-interfaces --region us-east-1 --query 'NetworkInterfaces[].Groups[].GroupId' --output text
+# delete each unused one (AWS refuses, harmlessly, if it is still attached)
+aws ec2 delete-security-group --region us-east-1 --group-id <sg-id of launch-wizard-1>
+aws ec2 delete-security-group --region us-east-1 --group-id <sg-id of the stale /32 group>
+# verify: prints nothing
+aws ec2 describe-security-groups --region us-east-1 --filters Name=group-name,Values=launch-wizard-1 --query 'SecurityGroups[].GroupId' --output text
+```
+
+The live instance's group must stay as it is: inbound 80 and 443 for the
+public origin, and 22 only from your own address.
+
+**2. Remove the stale GitHub key `risepir-gcp-vm`.** It belongs to the deleted
+GCP VM and is still registered with write access.
+
+```bash
+# OPERATOR (workstation)
+gh auth refresh -s admin:public_key
+gh api user/keys --jq '.[]|select(.title=="risepir-gcp-vm")|.id'
+gh api -X DELETE user/keys/<id from the line above>
+# verify: prints nothing
+gh api user/keys --jq '.[]|select(.title=="risepir-gcp-vm")|.id'
+```
+
+**3. Encrypt storage, and keep secrets out of images.** The root volume, the
+AMI `ami-012ec4258803cf881` and its snapshot are unencrypted, and they contain
+the TLS private key, the ACME account key, the SSH host keys and the DuckDNS
+token. Turn on default encryption first, so nothing new is created unencrypted:
+
+```bash
+# OPERATOR (AWS)
+aws ec2 enable-ebs-encryption-by-default --region us-east-1
+aws ec2 get-ebs-encryption-by-default --region us-east-1 --query EbsEncryptionByDefault --output text   # verify: True
+```
+
+Then delete the old image and its snapshot. Look the snapshot up from the image
+before deregistering it, and rotate the DuckDNS token regardless (§3.7: that
+name is retired, but the token was on the image):
+
+```bash
+# OPERATOR (AWS)
+aws ec2 describe-images --region us-east-1 --image-ids ami-012ec4258803cf881 \
+  --query 'Images[].BlockDeviceMappings[].Ebs.SnapshotId' --output text    # note the snap-... id
+aws ec2 deregister-image --region us-east-1 --image-id ami-012ec4258803cf881
+aws ec2 delete-snapshot --region us-east-1 --snapshot-id <snap-id from above>
+# verify: both report "does not exist" / InvalidAMIID.NotFound / InvalidSnapshot.NotFound
+aws ec2 describe-images --region us-east-1 --image-ids ami-012ec4258803cf881
+```
+
+The **live root volume stays unencrypted until the host is rebuilt**
+(encryption cannot be switched on in place). Do that rebuild when applying the
+host changes of #67 and #76: launch the replacement with the flag below and
+restore the state from an encrypted copy of a snapshot. Budget the lazy
+hydration time: the first load from a snapshot volume took 77 minutes on
+2026-11-07.
+
+```bash
+# OPERATOR (AWS): the encryption flag on a launch, in addition to your usual run-instances arguments
+#   --block-device-mappings '[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":100,"VolumeType":"gp3","Encrypted":true,"DeleteOnTermination":false}}]'
+# an encrypted copy of a snapshot you need to restore from:
+aws ec2 copy-snapshot --region us-east-1 --source-region us-east-1 --source-snapshot-id <snap-id> --encrypted --description 'risepir state, encrypted'
+# verify: Encrypted is True on the new volume
+aws ec2 describe-volumes --region us-east-1 --volume-ids <new-vol-id> --query 'Volumes[].Encrypted' --output text
+```
+
+Prefer not to image the host at all: the state file is the only thing worth
+keeping (§4 backups), and everything else is rebuilt from the repo (§3.8). If an
+image is unavoidable, make it encrypted *and* strip the secrets first:
+
+```bash
+# OPERATOR (host), before creating an image
+sudo systemctl stop caddy risepir          # risepir stops gracefully and saves
+sudo rm -rf /var/lib/caddy/.local/share/caddy   # TLS keys and the ACME account key; reissued on next start
+sudo rm -f /etc/ssh/ssh_host_*                  # host keys; cloud-init regenerates them on a new instance
+sudo cloud-init clean --logs
+# remove the DuckDNS token from wherever it was kept (crontab, a script, ~/.bash_history), then:
+history -c
+# verify: nothing is left
+sudo ls /var/lib/caddy/.local/share/caddy /etc/ssh/ssh_host_* 2>&1 | head
+```
+
+**4. Replace the long-lived static IAM key.** The IAM user `cans-bench-agent`
+uses a static access key that is months old on the workstation. If it were
+stolen the attacker could run instances (cost abuse) and, worse, re-point the
+demo's Elastic IP to a host they control, which passes HTTP-01 for
+`demo.risepir.org` and then serves a malicious client under the name. Rotate it,
+move to short-lived credentials, and scope what the identity may do to the
+address:
+
+```bash
+# OPERATOR (workstation): rotate now
+aws iam list-access-keys --user-name cans-bench-agent
+aws iam create-access-key --user-name cans-bench-agent        # put the new pair in ~/.aws/credentials
+aws sts get-caller-identity                                   # verify: succeeds with the NEW key
+aws iam update-access-key --user-name cans-bench-agent --access-key-id <old-key-id> --status Inactive
+# after a day with nothing broken:
+aws iam delete-access-key --user-name cans-bench-agent --access-key-id <old-key-id>
+aws iam list-access-keys --user-name cans-bench-agent --query 'AccessKeyMetadata[].[AccessKeyId,Status]' --output text   # verify: one active key
+```
+
+Then stop using a static key at all on any workstation that can re-point the
+address: use `aws configure sso` (or `aws sts assume-role` into a role with a
+one-hour session) and delete the user's access keys. Scope the identity so that
+only the demo's address and instance can be associated, disassociated or
+released (fill in the two ARNs; an administrator attaches it, because the key
+cannot read its own policy):
+
+```bash
+# OPERATOR (AWS, as an administrator)
+aws iam put-user-policy --user-name cans-bench-agent --policy-name deny-eip-except-demo --policy-document '{
+  "Version":"2012-10-17",
+  "Statement":[{"Effect":"Deny",
+    "Action":["ec2:AssociateAddress","ec2:DisassociateAddress","ec2:ReleaseAddress"],
+    "NotResource":["arn:aws:ec2:us-east-1:<account-id>:elastic-ip/<demo-eipalloc-id>",
+                   "arn:aws:ec2:us-east-1:<account-id>:instance/<demo-instance-id>"]}]}'
+# verify: the demo allocation is allowed, any other is explicitly denied
+aws iam simulate-principal-policy --policy-source-arn arn:aws:iam::<account-id>:user/cans-bench-agent \
+  --action-names ec2:AssociateAddress --resource-arns arn:aws:ec2:us-east-1:<account-id>:elastic-ip/eipalloc-0000000000000000 \
+  --query 'EvaluationResults[].EvalDecision' --output text
+```
+
+**5. Detection.** Confirm CloudTrail and GuardDuty are on; if either list is
+empty, enable it (the first CloudTrail trail of management events is free;
+GuardDuty has a 30-day trial).
+
+```bash
+# OPERATOR (AWS)
+aws cloudtrail describe-trails --region us-east-1 --query 'trailList[].[Name,IsMultiRegionTrail]' --output text
+aws guardduty list-detectors --region us-east-1
+# only if empty:
+aws cloudtrail create-trail --name mgmt-events --s3-bucket-name <log-bucket> --is-multi-region-trail --region us-east-1
+aws cloudtrail start-logging --name mgmt-events --region us-east-1
+aws guardduty create-detector --enable --region us-east-1
+# verify: logging is on, and a detector id is listed
+aws cloudtrail get-trail-status --name mgmt-events --region us-east-1 --query IsLogging
+```
+
+**6. Teardown order for the address and the name.** If the Elastic IP is
+released while a DNS record still points at it, the next holder of that IP can
+answer Let's Encrypt's HTTP-01 challenge and obtain a certificate for the name
+(a dangling-record takeover). So the order is fixed: **DNS first, then the
+address, then the instance, then the data.**
+
+```bash
+# 1. OPERATOR (Cloudflare dashboard, zone risepir.org, DNS): delete the A record "demo"
+#    (or repoint it at the replacement host's address first). Note the TTL it had.
+dig +short A demo.risepir.org @1.1.1.1                 # verify: empty (or the replacement address)
+
+# 2. OPERATOR (workstation): clear and delete the DuckDNS name (retired, ADR-0066)
+read -rs DUCKDNS_TOKEN && export DUCKDNS_TOKEN         # not in your shell history
+curl -fsS "https://www.duckdns.org/update?domains=private-eth-getbalance&token=${DUCKDNS_TOKEN}&clear=true"; echo
+unset DUCKDNS_TOKEN                                    # then delete the name in the DuckDNS web UI and rotate the token
+dig +short A private-eth-getbalance.duckdns.org @1.1.1.1   # verify: empty or NXDOMAIN
+
+# 3. wait one full TTL (resolver caches), then OPERATOR (AWS):
+aws ec2 describe-addresses --region us-east-1 --query 'Addresses[].[AllocationId,AssociationId,PublicIp,InstanceId]' --output text
+aws ec2 disassociate-address --region us-east-1 --association-id <eipassoc-...>
+aws ec2 release-address --region us-east-1 --allocation-id <eipalloc-...>
+aws ec2 describe-addresses --region us-east-1 --query 'Addresses[].PublicIp' --output text   # verify: the address is gone
+
+# 4. only then: terminate the instance, then delete its volumes and snapshots
+aws ec2 terminate-instances --region us-east-1 --instance-ids <i-...>
+aws ec2 describe-instances --region us-east-1 --instance-ids <i-...> --query 'Reservations[].Instances[].State.Name' --output text   # verify: terminated
+```
+
+The state file is the one thing to copy off (to encrypted storage) before step
+4; it is not secret, but it is hours of replay.
+
+- [ ] Open and unused security groups deleted
+- [ ] `risepir-gcp-vm` GitHub key removed
+- [ ] EBS default encryption on; old AMI and snapshot deleted; DuckDNS token rotated
+- [ ] Live host rebuilt on an encrypted volume (together with #67 and #76)
+- [ ] Static IAM key replaced by short-lived credentials; address actions scoped
+- [ ] CloudTrail and GuardDuty confirmed on
+- [ ] Teardown order known and followed for any future host move
+
+### #76: keep Caddy, the SSM agent and the OS patched
+
+**Caddy.** Install it from Caddy's own signed apt repository, not from a
+distribution-frozen package or a hand-copied binary, so that
+`unattended-upgrades` (below) keeps it current. The repository requires
+**Caddy >= 2.10** for the `request_body { max_size }` block (ADR-0066, §3.7);
+the audit found 2.11.7 deployed and **2.11.9** (2026-11-05) the current
+release. Treat 2.11.9 as the floor today and re-check
+`gh release list --repo caddyserver/caddy` when you touch the host; this paragraph
+records the method plus a last-verified date (2026-11-22), not a version to
+keep forever.
+
+```bash
+# OPERATOR (host): first time only, install from the official apt repository
+sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
+sudo apt-get update && sudo apt-get install -y caddy
+# already apt-installed: just upgrade
+sudo apt-get update && sudo apt-get install --only-upgrade -y caddy
+sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl restart caddy
+# verify: installed by dpkg (not a stray binary), version >= 2.11.9, and the Go it was built with
+dpkg -S "$(command -v caddy)"
+dpkg --compare-versions "$(caddy version | awk '{print $1}' | tr -d v)" ge 2.11.9 && echo "caddy ok"
+caddy build-info | grep -E '^(go|path|mod)\b' | head
+systemctl is-active caddy
+```
+
+If `dpkg -S` reports no owning package, the binary was copied by hand: the apt
+install above replaces it. A host whose Caddy was built with a Go release that
+predates the HTTP/2 server fixes is the case this check exists for; compare the
+`go` line with the current stable Go and rebuild or upgrade if it is behind.
+
+**SSM agent.** `amazon-ssm-agent` runs as a snap on the Ubuntu image. The
+instance has no IAM instance profile, so the agent has no role and nothing uses
+it. Remove it; if you want Session Manager later, attach a role scoped to
+`AmazonSSMManagedInstanceCore` first and keep the snap current.
+
+```bash
+# OPERATOR (host)
+snap list amazon-ssm-agent
+sudo snap remove --purge amazon-ssm-agent
+snap list amazon-ssm-agent                  # verify: "no matching snaps installed"
+# or, if you are keeping it with a role attached: sudo snap refresh amazon-ssm-agent
+```
+
+**OS updates.** The audit found 21 pending updates with `unattended-upgrades`
+enabled, which means security updates may not be applying.
+
+```bash
+# OPERATOR (host)
+systemctl is-enabled unattended-upgrades                    # verify: enabled
+sudo unattended-upgrade --dry-run -d 2>&1 | tail -20
+sudo tail -50 /var/log/unattended-upgrades/unattended-upgrades.log
+apt list --upgradable 2>/dev/null | head -30
+sudo apt-get update && sudo apt-get upgrade -y              # apply the pending updates now
+apt list --upgradable 2>/dev/null | grep -ci security       # verify: 0 pending security updates
+# a kernel or libc update asks for a reboot; save the state first, then reboot:
+test -f /var/run/reboot-required && echo "reboot needed: sudo systemctl stop risepir (graceful save), then sudo reboot"
+```
+
+**Rust toolchain.** `rust-toolchain.toml` pins `1.96.0`, and its comment says to
+bump deliberately in its own commit because `docs/numbers.md` is
+toolchain-sensitive. Later point releases carry miscompilation fixes, so a bump
+to the latest stable patch is recommended; it is a separate repo PR (re-run the
+gates and the conformance check, and note whether any number moves), not part of
+this section.
+
+- [ ] Caddy >= 2.11.9 from the official apt repository; `caddy build-info` checked
+- [ ] SSM agent removed (or given a scoped role)
+- [ ] `unattended-upgrades` verified; pending security updates applied
+- [ ] Rust toolchain patch bump scheduled as its own PR
+
+### #82: `risepir.org` publishes no mail records
+
+The domain sends and receives no mail, but publishes no SPF, DMARC or MX, so
+anyone can send mail claiming to be `@risepir.org` and it will not fail sender
+authentication. For a project that asks readers to trust its domain, spoofed
+mail "from" it is a phishing aid. Publish hard-fail records.
+
+**OPERATOR (Cloudflare dashboard, zone `risepir.org`, DNS, Add record; all DNS
+only):**
+
+| type | name | content |
+|---|---|---|
+| `TXT` | `@` | `"v=spf1 -all"` |
+| `TXT` | `_dmarc` | `"v=DMARC1; p=reject; sp=reject; adkim=s; aspf=s"` |
+| `MX` | `@` | priority `0`, mail server `.` (the null MX, RFC 7505: "this domain accepts no mail") |
+
+```bash
+# OPERATOR (workstation)
+dig +short TXT risepir.org @1.1.1.1            # verify: "v=spf1 -all"
+dig +short TXT _dmarc.risepir.org @1.1.1.1     # verify: "v=DMARC1; p=reject; sp=reject; adkim=s; aspf=s"
+dig +short MX risepir.org @1.1.1.1             # verify: 0 .
+```
+
+Add `rua=mailto:<address>` to the DMARC record only if you have a mailbox that
+will read the reports. If Cloudflare Email Routing (or any real mail) is ever
+enabled for this domain, revise all three records together, or you will reject
+your own mail. The security contact in `SECURITY.md` is on a different domain
+(`orochi.network`), whose mail authentication is not controlled from this zone.
+
+- [ ] SPF, DMARC and null MX published; the three `dig` checks pass
 
 ## 4. Operational notes (the never-wrong-answer contract, operationally)
 
@@ -1671,7 +2510,7 @@ plus DNSSEC and CAA that a free subdomain could not carry. See threat model
   build on a new machine.
 - **A fresh clone has no `web/client.wasm`.** It is a build artifact
   `.gitignore` excludes, so `--web web` fails at startup
-  (`web/client.wasm: No such file`) until `cargo run -p xtask --release --
+  (`web/client.wasm: No such file`) until `cargo run --locked -p xtask --release --
   web` runs once (needs the `wasm32` target; the deployed VM's pinned
   toolchain already carries it).
 - **Before deploying a binary that tightens the state-file loader (#78), prove
@@ -1737,7 +2576,8 @@ the server — an ungraceful stop, which at the complete set means a journal
 replay on the way back up.
 
 If you run the systemd unit (`ops/systemd/risepir.service`) instead, none of
-this applies: journald rotates on its own.
+this applies: journald rotates on its own, and the service user cannot write
+`~/server-complete.log` anyway (ADR-0071).
 
 ### Migration: the `xxh3_128` pin bump — REQUIRED, and NOT YET RUN
 
@@ -1785,9 +2625,12 @@ clean and answered `0x0` for every account.
 
 ```bash
 gcloud compute instances start risepir
+# <sha> is a commit on origin/main, checked per §3.8 (never `git pull`):
 gcloud --quiet compute ssh risepir --command='cd ~/private-eth-getbalance && \
-  git pull && cargo build --release -p risepir-rpc && \
-  cargo run -p xtask --release -- web'
+  git fetch origin && git switch --detach <sha> && \
+  git merge-base --is-ancestor HEAD origin/main && git verify-commit HEAD && \
+  cargo build --locked --release -p risepir-rpc && \
+  cargo run --locked -p xtask --release -- web'
 # The state file must move aside, or --snapshot is silently ignored:
 gcloud --quiet compute ssh risepir \
   --command='mv ~/risepir-state.bin ~/risepir-state.bin.rpst2-20260731'
@@ -1861,7 +2704,8 @@ feed, real LWE parameters — the whole lookup performed **inside a browser page
   25,580,844, likewise byte-exact against `rpc.flashbots.net` (`1rpc.io` had
   already pruned that state — unavailable, not disagreeing).
 - What crossed the wire for that lookup: **39,335 bytes** of LWE query, 38,419
-  bytes of response, 22,525 bytes of public delta. Zero addresses, in any form.
+  bytes of response, 22,525 bytes of public delta. No address was sent in the clear
+(the query is an LWE ciphertext).
 - An untracked address rendered as an **error** explaining why it will not answer
   `0`, never a zero balance.
 - Gates, both green against this deployment: `node web/test/e2e.mjs` (18 checks,
@@ -2778,7 +3622,7 @@ PASS: 0 failing checks          (51 checks, exit 0)
 
 **The CLI client, driven from the Mac against the public origin** — the shape
 `CLAUDE.md` calls "front end + rewind client on THIS machine against a remote
-PIR server", where the queried address never leaves the laptop:
+PIR server", where the queried address is never sent to the server in the clear:
 
 ```
 2026-08-17T10:06:05Z risepir-rpc client: downloading setup bundle from https://demo.risepir.org ...
@@ -3063,7 +3907,7 @@ and the first start against the new checkout failed immediately —
 artifact `.gitignore` excludes, and nothing had produced one in `~/build-4`
 yet. Fixed live by copying the wasm from the original checkout; the
 durable fix, and the one to reach for on the next fresh clone, is
-`cargo run -p xtask --release -- web` (the VM's pinned toolchain already
+`cargo run --locked -p xtask --release -- web` (the VM's pinned toolchain already
 carries the `wasm32` target).
 
 **Timeline (UTC), this migration's own events** — the fuller
@@ -3381,17 +4225,17 @@ way:
 ```bash
 # server (no wasm involved — plain RUSTFLAGS also works here, see below):
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=x86-64-v3" \
-  cargo build --release -p risepir-rpc
+  cargo build --locked --release -p risepir-rpc
 # web/client.wasm + the host-side xtask binary — plain RUSTFLAGS breaks this one:
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=x86-64-v3" \
-  cargo run -p xtask --release -- web
+  cargo run --locked -p xtask --release -- web
 ```
 
 **Why not plain `RUSTFLAGS`.** Env `RUSTFLAGS` overrides *every* rustflags
 source, not just `.cargo/config.toml`'s `[build] rustflags` — including
 `[target.wasm32-unknown-unknown] rustflags`, which carries the mandatory
 `--cfg getrandom_backend="custom"`. Verified on the VM: plain
-`RUSTFLAGS="-C target-cpu=x86-64-v3" cargo run -p xtask --release -- web`
+`RUSTFLAGS="-C target-cpu=x86-64-v3" cargo run --locked -p xtask --release -- web`
 fails — rustc warns `'x86-64-v3' is not a recognized processor for this
 target` and the run ends with `xtask web: the wasm build failed`. The
 target-scoped `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` beats
@@ -3455,7 +4299,7 @@ machine type changed, nothing about how it is driven did.
 
 | step | who | needs |
 |---|---|---|
-| build (`cargo build --release`) | either of us | nothing — `bao-ninh-orochi/IKPIR` is public now |
+| build (`cargo build --locked --release`; a *deployed* build is a merged, signature-checked commit of `main`, §3.8) | either of us | nothing — `bao-ninh-orochi/IKPIR` is public now |
 | §1 partial demo, end to end | either of us (already done, §5) | nothing |
 | §2.1 gate query + export | ~~**you**~~ — **done 2026-07-26**, driven from this environment after `gcloud services enable bigquery.googleapis.com` (the project already had billing, so no separate Google-account step was needed after all) | BigQuery + a GCS bucket on the same project |
 | §2.2 complete-mainnet run | **done 2026-07-26** — live on the 64 GB box (§5.3) | the shards + the two gate numbers |

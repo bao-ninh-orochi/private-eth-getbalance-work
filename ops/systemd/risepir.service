@@ -1,30 +1,60 @@
-# systemd unit for the RisePIR server (deploy.md §3.6 "Supervision", roadmap C1).
+# systemd unit for the RisePIR server (deploy.md §3.6 "Supervision", roadmap C1;
+# hardened per ADR-0071, #67). Full install and the migration of a live host:
+# deploy.md "Hardened systemd install".
 #
-# Replaces the tmux recipe: survives reboots, restarts on failure, and —
-# the part the tmux shape got wrong once (deploy.md "Graceful stop") —
-# stops via SIGINT straight to the binary with a generous save window, so
-# a stop is always the graceful state-save path. There is no wrapper
-# shell: ExecStart *is* the pane-process `exec` trick, for free.
+# Layout (nothing here is writable by the service except its state directory):
+#   /opt/risepir/bin/risepir-rpc   root:root 0755   the binary (read-only to the service)
+#   /opt/risepir/web/**            root:root 0644   the served client (read-only to the service)
+#   /var/lib/risepir/              risepir:risepir 0700 (StateDirectory=)
+#                                  the state file and every sidecar the server writes
+#                                  next to it: .tmp .journal .journal.tmp .lock .audit
+#                                  .audit.tmp .halted .halted.tmp .quarantine
+#                                  .quarantine.tmp .mac .mac.tmp
+# The service user `risepir` is a system account with no login shell, no home
+# and no sudo; it cannot write the code or the client it serves, so a bug in the
+# process can no longer rewrite the page that every visitor runs (#67).
 #
-# Install (as root on the VM; edit User/paths to the actual login first):
+# The ExecStart flags below are the repo's reference form. A live host must
+# copy its own from `systemctl cat risepir` first (the live unit also passes
+# e.g. `--prefetch 4 --answer-timing-header`, and runs the complete set, so it
+# has no `--partial`), changing only the three paths.
+#
+# Install (as root on the VM; the steps in order are in deploy.md):
 #   cp ops/systemd/risepir.service /etc/systemd/system/
+#   systemd-analyze verify /etc/systemd/system/risepir.service
 #   systemctl daemon-reload
 #   systemctl enable --now risepir
+# Audit:  systemd-analyze security risepir.service   (target: below 4.0)
 # Logs:   journalctl -u risepir -f
 # Stop:   systemctl stop risepir   (waits for "state saved; exiting")
+#
+# Needs systemd >= 247 (ProtectProc, ProcSubset and LoadCredential; Ubuntu 22.04
+# ships 249, Debian 12 ships 252).
 
 [Unit]
 Description=RisePIR private eth_getBalance server (mainnet --partial)
 Documentation=https://github.com/orochi-network/private-eth-getbalance
 After=network-online.target
 Wants=network-online.target
+# The live unit's start limit: three starts in an hour, then systemd gives up and
+# the unit stays failed. Kept as it is so the hardening changes one thing at a
+# time; a crash loop therefore leaves the service down. Two things notice that
+# (ADR-0072, deploy.md "Monitoring and alerting"): OnFailure= below, which
+# fires when the unit enters the failed state (start limit hit, or exit 78),
+# and risepir-healthcheck.timer, which sees any silence on :8645.
+StartLimitIntervalSec=3600
+StartLimitBurst=3
+OnFailure=risepir-alert@%n.service
 
 [Service]
 Type=simple
-# Edit these three to the deployment's login and checkout path.
 User=risepir
-WorkingDirectory=/home/risepir/private-eth-getbalance
-ExecStart=/home/risepir/private-eth-getbalance/target/release/risepir-rpc mainnet --partial --state /home/risepir/risepir-state.bin
+Group=risepir
+WorkingDirectory=/var/lib/risepir
+ExecStart=/opt/risepir/bin/risepir-rpc mainnet --partial --state /var/lib/risepir/risepir-state.bin --web /opt/risepir/web
+# If the live unit has ExecStartPre guards (state file present, RPST3 magic),
+# copy them here pointed at /var/lib/risepir/risepir-state.bin. They run inside
+# the same sandbox.
 
 # Graceful shutdown = the binary's own SIGINT save path. The save is
 # seconds in partial mode but can be minutes at complete-set scale — and
@@ -44,22 +74,77 @@ RestartSec=10
 # file" (ADR-0054). Restarting cannot clear it — only a re-bootstrap can
 # (delete the state file; deploy.md §4) — so a restart loop would only spin
 # on the same refusal until systemd's start limit, burying the real log line.
+# With this line a halted server is left `failed`, not restarted.
 RestartPreventExitStatus=78
 
 # Optional: authenticate the state file, journal and quarantine sidecar with a
 # 32-byte key (ADR-0069, deploy.md "Authenticating the persisted state").
-# Generate it once, owner-only:  umask 077; head -c32 /dev/urandom | xxd -p -c64 > /etc/risepir/state.key
+# Generate it once, root-owned:  umask 077; head -c32 /dev/urandom | xxd -p -c64 > /etc/risepir/state.key
 # Run `risepir-rpc state-sign` on the existing state before the first keyed start.
 # Then uncomment the next line and add to ExecStart:
 #   --state-key-file ${CREDENTIALS_DIRECTORY}/state-key
+# systemd copies the key into a private tmpfs file owned by the service user,
+# mode 0400, which satisfies the server's owner-only check; the service never
+# needs read access to /etc/risepir.
 # LoadCredential=state-key:/etc/risepir/state.key
 
-# The server needs no privileges beyond its own files and outbound HTTPS.
-NoNewPrivileges=true
+# State: the only writable path. The server creates and renames siblings of
+# --state (see the list at the top), so the whole directory, not one file,
+# is writable. StateDirectory= creates it, chowns it to User= and whitelists it
+# through ProtectSystem=strict; no ReadWritePaths= is needed.
+StateDirectory=risepir
+StateDirectoryMode=0700
+UMask=0077
+
+# Privileges: none beyond opening sockets above 1024 and writing its own files.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+
+# Filesystem: the binary and the served client are read-only to the service,
+# /home and /root are invisible, /tmp is private.
 ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=/home/risepir
-PrivateTmp=true
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+# The only /proc read is /proc/self/status (RSS); drop ProcSubset first if a
+# runtime thread-count lookup misbehaves.
+ProcSubset=pid
+ReadOnlyPaths=/opt/risepir
+
+# Kernel surface
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+# Outbound HTTPS to the feed and reconcile providers, the listeners, and the
+# local resolver. AF_NETLINK is deliberately absent: add it only if the smoke
+# test in deploy.md shows name resolution failing, and say why in the commit.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# No JIT anywhere in the process (the wasm client is served, not run here).
+MemoryDenyWriteExecute=yes
+
+# Syscalls: a tokio + rayon process needs none of @privileged or @resources.
+# EPERM instead of SIGSYS, so a missed syscall is a logged error, not a kill.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+# Sockets (provider connections plus the listeners' clients) and state files;
+# the default soft limit of 1024 leaves little headroom on a public listener.
+LimitNOFILE=65536
+# The one optional output path besides --state is --block-metrics-csv <path>
+# (off by default). If you enable it, point it inside /var/lib/risepir (e.g.
+# /var/lib/risepir/blocks.csv): nothing else is writable.
 
 [Install]
 WantedBy=multi-user.target

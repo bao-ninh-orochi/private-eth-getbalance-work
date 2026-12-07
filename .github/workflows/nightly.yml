@@ -8,6 +8,9 @@
 #   fuzz smoke     — coverage-guided fuzzing of every attacker-facing decoder
 #                    (fuzz/), a few minutes per target. Long exploratory runs
 #                    stay local; this catches regressions.
+#   advisories     — `cargo deny check advisories` against the committed
+#                    lockfile, so a new RustSec advisory surfaces within a day
+#                    even when no PR is open (ADR-0073, #79).
 #
 # Where the schedule fires (ADR-0051): on the maintainer's fork
 # (`bao-ninh-orochi/private-eth-getbalance-work`), never on the org repo. Each
@@ -56,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-      - run: cargo test -p risepir-feed --release -- --ignored
+      - run: cargo test --locked -p risepir-feed --release -- --ignored
 
   fuzz-smoke:
     name: fuzz smoke (attacker-facing decoders)
@@ -74,6 +77,10 @@ jobs:
         run: |
           rustup toolchain install nightly --profile minimal
           cargo install cargo-fuzz --locked
+      - name: fuzz/Cargo.lock is complete
+        # `cargo fuzz run` has no `--locked` and would quietly re-resolve a
+        # stale `fuzz/Cargo.lock`; this fails instead (#65).
+        run: cargo +nightly metadata --locked --manifest-path fuzz/Cargo.toml --format-version 1 > /dev/null
       - name: Run each fuzz target briefly
         # Two corpus directories per target: the first is libFuzzer's
         # writable one (fuzz/corpus/ is git-ignored and grows with whatever
@@ -90,3 +97,19 @@ jobs:
             cargo +nightly fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" \
               -- -max_total_time=120 -max_len=16384 -rss_limit_mb=2048
           done
+
+  advisories:
+    name: cargo-deny advisories (committed lockfile, no PR needed)
+    # Scheduled runs happen on the fork only (header, ADR-0051).
+    if: github.event_name != 'schedule' || github.repository_owner != 'orochi-network'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Same host-side install as ci.yml's deny job (ADR-0022), same pin.
+      - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9 # v2.84.0
+        with:
+          tool: cargo-deny
+      # `--locked`: judge the lockfile as committed, never re-resolve it (#65).
+      # Advisories only: licenses and sources cannot change without a PR, and
+      # ci.yml's deny job already covers them there.
+      - run: cargo deny --locked check advisories

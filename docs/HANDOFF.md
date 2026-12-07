@@ -29,12 +29,13 @@ not-found errors (never `0x0`) in partial mode; Ctrl-C state save + instant relo
 
 **There is now a browser front end** (ADR-0019): `crates/risepir-wasm` compiles the
 *same* `risepir-client` rewind client to wasm32, and `risepir-rpc mock|mainnet --web
-web` serves `web/` from the PIR port's own origin, so a visitor's address never
-leaves the page. Live-verified 2026-07-21 (`docs/deploy.md` §5.1): a real mainnet
+web` serves `web/` from the PIR port's own origin, so a visitor's address is not
+sent to the server in the clear (the query is an LWE ciphertext). Live-verified 2026-07-21 (`docs/deploy.md` §5.1): a real mainnet
 balance fetched in a browser, byte-exact against `rpc.flashbots.net` at the same
 height. First load is 49 MB of hint at `--partial-capacity 1000000`; client compute
-is ~10 ms/lookup. Its residual trust (you trust whoever serves the page; the network
-still sees who is asking) is stated on the page itself.
+is ~10 ms/lookup. Its residual trust (you trust whoever serves the page; the server is
+assumed to answer honestly, threat model §4.3; the network still sees who is asking) is
+stated on the page itself.
 
 513 tests green (as of 2026-09-03); `xtask conformance` PASS (1201×120, 15117 checks, 0 mismatches); the
 live feed gate (`cargo test -p risepir-feed --release -- --ignored`) validates the
@@ -227,6 +228,17 @@ the superseded `(3,4)` lineage is stale.
   replaced by an explicit Bernstein tail. **Every SimplePIR pin held** —
   which is the backend this repo deploys (ADR-0002), and why the geometry
   survived.
+- **Host and account baseline: operator steps not yet run (#68, #72, #76,
+  #82).** None of it is a code change; the commands are in `docs/deploy.md`
+  §3.10, each with a verify line. In order of exposure: `ForwardAgent no` for
+  the demo host and review of the GitHub keys; delete the stale
+  `risepir-gcp-vm` key and the open `launch-wizard-1` group; EBS default
+  encryption and deleting the unencrypted AMI/snapshot (rotate the DuckDNS
+  token); rotate `cans-bench-agent`'s static key and scope its address actions;
+  Caddy >= 2.11.9 from the official apt repository, remove the SSM agent,
+  apply pending apt updates; SPF, DMARC and a null MX at Cloudflare. The live
+  root volume can only be encrypted by a rebuild, to be combined with the #67
+  and #76 host changes. Update this item as each box in §3.10 is ticked.
 - **Web front end, remaining deferrals** (ADR-0019 records why, and what each
   needs): ~~public exposure~~ (shipped, PR #5); and serving the page from a
   *different* party than the PIR server, which is the stronger arrangement for

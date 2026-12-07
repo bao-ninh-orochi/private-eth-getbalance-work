@@ -1,0 +1,18 @@
+# Runs risepir-healthcheck.service once a minute (ADR-0072, #70).
+# Pause it during planned maintenance:  systemctl stop risepir-healthcheck.timer
+# (a graceful restart takes minutes, and a state load up to ~77 min, with no
+# answer on :8645 — that is "unreachable" to the probe, correctly).
+
+[Unit]
+Description=Probe the RisePIR server's /healthz every minute
+
+[Timer]
+# 120 s after boot, then 60 s after each run finishes.
+OnBootSec=120
+OnUnitActiveSec=60
+AccuracySec=10s
+# No Persistent=: it only applies to OnCalendar= timers, and a missed minute
+# needs no catching up.
+
+[Install]
+WantedBy=timers.target

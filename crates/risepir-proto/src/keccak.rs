@@ -3,16 +3,27 @@
 //! reth's hashed state").
 
 use crate::types::AddressHash;
+use tiny_keccak::{Hasher, Keccak};
+
+/// The one place the `tiny-keccak` 2 `Hasher` API is driven.
+/// `Keccak::v256()` is Ethereum's actual Keccak (the pre-NIST padding —
+/// delimiter `0x01`, *not* SHA3's `0x06`, which is `Sha3::v256()`);
+/// verified against `cast keccak` for the empty input, `b"abc"` and a
+/// 20-byte address (see the tests below; this crate has no other way to
+/// pull in a reference vector without a second crypto dependency).
+fn keccak256_raw(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Keccak::v256();
+    hasher.update(data);
+    let mut out = [0u8; 32];
+    hasher.finalize(&mut out);
+    out
+}
 
 /// `keccak256(address)`, Ethereum's actual Keccak (the pre-NIST padding —
-/// delimiter `0x01`, *not* SHA3's `0x06`). `tiny_keccak`'s `keccak256`
-/// free function is exactly this: verified against `cast keccak` for both
-/// the empty input and `b"abc"` during development (this crate has no
-/// other way to pull in a reference vector without a second crypto
-/// dependency, and those two vectors are the standard ones every Keccak
-/// implementation is checked against).
+/// delimiter `0x01`, *not* SHA3's `0x06`), via `tiny-keccak`'s
+/// `Keccak::v256()`.
 pub fn keccak256(addr20: &[u8; 20]) -> AddressHash {
-    tiny_keccak::keccak256(addr20)
+    keccak256_raw(addr20)
 }
 
 /// [`keccak256`] over arbitrary bytes — same hash, without the
@@ -23,7 +34,7 @@ pub fn keccak256(addr20: &[u8; 20]) -> AddressHash {
 /// seeds, ADR-0033). Lives here so `tiny-keccak` stays this workspace's
 /// one keccak dependency, in this one crate.
 pub fn keccak256_bytes(data: &[u8]) -> [u8; 32] {
-    tiny_keccak::keccak256(data)
+    keccak256_raw(data)
 }
 
 #[cfg(test)]
@@ -41,11 +52,11 @@ mod tests {
     /// not typed from memory.
     #[test]
     fn matches_known_empty_input_vector() {
-        // Calls the underlying `tiny_keccak::keccak256` on the true empty
+        // Calls the private `Keccak::v256()` helper on the true empty
         // slice directly — the reference vector every Keccak implementation
         // publishes — rather than through this module's `&[u8; 20]`-typed
         // wrapper, which has no 0-length input to give it.
-        let got = tiny_keccak::keccak256(&[]);
+        let got = keccak256_raw(&[]);
         assert_eq!(
             hex(&got),
             "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
@@ -62,13 +73,27 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    /// `keccak256` of a 20-byte address is exactly the low-level function's
-    /// output over those same bytes — pins that the `&[u8; 20] -> &[u8]`
-    /// coercion this module relies on is not silently including a length
-    /// prefix or padding.
+    /// `keccak256("abc")` — the other standard Keccak vector. Cross-checked
+    /// against `cast keccak abc` (Foundry), not typed from memory.
     #[test]
-    fn matches_direct_slice_hash() {
+    fn matches_known_abc_vector() {
+        assert_eq!(
+            hex(&keccak256_bytes(b"abc")),
+            "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45",
+            "keccak256(\"abc\") mismatch"
+        );
+    }
+
+    /// A 20-byte address vector pins that the `&[u8; 20] -> &[u8]` coercion
+    /// this module relies on adds no length prefix or padding. The constant
+    /// was cross-checked against
+    /// `cast keccak 0x4242424242424242424242424242424242424242` (Foundry),
+    /// an implementation independent of `tiny-keccak`.
+    #[test]
+    fn matches_known_address_vector() {
         let addr = [0x42u8; 20];
-        assert_eq!(keccak256(&addr), tiny_keccak::keccak256(&addr[..]));
+        let want = "352a47fc6863b89a6b51890ef3c1550d560886c027141d2058ba1e2d4c66d99a";
+        assert_eq!(hex(&keccak256(&addr)), want);
+        assert_eq!(keccak256(&addr), keccak256_bytes(&addr));
     }
 }

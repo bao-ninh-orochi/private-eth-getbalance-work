@@ -6,6 +6,7 @@
 # Not covered, deliberately:
 #   * the IKPIR git dependency (tag-pinned, ADR-0045): moving it is a
 #     deliberate manual change, not a bot proposal;
+#   * getrandom >= 0.4: see the `ignore` entry on the root cargo entry below;
 #   * the toolchain pin in rust-toolchain.toml: numbers are toolchain-
 #     sensitive, so it is bumped by hand in its own commit.
 version: 2
@@ -16,6 +17,13 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 3
+    # risepir-wasm names getrandom only so entropy.rs can supply the wasm32
+    # `custom` backend for the getrandom under ikpir-common's rand 0.9, which
+    # is 0.3. A lone bump to 0.4 types the shim against a version nothing
+    # samples through. Bump it together with IKPIR's rand, never alone.
+    ignore:
+      - dependency-name: "getrandom"
+        versions: [">= 0.4"]
     groups:
       rust-minor-patch:
         patterns: ["*"]
